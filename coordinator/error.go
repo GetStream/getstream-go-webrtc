@@ -42,7 +42,11 @@ const (
 	joinFlowFailure = 101
 	// fastJoinDisabled is the coordinator's error code for a fast_join it has turned off
 	// for the app or the shard.
-	fastJoinDisabled = 114
+	fastJoinDisabled = 143
+	// fastJoinDisabledFactory is the code the factory/3rtt coordinators answered with
+	// before fast_join reached master, where 114 is a chat code. Read only with the 404
+	// of the fast_join route, so the two never meet.
+	fastJoinDisabledFactory = 114
 )
 
 // IsJoinFlowFailure reports whether err is the coordinator failing to complete a join
@@ -54,7 +58,7 @@ func IsJoinFlowFailure(err error) bool {
 
 // IsFastJoinUnavailable reports whether err is a fast_join the deployment does not serve,
 // so the client joins the legacy way instead. That is the coordinator's switch turning it
-// off (code 114), or a 404 from before the coordinator's handler: a router or an edge
+// off (code 143, or 114 on the factory/3rtt coordinators), or a 404 from before the coordinator's handler: a router or an edge
 // without the route. A 404 from the handler itself, for a call or a user that does not
 // exist, is not.
 func IsFastJoinUnavailable(err error) bool {
@@ -63,7 +67,7 @@ func IsFastJoinUnavailable(err error) bool {
 		return false
 	}
 	switch coordErr.Code {
-	case fastJoinDisabled:
+	case fastJoinDisabled, fastJoinDisabledFactory:
 		return true
 	case notFound:
 		return !fromHandler(coordErr.Message)

@@ -213,7 +213,8 @@ func TestIsFastJoinUnavailable(t *testing.T) {
 		err  error
 		want bool
 	}{
-		"switched off":            {refusal(404, 114, "FastJoinCall", "fast_join is turned off for this app; use join"), true},
+		"switched off":            {refusal(404, 143, "FastJoinCall", "fast_join is turned off for this app; join with join"), true},
+		"switched off (factory)":  {refusal(404, 114, "FastJoinCall", "fast_join is turned off for this app; use join"), true},
 		"edge without route":      {refusal(404, 16, "", "Not Found"), true},
 		"router without route":    {&coordinator.Error{Message: "unexpected status code 404: 404 page not found", Status: 404}, true},
 		"call not found":          {refusal(404, 16, "FastJoinCall", "Can't find call with id default:x"), false},

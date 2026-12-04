@@ -755,7 +755,7 @@ func TestFastJoinFallsBackToTheLegacyJoin(t *testing.T) {
 			peer:    jointrace.PeerCoordinator,
 		},
 		"fast_join switched off": {
-			refusal: coordinatorRefusal(http.StatusNotFound, 114, "FastJoinCall", "fast_join is turned off for this app; use join"),
+			refusal: coordinatorRefusal(http.StatusNotFound, 143, "FastJoinCall", "fast_join is turned off for this app; join with join"),
 			peer:    jointrace.PeerCoordinator,
 		},
 		"SFUs without FastJoin": {
