@@ -29,8 +29,10 @@ import (
 	"github.com/GetStream/getstream-go-webrtc/coordinator/models"
 	"github.com/GetStream/getstream-go-webrtc/event"
 	"github.com/GetStream/getstream-go-webrtc/internal/atomicx"
+	"github.com/GetStream/getstream-go-webrtc/internal/netdelay"
 	"github.com/GetStream/getstream-go-webrtc/internal/ratelimit"
 	"github.com/GetStream/getstream-go-webrtc/internal/xerr"
+	"github.com/GetStream/getstream-go-webrtc/jointrace"
 	"github.com/GetStream/getstream-go-webrtc/logger"
 	"github.com/GetStream/getstream-go-webrtc/pc"
 	"github.com/GetStream/getstream-go-webrtc/rtcstats"
@@ -52,6 +54,9 @@ type joinOptions struct {
 	// preferredPublishOptions tells the SFU what this client would rather
 	// publish; the SFU answers with the options it actually wants.
 	preferredPublishOptions []*sfu_models.PublishOption
+	// preferredSubscribeOptions tells the SFU which codecs this client would rather
+	// receive.
+	preferredSubscribeOptions []*sfu_models.SubscribeOption
 	// capabilities are the optional SFU behaviours this client opts into.
 	capabilities []sfu_models.ClientCapability
 
@@ -64,6 +69,13 @@ type joinOptions struct {
 	location      string
 	migratingFrom string
 
+	flow JoinFlow
+	// tracks are published from the start: see WithTrack.
+	tracks []trackWithInfo
+	// audioReceiveSlots is how many receive slots a fast join asks for: see
+	// WithAudioReceiveSlots.
+	audioReceiveSlots uint32
+
 	// used by integration tests to induce specific behaviour
 	beforeSubscriberSendAnswer func(*signal_rpc.SendAnswerRequest) error
 }
@@ -73,8 +85,10 @@ func defaultJoinOptions() joinOptions {
 		reconnectDetails: &sfu_events.ReconnectDetails{
 			ReconnectAttempt: 0,
 		},
-		subscriber: SubscriberFunc(func(OnTrackReceived) {}),
-		create:     true,
+		subscriber:        SubscriberFunc(func(OnTrackReceived) {}),
+		create:            true,
+		flow:              JoinFlowFast,
+		audioReceiveSlots: DefaultAudioReceiveSlots,
 	}
 }
 
@@ -154,8 +168,13 @@ func WithMembersLimit(limit int32) JoinOption {
 	}
 }
 
-// WithLocation pins the join to a location hint (an airport code such as
-// "AMS"), skipping discovery.
+// LocationAuto is the location a join sends by default: the coordinator picks the
+// SFU nearest the address the request comes from (GeoIP).
+const LocationAuto = "auto"
+
+// WithLocation tells the coordinator where the client is, as an airport code
+// such as "AMS", instead of LocationAuto. It is for servers that know their
+// region, and for clients behind a proxy far from them.
 func WithLocation(location string) JoinOption {
 	return func(o *joinOptions) {
 		o.location = location
@@ -179,6 +198,35 @@ func WithMigratingFrom(sfuID string) JoinOption {
 func WithPreferredPublishOptions(opts ...*sfu_models.PublishOption) JoinOption {
 	return func(o *joinOptions) {
 		o.preferredPublishOptions = clonePublishOptions(opts)
+	}
+}
+
+// WithPreferredSubscribeOptions tells the SFU which codec this client would rather
+// receive for a track type: the first of each option's codecs. Like
+// WithPreferredPublishOptions, it is a request the SFU weighs against the call. It goes
+// with the FastJoin or the JoinRequest, and with the JoinRequest of every reconnect.
+func WithPreferredSubscribeOptions(opts ...*sfu_models.SubscribeOption) JoinOption {
+	return func(o *joinOptions) {
+		o.preferredSubscribeOptions = cloneSubscribeOptions(opts)
+	}
+}
+
+// DefaultAudioReceiveSlots is how many audio receive slots a fast join asks for
+// unless WithAudioReceiveSlots says otherwise: enough for the other side of a
+// one-to-one call.
+const DefaultAudioReceiveSlots = 1
+
+// WithAudioReceiveSlots sets how many audio receive slots a fast join asks the
+// SFU for; 0 asks for none. The legacy join flow never has slots.
+//
+// A slot is an audio m-line the SFU offers before anyone publishes into it. The
+// audio of a participant who starts publishing later is bound to a free slot and
+// reaches OnTrack without a renegotiation, saving its round trip; once the slots
+// are used up, later audio arrives through a renegotiation as usual. Each slot
+// costs an m-line in the subscriber offer, and the SFU caps how many it grants.
+func WithAudioReceiveSlots(n uint32) JoinOption {
+	return func(o *joinOptions) {
+		o.audioReceiveSlots = n
 	}
 }
 
@@ -275,6 +323,12 @@ type Call struct {
 
 	joinOptions      []JoinOption
 	coordinatorState atomic.Pointer[CallState]
+	// trace records the first join's steps; see JoinTrace.
+	trace joinTracer
+	// joinFlow is the JoinFlow the first join took.
+	joinFlow atomic.Value
+	// attached is closed once a fast join's websocket attach has finished, well or not.
+	attached atomic.Pointer[chan struct{}]
 
 	GetCred GetCredentialsFunc
 	cred    atomic.Pointer[models.Credentials]
@@ -383,6 +437,7 @@ func newCall(cc *Client, callType, callID string) *Call {
 	}
 	c.runReconnect = c.reconnect
 	c.fastReconnectViable = c.canFastReconnect
+	c.trace.udpRTT = c.selectedPairRTT
 	c.callCtx, c.callCancel = context.WithCancel(context.Background())
 	c.connState.Store(CallConnectionStateConnecting)
 	c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_REJOIN
@@ -401,11 +456,13 @@ func (c *Call) joinCoordinator(ctx context.Context, options joinOptions) error {
 		return nil
 	}
 
-	result, getCred, err := c.cc.joinCoordinator(ctx, c.Type, c.Id, options.coordinatorRequest())
+	result, getCred, err := c.cc.joinCoordinator(ctx, c.Type, c.Id, options.coordinatorRequest(), c.trace.recorder())
 	if err != nil {
 		return xerr.Wrap(err)
 	}
 	c.GetCred = getCred
+	c.cc.watchCall(c.callCtx, c.Type, c.Id)
+	c.cc.keepSFUsWarm([]string{result.Credentials.Server.URL}, result.Credentials.Server.URL)
 
 	cred := result.Credentials
 	// Store the coordinator state before building the signal client: the
@@ -464,7 +521,8 @@ func (c *Call) isJoinErrorRetryable(err error) bool {
 
 	coordErr := &coordinator.Error{}
 	if ok := errors.As(err, &coordErr); ok {
-		return coordErr.ShouldRetry
+		// retryJoin has already retried a join the coordinator could not complete.
+		return coordErr.ShouldRetry && !coordinator.IsJoinFlowFailure(err)
 	}
 
 	signalErr := &signal.Error{}
@@ -725,24 +783,62 @@ func awaitMigrationCompleteOn(client *signal.Client) *event.EventAwaiter[*sfu_ev
 	})
 }
 
+// UseSFU points the call straight at an SFU with credentials the caller already holds, so
+// Join skips the coordinator's join-call request.
+//
+// It is for development and tests against a locally running SFU, where there is no
+// coordinator to hand out an SFU and a token. Production calls get both from the
+// coordinator and should not use it. Call it before Join. Reconnects keep using the same
+// credentials, since there is no coordinator to ask for new ones.
+func (c *Call) UseSFU(cred models.Credentials) {
+	c.GetCred = func(bool, string) (models.Credentials, error) { return cred, nil }
+	// The reconnect and migration paths read the SFU they were on from here.
+	c.coordinatorState.Store(&CallState{
+		Url:          cred.Server.URL,
+		Token:        cred.Token,
+		WebsocketUrl: cred.Server.WsEndpoint,
+		EdgeName:     cred.Server.EdgeName,
+	})
+	c.getPeer().client.Store(signal.NewClient(cred, c, c.signalOptions()...))
+	c.SetCredentials(cred)
+}
+
 func (c *Call) SetCredentials(cred models.Credentials) {
 	// The token and the TURN passwords are credentials: never log them.
 	c.logger.Debugf("setting credentials for %s (%s)", cred.Server.EdgeName, cred.Server.URL)
-	state := c.coordinatorState.Load()
-	if state == nil {
-		state = &CallState{}
+	// A stored state is shared with its readers: store a changed copy.
+	var next CallState
+	if state := c.coordinatorState.Load(); state != nil {
+		next = *state
 	}
-	state.EdgeName = cred.Server.EdgeName
-	state.WebsocketUrl = cred.Server.WsEndpoint
-	state.Token = cred.Token
-	state.Url = cred.Server.URL
-	c.coordinatorState.Store(state)
+	next.EdgeName = cred.Server.EdgeName
+	next.WebsocketUrl = cred.Server.WsEndpoint
+	next.Token = cred.Token
+	next.Url = cred.Server.URL
+	c.coordinatorState.Store(&next)
 	c.cred.Store(&cred)
 	c.Client().SetCredentials(cred)
 }
 
 func (c *Call) Client() *signal.Client {
 	return c.peer.Load().client.Load()
+}
+
+// credentials are the SFU credentials in use, or none yet: a fast join builds its peer
+// connections before the coordinator has said which SFU to use.
+func (c *Call) credentials() models.Credentials {
+	if cred := c.cred.Load(); cred != nil {
+		return *cred
+	}
+	return models.Credentials{}
+}
+
+func iceServers(servers []models.ICEServerResponse) []webrtc.ICEServer {
+	var out []webrtc.ICEServer
+	for _, s := range servers {
+		out = append(out, webrtc.ICEServer{URLs: s.Urls, Username: s.Username, Credential: s.Password})
+	}
+	return out
 }
 
 // unifiedSessionID returns an ID that stays the same for the lifetime of this
@@ -796,28 +892,60 @@ func humanizeSdkType(sdkType sfu_models.SdkType) string {
 	return sdkType.String()
 }
 
-// Join performs the coordinator join, opens the SFU websocket, sends the SFU
-// JoinRequest and brings up the publisher and subscriber peer connections.
+// Join joins the call: the coordinator request, the SFU join and both peer
+// connections, returning once the SFU has accepted the client. Media starts flowing
+// shortly after, as ICE and DTLS complete.
 //
-// The coordinator half runs only on the first call; the reconnect and migration
-// paths re-enter Join to rebuild the SFU side against fresh credentials.
+// By default it takes the fast join (JoinFlowFast): see WithJoinFlow. The reconnect
+// and migration paths re-enter Join to rebuild the SFU side against fresh
+// credentials, always through the SFU websocket's JoinRequest.
 func (c *Call) Join(ctx context.Context, opts ...JoinOption) (*sfu_events.JoinResponse, error) {
 	options := defaultJoinOptions()
 	for _, o := range opts {
 		o(&options)
 	}
-
-	if err := c.joinCoordinator(ctx, options); err != nil {
-		return nil, err
+	reconnecting := options.reconnectDetails.GetStrategy() != sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_UNSPECIFIED
+	rec := c.trace.begin(time.Now(), reconnecting)
+	if !reconnecting {
+		c.cc.claimConnectTrace(rec)
 	}
 
+	if !reconnecting && c.GetCred == nil && options.flow == JoinFlowFast {
+		start := time.Now()
+		resp, err := c.fastJoin(ctx, opts, options, rec)
+		if err == nil || !fallsBackToLegacy(ctx, err) {
+			return resp, err
+		}
+		c.logger.WithField("err", err).Warn("fast join did not work out, joining the legacy way")
+		fastJoinFallback(rec, start, err)
+	}
+
+	resp, err := c.legacyJoin(ctx, opts, options, rec, reconnecting)
+	if err != nil || reconnecting {
+		return resp, err
+	}
+	c.joinFlow.Store(JoinFlowLegacy)
+	for _, t := range options.tracks {
+		if _, err := c.AddTrack(t.info, t.tracks[0]); err != nil {
+			return nil, xerr.Wrap(err)
+		}
+	}
+	return resp, nil
+}
+
+// setSessionID picks the session ID of a join: the one asked for, or else the current
+// one, or else a new one.
+func (c *Call) setSessionID(options joinOptions) {
 	if options.sessionID != "" {
 		// always overwrite if sessionID is provided
 		c.SessionID.Store(options.sessionID)
 	} else if c.SessionID.Load() == "" {
 		c.SessionID.Store(uuid.New().String())
 	}
+}
 
+// rememberJoinOptions keeps the first join's options, which the reconnects reuse.
+func (c *Call) rememberJoinOptions(opts []JoinOption) {
 	if c.joinOptions == nil {
 		if opts == nil {
 			// nil vs empty slice, todo better approach
@@ -825,7 +953,66 @@ func (c *Call) Join(ctx context.Context, opts ...JoinOption) (*sfu_events.JoinRe
 		}
 		c.joinOptions = opts
 	}
+}
 
+// joinRequest is the SFU websocket's JoinRequest for the current session and
+// credentials.
+func (c *Call) joinRequest(options joinOptions, publisherSDP, subscriberSDP string) *sfu_events.JoinRequest {
+	return &sfu_events.JoinRequest{
+		Token:            c.credentials().Token,
+		SessionId:        c.SessionID.Load(),
+		PublisherSdp:     publisherSDP,
+		ClientDetails:    c.sfuClientDetails(),
+		ReconnectDetails: options.reconnectDetails,
+		Source:           c.cc.source.toSfuParticipantSource(),
+		SubscriberSdp:    subscriberSDP,
+		// SessionId rotates on every rejoin, so without this the server cannot
+		// tell that the sessions before and after an outage were the same call
+		// from the same client, and its stats are split across them.
+		UnifiedSessionId:          c.unifiedSessionID(),
+		Capabilities:              options.clientCapabilities(),
+		PreferredPublishOptions:   options.preferredPublishOptions,
+		PreferredSubscribeOptions: options.preferredSubscribeOptions,
+	}
+}
+
+func (c *Call) sfuClientDetails() *sfu_models.ClientDetails {
+	return &sfu_models.ClientDetails{
+		Sdk: &sfu_models.Sdk{
+			Type:  c.cc.clientDetails.sdkType(),
+			Major: c.cc.clientDetails.SDKVersion.Major,
+			Minor: c.cc.clientDetails.SDKVersion.Minor,
+			Patch: c.cc.clientDetails.SDKVersion.Patch,
+		},
+		Os: &sfu_models.OS{
+			Name: c.cc.clientDetails.OSName,
+		},
+		Browser: &sfu_models.Browser{
+			Name: c.cc.clientDetails.BrowserName,
+		},
+	}
+}
+
+// startTracing starts the call's stats trace buffers, when the call reports stats.
+func (c *Call) startTracing() {
+	if !c.statsEnabled() {
+		return
+	}
+	attempt := int64(c.reconnectAttempt.Load()) - 1
+	c.Tracing.Store(rtcstats.NewCallTraceBuffer("", attempt, c.credentials().Server.EdgeName))
+	c.Client().Tracing.Store(c.Tracing.Load())
+}
+
+// legacyJoin is the join through the coordinator's join and the SFU websocket's
+// JoinRequest, which every reconnect takes.
+func (c *Call) legacyJoin(
+	ctx context.Context, opts []JoinOption, options joinOptions, rec *jointrace.Recorder, reconnecting bool,
+) (*sfu_events.JoinResponse, error) {
+	if err := c.joinCoordinator(ctx, options); err != nil {
+		return nil, err
+	}
+	c.setSessionID(options)
+	c.rememberJoinOptions(opts)
 	c.externalRTCP = options.externalRTCP
 
 	publisherSDP := ""
@@ -842,51 +1029,21 @@ func (c *Call) Join(ctx context.Context, opts ...JoinOption) (*sfu_events.JoinRe
 		}
 	}
 
-	req := &sfu_events.JoinRequest{
-		Token:        c.cred.Load().Token,
-		SessionId:    c.SessionID.Load(),
-		PublisherSdp: publisherSDP,
-		ClientDetails: &sfu_models.ClientDetails{
-			Sdk: &sfu_models.Sdk{
-				Type:  c.cc.clientDetails.sdkType(),
-				Major: c.cc.clientDetails.SDKVersion.Major,
-				Minor: c.cc.clientDetails.SDKVersion.Minor,
-				Patch: c.cc.clientDetails.SDKVersion.Patch,
-			},
-			Os: &sfu_models.OS{
-				Name: c.cc.clientDetails.OSName,
-			},
-			Browser: &sfu_models.Browser{
-				Name: c.cc.clientDetails.BrowserName,
-			},
-		},
-		ReconnectDetails: options.reconnectDetails,
-		Source:           c.cc.source.toSfuParticipantSource(),
-		SubscriberSdp:    subscriberSDP,
-		// SessionId rotates on every rejoin, so without this the server cannot
-		// tell that the sessions before and after an outage were the same call
-		// from the same client, and its stats are split across them.
-		UnifiedSessionId:        c.unifiedSessionID(),
-		Capabilities:            options.clientCapabilities(),
-		PreferredPublishOptions: options.preferredPublishOptions,
-	}
+	req := c.joinRequest(options, publisherSDP, subscriberSDP)
+	c.startTracing()
 
-	attempt := int64(c.reconnectAttempt.Load()) - 1
-	sfuid := c.cred.Load().Server.EdgeName
-
-	if c.statsEnabled() {
-		// Update Tracer for active call
-		c.Tracing.Store(rtcstats.NewCallTraceBuffer("", attempt, sfuid))
-		// Update Tracer for signal client
-		c.Client().Tracing.Store(c.Tracing.Load())
-	}
-
+	pcsStart := time.Now()
 	if err := c.initPubAndSub(options); err != nil {
 		return nil, xerr.Wrap(err)
 	}
+	rec.Add(jointrace.Span{
+		Name: jointrace.PCsCreate, After: afterFirst(rec, jointrace.CoordJoin),
+		Start: pcsStart, End: time.Now(), Kind: jointrace.KindLocal, Peer: jointrace.PeerLocal,
+	})
 
 	var resp *sfu_events.JoinResponse
-	resp, err = c.Client().Connect(ctx, req)
+	dialStart := time.Now()
+	resp, err = c.Client().Connect(jointrace.WithStep(ctx, rec, jointrace.SFUWSDial, jointrace.PeerSFU), req)
 	if err != nil {
 		// If ReconnectStrategy is still not specified here, it means the first join failed and we did not start the retry mechanism.
 		// We need to start it now, in the other case, we just need to return the error
@@ -896,6 +1053,19 @@ func (c *Call) Join(ctx context.Context, opts ...JoinOption) (*sfu_events.JoinRe
 		if err != nil {
 			return nil, xerr.Wrap(err)
 		}
+	}
+	joinedAt := time.Now()
+	dialedAt := c.Client().DialedAt()
+	rec.Add(jointrace.Span{
+		Name: jointrace.SFUWSDial, After: afterFirst(rec, jointrace.PCsCreate),
+		Start: dialStart, End: dialedAt, Kind: jointrace.KindNet, Peer: jointrace.PeerSFU,
+	})
+	rec.Add(jointrace.Span{
+		Name: jointrace.SFUJoin, After: []string{jointrace.SFUWSDial},
+		Start: dialedAt, End: joinedAt, Kind: jointrace.KindNet, Peer: jointrace.PeerSFU,
+	})
+	if !reconnecting {
+		c.trace.markJoined()
 	}
 	c.store.Store(NewParticipantStore(c, resp.CallState))
 	c.applyJoinResponse(resp)
@@ -991,6 +1161,16 @@ func (c *Call) initPubAndSub(options joinOptions) error {
 	c.sentSubscriptions = nil
 	c.subscribedTracksMu.Unlock()
 
+	if c.cc.networkDelay > 0 {
+		for _, conf := range []*pc.PeerConfig{&options.subscriberPeerConfig, &options.publisherPeerConfig} {
+			delayed, err := netdelay.NewNet(c.cc.networkDelay)
+			if err != nil {
+				return xerr.Wrap(err)
+			}
+			conf.SettingEngine.SetNet(delayed)
+		}
+	}
+
 	sub, err := newSubscriber(c, options.subscriber, options.subscriberPeerConfig, options.beforeSubscriberSendAnswer)
 	if err != nil {
 		return xerr.Wrap(err)
@@ -1047,6 +1227,12 @@ func (c *Call) signalOptions() []signal.Option {
 	if c.statsEnabled() {
 		opts = append(opts, signal.WithTracing())
 	}
+	if c.cc.networkDelay > 0 {
+		opts = append(opts, signal.WithDialContext(netdelay.Dialer(c.cc.networkDelay, nil)))
+	}
+	if c.cc.transport != nil {
+		opts = append(opts, signal.WithRPCTransport(c.cc.transport))
+	}
 	return opts
 }
 
@@ -1097,6 +1283,13 @@ func (c *Call) restoreICE(ctx context.Context) error {
 }
 
 func (c *Call) Leave(reason string) error {
+	// A fast join returns before its websocket has attached; the leave goes on it.
+	if attached := c.attached.Load(); attached != nil {
+		select {
+		case <-*attached:
+		case <-time.After(fastAttachTimeout):
+		}
+	}
 	// Report rtcstats for the last time before leaving
 	if err := c.reportRtcStats(c.callCtx); err != nil {
 		c.logger.WithField("err", err).Error("failed to report rtcstats to the SFU")
@@ -1123,7 +1316,7 @@ func (c *Call) RefreshState(ctx context.Context) error {
 		return xerr.Error("call has not been joined")
 	}
 
-	result, _, err := c.cc.joinCoordinator(ctx, c.Type, c.Id, *state.JoinCallRequest)
+	result, _, err := c.cc.joinCoordinator(ctx, c.Type, c.Id, *state.JoinCallRequest, nil)
 	if err != nil {
 		return xerr.Wrap(err)
 	}
@@ -1150,6 +1343,7 @@ func (c *Call) RawHandler(event *sfu_events.SfuEvent) {
 // REJOIN or a Leave performs, and this runs on the signalling read loop, so a
 // panic here would take the process down with it.
 func (c *Call) OnSubscriberOffer(offer *sfu_events.SfuEvent_SubscriberOffer) {
+	c.subscriberOffer(time.Now())
 	sub := c.subscriberPeer()
 	if sub == nil {
 		c.logger.Warn("dropping subscriber offer: no subscriber peer connection")
@@ -1202,13 +1396,20 @@ func (c *Call) OnIceTrickle(trickle *sfu_events.SfuEvent_IceTrickle) {
 	transport.AddICECandidate(candidate)
 }
 
-func (c *Call) AddSimulcastTracks(trackInfo *sfu_models.TrackInfo, tracks ...webrtc.TrackLocal) (*webrtc.RTPTransceiver, error) {
+// recordPublishedTrack adds a track to what the call publishes, which is what a
+// reconnect restores, and returns its info with the mid it will be sent on.
+func (c *Call) recordPublishedTrack(trackInfo *sfu_models.TrackInfo, tracks ...webrtc.TrackLocal) *sfu_models.TrackInfo {
 	trackInfo = proto.Clone(trackInfo).(*sfu_models.TrackInfo)
 	c.publishedTracksMu.Lock()
+	defer c.publishedTracksMu.Unlock()
 	// todo, this logic needs to change once we support remove track
 	trackInfo.Mid = strconv.Itoa(len(c.publishedTracks))
 	c.publishedTracks = append(c.publishedTracks, trackWithInfo{tracks: tracks, info: trackInfo})
-	c.publishedTracksMu.Unlock()
+	return trackInfo
+}
+
+func (c *Call) AddSimulcastTracks(trackInfo *sfu_models.TrackInfo, tracks ...webrtc.TrackLocal) (*webrtc.RTPTransceiver, error) {
+	trackInfo = c.recordPublishedTrack(trackInfo, tracks...)
 	peerPub := c.publisherPeer()
 	if peerPub == nil {
 		return nil, xerr.Wrap(fmt.Errorf("add simulcast tracks: %w", errNoPeerConnection))
@@ -1217,17 +1418,12 @@ func (c *Call) AddSimulcastTracks(trackInfo *sfu_models.TrackInfo, tracks ...web
 	if err != nil {
 		return nil, err
 	}
-	peerPub.Negotiate(false)
+	peerPub.Negotiate()
 	return transceiver, nil
 }
 
 func (c *Call) AddTrack(trackInfo *sfu_models.TrackInfo, track webrtc.TrackLocal) (*webrtc.RTPTransceiver, error) {
-	trackInfo = proto.Clone(trackInfo).(*sfu_models.TrackInfo)
-	c.publishedTracksMu.Lock()
-	// todo, this logic needs to change once we support remove track
-	trackInfo.Mid = strconv.Itoa(len(c.publishedTracks))
-	c.publishedTracks = append(c.publishedTracks, trackWithInfo{tracks: []webrtc.TrackLocal{track}, info: trackInfo})
-	c.publishedTracksMu.Unlock()
+	trackInfo = c.recordPublishedTrack(trackInfo, track)
 	peerPub := c.publisherPeer()
 	if peerPub == nil {
 		return nil, xerr.Wrap(fmt.Errorf("add track: %w", errNoPeerConnection))
@@ -1236,7 +1432,7 @@ func (c *Call) AddTrack(trackInfo *sfu_models.TrackInfo, track webrtc.TrackLocal
 	if err != nil {
 		return nil, err
 	}
-	peerPub.Negotiate(false)
+	peerPub.Negotiate()
 	return t, nil
 }
 
@@ -1260,13 +1456,20 @@ func (c *Call) SubscribeToTracks(ctx context.Context, trackDetails ...*signal_rp
 // Callers that have to reach the SFU regardless -- a reconnect restoring state
 // onto a session that knows nothing about it -- go through here.
 func (c *Call) sendSubscriptions(ctx context.Context, trackDetails []*signal_rpc.TrackSubscriptionDetails) error {
-	resp, err := c.Client().UpdateSubscriptions(ctx, &signal_rpc.UpdateSubscriptionsRequest{
-		SessionId: c.SessionID.Load(),
-		Tracks:    trackDetails,
-	})
+	rec := c.trace.recorder()
+	start := time.Now()
+	resp, err := c.Client().UpdateSubscriptions(jointrace.WithStep(ctx, rec, jointrace.SubSubscribe, jointrace.PeerSFU),
+		&signal_rpc.UpdateSubscriptionsRequest{
+			SessionId: c.SessionID.Load(),
+			Tracks:    trackDetails,
+		})
 	if err != nil {
 		return xerr.Wrap(err)
 	}
+	rec.Add(jointrace.Span{
+		Name: jointrace.SubSubscribe, After: afterFirst(rec, jointrace.SFUJoin, jointrace.SFUFastJoin),
+		Start: start, End: time.Now(), Kind: jointrace.KindNet, Peer: jointrace.PeerSFU,
+	})
 
 	if err := resp.GetError(); err != nil {
 		return xerr.Wrap(fmt.Errorf("SubscribeToTracks error: %s", err.String()))
@@ -1328,7 +1531,7 @@ func (c *Call) restorePublishedTracks() error {
 		}
 	}
 	// single neg after reestablish
-	pub.Negotiate(false)
+	pub.Negotiate()
 	c.logger.Info("restored published tracks, total:", len(c.publishedTracks), "tracks")
 	return nil
 }
@@ -1497,6 +1700,15 @@ func (c *Call) OnTrackUnpublished(e *sfu_events.SfuEvent_TrackUnpublished) {
 		return
 	}
 	p.PublishedTracks.Remove(e.TrackUnpublished.GetType())
+}
+
+func (c *Call) OnAudioReceiveSlotBound(bound *sfu_events.SfuEvent_AudioReceiveSlotBound) {
+	sub := c.subscriberPeer()
+	if sub == nil {
+		c.logger.Warn("dropping audio receive slot binding: no subscriber peer connection")
+		return
+	}
+	sub.receiveSlotBound(bound.AudioReceiveSlotBound)
 }
 
 func (c *Call) OnError(eventError *sfu_events.SfuEvent_Error) {

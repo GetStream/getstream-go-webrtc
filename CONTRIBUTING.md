@@ -43,10 +43,10 @@ The module builds with `CGO_ENABLED=0`.
 
 | Path | What it is |
 | --- | --- |
-| `.` (`rtc`) | `Client`, `Call`, publisher, subscriber, media engine, location discovery, stats, event fan-out. `call.go` is the most important file. |
-| `coordinator/` | Coordinator REST + event websocket. Exactly one endpoint is called: `POST /api/v2/video/call/{type}/{id}/join`. |
+| `.` (`rtc`) | `Client`, `Call`, publisher, subscriber, media engine, stats, event fan-out. `call.go` is the most important file. |
+| `coordinator/` | Coordinator REST + event websocket. Joins call `POST /api/v2/video/call/{type}/{id}/fast_join` (candidate SFUs, `fastjoin.go`), or `.../join` on the legacy flow, for reconnects and migrations, and where `fast_join` is missing. |
 | `coordinator/models/` | Generated from the public OpenAPI spec. Do not hand-edit. |
-| `signal/` | The SFU signalling client: the protobuf websocket plus the twirp `SignalServer` RPCs. |
+| `signal/` | The SFU signalling client: the protobuf websocket plus the twirp `SignalServer` and `FastJoinServer` RPCs. |
 | `pc/` | `pc.Transport`, the peer-connection wrapper. |
 | `track/` | Local tracks driven by a `SampleProvider`, simulcast layers, RED transcoding for audio. |
 | `audio/` | `audio.PCM`, resampling, chunking, WAV, G.711. |
@@ -58,6 +58,7 @@ The module builds with `CGO_ENABLED=0`.
 | `interceptor/` | RTX prober for the SFU's RTX SSRC mapping. |
 | `logger/` | `ILogger` interface, `Noop` default, logrus adapter, pion `LeveledLogger` bridge. |
 | `internal/` | Internal helpers, `FakeSFU`, the `cmd/genwsevent` generator, and `readmecheck`. |
+| `cmd/joinbench/` | Join latency bench: `Call.Join` to audio both ways against a coordinator and SFU, cold and warm, as a join DAG in round trips. Needs a live app (`-env local` or `staging`); `go doc ./cmd/joinbench`. |
 
 ```bash
 go doc .                    # Client, Call, Option, JoinOption, the event helpers
