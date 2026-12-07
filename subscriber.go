@@ -357,6 +357,9 @@ func (s *subscriber) sendAnswerAsync(req *signal_rpc.SendAnswerRequest) {
 			<-prev
 		}
 		if err := s.sendAnswer(req); err != nil {
+			if s.c.callCtx != nil && s.c.callCtx.Err() != nil {
+				return
+			}
 			s.ReportFailure("send answer", err)
 		}
 	}()
@@ -369,8 +372,12 @@ func (s *subscriber) sendAnswer(req *signal_rpc.SendAnswerRequest) error {
 		}
 	}
 	rec := s.c.trace.recorder()
+	ctx := s.c.callCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	answer, err := s.c.Client().SendAnswer(
-		jointrace.WithStep(context.Background(), rec, jointrace.SubSendAnswer, jointrace.PeerSFU), req)
+		jointrace.WithStep(ctx, rec, jointrace.SubSendAnswer, jointrace.PeerSFU), req)
 	if err != nil {
 		return xerr.Wrap(err)
 	}

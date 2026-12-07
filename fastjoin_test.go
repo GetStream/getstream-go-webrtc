@@ -955,3 +955,48 @@ func TestJoinICEServers(t *testing.T) {
 		})
 	}
 }
+
+// TestFastJoinSendAnswerCancelledOnLeave verifies that an in-flight async SendAnswer
+// is cancelled when the call is left rather than hanging on context.Background().
+func TestFastJoinSendAnswerCancelledOnLeave(t *testing.T) {
+	t.Parallel()
+
+	m := newMediaSFU(t)
+	hold := make(chan struct{})
+	m.holdAnswers.Store(&hold)
+	t.Cleanup(func() {
+		select {
+		case <-hold:
+		default:
+			close(hold)
+		}
+	})
+
+	f := newFakeCoordinator(t, 0, false)
+	f.serveFastJoin(m.fake)
+	call := fastJoinCall(t, f, "send-answer-cancel")
+
+	_, err := call.Join(context.Background(),
+		WithOnTrack(SubscriberFunc(func(OnTrackReceived) {})),
+		WithPublisherPeerConfiguration(loopbackPeerConfig()),
+		WithSubscriberPeerConfiguration(loopbackPeerConfig()))
+	require.NoError(t, err)
+
+	// Wait until the SFU has received the subscriber's SendAnswer request (now blocked on hold).
+	_, err = testutil.NextRPCRequest[*signal_rpc.SendAnswerRequest](m.fake, iceTimeout)
+	require.NoError(t, err)
+
+	sub := call.subscriberPeer()
+	sub.answerMu.Lock()
+	done := sub.lastAnswer
+	sub.answerMu.Unlock()
+	require.NotNil(t, done, "expected an in-flight async SendAnswer")
+
+	_ = call.Leave("test leave")
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight async SendAnswer was not cancelled when call.Leave() ran")
+	}
+}

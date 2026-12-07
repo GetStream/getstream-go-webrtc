@@ -337,7 +337,12 @@ func (c *Call) joinCandidates(
 				urls[k] = offered.Server.URL
 			}
 			c.cc.keepSFUsWarm(urls, cred.Server.URL)
-			return c.fastJoined(options, local, resp, attach, rec)
+			joinResp, joinErr := c.fastJoined(options, local, resp, attach, rec)
+			if joinErr == nil && len(candidates) > 1 {
+				candsCopy := slices.Clone(candidates)
+				go c.probeFastJoinCandidatesInBackground(candsCopy, cred.Server.EdgeName)
+			}
+			return joinResp, joinErr
 		}
 		attach.cancel()
 		err = xerr.Wrapf(err, "fast join %s", cred.Server.EdgeName)
@@ -351,6 +356,10 @@ func (c *Call) joinCandidates(
 			unavailable++
 		}
 		errs = append(errs, err)
+	}
+	if len(candidates) > 0 && ctx.Err() == nil {
+		candsCopy := slices.Clone(candidates)
+		go c.probeFastJoinCandidatesInBackground(candsCopy, "")
 	}
 	if unavailable == len(candidates) {
 		return nil, fmt.Errorf("%w: no SFU has FastJoin: %w", errFastJoinUnavailable, errors.Join(errs...))

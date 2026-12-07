@@ -171,6 +171,18 @@ type CoordinatorClientInterface interface {
 	Close() error
 }
 
+// SFUProbeFeedbackReporter is an optional coordinator capability for reporting
+// background SFU candidate probe measurements.
+type SFUProbeFeedbackReporter interface {
+	ReportSFUProbeFeedback(ctx context.Context, _type, id string, req models.ReportSFUProbeFeedbackRequest) error
+}
+
+// PinnedJoinCaller is an optional coordinator capability for joining a call
+// pinned to a specific target SFU (used when migrating to a probed better SFU).
+type PinnedJoinCaller interface {
+	JoinCallPinned(ctx context.Context, _type, id string, joinCallRequest models.JoinCallRequest, targetSFUID string) (models.JoinCallResponse, error)
+}
+
 // Client implements CoordinatorClientInterface.
 type Client struct {
 	options
@@ -279,6 +291,50 @@ func (c *Client) FastJoinCall(
 		},
 		c.joinQueryParams(), joinCallRequest, &response)
 	return response, xerr.Wrapf(err, "fast join call %s:%s", _type, id)
+}
+
+// JoinCallPinned joins a call pinned to targetSFUID via the coordinator's
+// sfu_id query parameter (used when migrating to a substantially better SFU).
+func (c *Client) JoinCallPinned(
+	ctx context.Context,
+	_type string,
+	id string,
+	joinCallRequest models.JoinCallRequest,
+	targetSFUID string,
+) (models.JoinCallResponse, error) {
+	var response models.JoinCallResponse
+	query := c.joinQueryParams()
+	if targetSFUID != "" {
+		query["sfu_id"] = targetSFUID
+	}
+	err := c.makeRequest(ctx, http.MethodPost, "/api/v2/video/call/{type}/{id}/join",
+		map[string]any{
+			"type": _type,
+			"id":   id,
+		},
+		query, joinCallRequest, &response)
+	return response, xerr.Wrapf(err, "join call pinned %s:%s -> %s", _type, id, targetSFUID)
+}
+
+// ReportSFUProbeFeedback submits background SFU candidate probe measurements
+// to the coordinator for best-SFU selection model training.
+func (c *Client) ReportSFUProbeFeedback(
+	ctx context.Context,
+	_type string,
+	id string,
+	req models.ReportSFUProbeFeedbackRequest,
+) error {
+	if len(req.Probes) == 0 {
+		return nil
+	}
+	var response json.RawMessage
+	err := c.makeRequest(ctx, http.MethodPost, "/api/v2/video/call/{type}/{id}/sfu_probe_feedback",
+		map[string]any{
+			"type": _type,
+			"id":   id,
+		},
+		nil, req, &response)
+	return xerr.Wrapf(err, "report sfu probe feedback %s:%s", _type, id)
 }
 
 func (c *Client) joinQueryParams() map[string]any {

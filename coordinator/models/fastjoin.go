@@ -23,9 +23,47 @@ type SFUCandidate struct {
 	IceServers []ICEServerResponse `json:"ice_servers"`
 	// SetupGrant is the coordinator-signed call setup the SFU verifies to create the call.
 	SetupGrant string `json:"setup_grant"`
+	// SelectionReason records why the coordinator included this candidate
+	// (e.g. geoip_nearest, model_preferred, diverse_provider, diverse_datacenter, exploration).
+	SelectionReason string `json:"selection_reason,omitempty"`
 }
 
 // Credentials returns the candidate as the credentials the rest of the SDK takes.
 func (c SFUCandidate) Credentials() Credentials {
 	return Credentials{IceServers: c.IceServers, Server: c.Server, Token: c.Token}
+}
+
+// SFUCandidateProbeFeedback holds background RTT and network stability
+// measurements for one fast_join candidate SFU.
+type SFUCandidateProbeFeedback struct {
+	SFUID            string   `json:"sfu_id"`
+	DatacenterID     string   `json:"datacenter_id,omitempty"`
+	Provider         string   `json:"provider,omitempty"`
+	CandidateRank    int      `json:"candidate_rank"`
+	SelectionReason  string   `json:"selection_reason,omitempty"`
+	Connected        bool     `json:"connected"`
+	RTTMinMs         *float64 `json:"rtt_min_ms,omitempty"`
+	RTTMedianMs      *float64 `json:"rtt_median_ms,omitempty"`
+	RTTP95Ms         *float64 `json:"rtt_p95_ms,omitempty"`
+	RTTMeanMs        *float64 `json:"rtt_mean_ms,omitempty"`
+	JitterMs         *float64 `json:"jitter_ms,omitempty"`
+	LossRate         float64  `json:"loss_rate"`
+	SamplesSent      int      `json:"samples_sent"`
+	SamplesSucceeded int      `json:"samples_succeeded"`
+	Score            *float64 `json:"score,omitempty"`
+	Error            string   `json:"error,omitempty"`
+}
+
+// ReportSFUProbeFeedbackRequest reports background probe results and the best
+// observed SFU to the coordinator for selection model training.
+type ReportSFUProbeFeedbackRequest struct {
+	CallSessionID   string                      `json:"call_session_id,omitempty"`
+	ConnectedSFUID  string                      `json:"connected_sfu_id,omitempty"`
+	BestSFUID       string                      `json:"best_sfu_id,omitempty"`
+	Migrated        bool                        `json:"migrated"`
+	MigrationReason string                      `json:"migration_reason,omitempty"`
+	SDK             string                      `json:"sdk,omitempty"`
+	SDKVersion      string                      `json:"sdk_version,omitempty"`
+	NetworkType     string                      `json:"network_type,omitempty"`
+	Probes          []SFUCandidateProbeFeedback `json:"probes"`
 }

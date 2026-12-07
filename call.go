@@ -330,6 +330,10 @@ type Call struct {
 	// attached is closed once a fast join's websocket attach has finished, well or not.
 	attached atomic.Pointer[chan struct{}]
 
+	probeCancelMu           sync.Mutex
+	probeCancel             context.CancelFunc
+	hasMigratedForBetterSFU atomic.Bool
+
 	GetCred GetCredentialsFunc
 	cred    atomic.Pointer[models.Credentials]
 	// coordinator client
@@ -1283,6 +1287,8 @@ func (c *Call) restoreICE(ctx context.Context) error {
 }
 
 func (c *Call) Leave(reason string) error {
+	c.cancelBackgroundProbe()
+	c.hasMigratedForBetterSFU.Store(false)
 	// A fast join returns before its websocket has attached; the leave goes on it.
 	if attached := c.attached.Load(); attached != nil {
 		select {
@@ -1303,6 +1309,7 @@ func (c *Call) Leave(reason string) error {
 }
 
 func (c *Call) disconnect() error {
+	c.cancelBackgroundProbe()
 	c.setReconnectStrategyAndDisconnect(sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT)
 	return nil
 }
@@ -1894,6 +1901,7 @@ func (c *Call) setReconnectStrategyAndDisconnect(strategy sfu_models.WebsocketRe
 	defer c.mu.Unlock()
 	c.nextReconnectStrategy = strategy
 	if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
+		c.callCancel()
 		if pub := c.publisherPeer(); pub != nil {
 			go pub.Close()
 		}
