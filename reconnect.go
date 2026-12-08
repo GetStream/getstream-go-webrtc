@@ -1,11 +1,16 @@
 package rtc
 
 import (
+	"errors"
+	"io"
+	"net"
 	"time"
 
 	sfu_models "github.com/GetStream/protocol/protobuf/video/sfu/models"
 
+	"github.com/GetStream/getstream-go-webrtc/coordinator"
 	"github.com/GetStream/getstream-go-webrtc/internal/ratelimit"
+	"github.com/GetStream/getstream-go-webrtc/signal"
 )
 
 const (
@@ -206,6 +211,32 @@ func (c *Call) selectReconnectStrategy(requested sfu_models.WebsocketReconnectSt
 // newRejoinLimiter builds the limiter guarding the expensive strategies.
 func newRejoinLimiter(cfg ReconnectConfig) *ratelimit.SlidingWindow {
 	return ratelimit.New(cfg.RejoinLimit, cfg.RejoinWindow)
+}
+
+// isFastReconnectTransportError reports whether a FAST reconnect failed at the
+// transport layer before the SFU rejected the session (for example, TCP
+// connection refused or reset during a brief signaling-only outage). Timeouts
+// are excluded so a stalled full-attempt blackhole still escalates promptly.
+func isFastReconnectTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sigErr *signal.Error
+	if errors.As(err, &sigErr) {
+		return false
+	}
+	var coordErr *coordinator.Error
+	if errors.As(err, &coordErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return !netErr.Timeout()
+	}
+	return false
 }
 
 // consumesRejoinBudget reports whether a strategy is expensive enough to be

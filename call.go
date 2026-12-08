@@ -267,11 +267,15 @@ func withReconnectDetails(details *sfu_events.ReconnectDetails) JoinOption {
 }
 
 func (o joinOptions) coordinatorRequest() models.JoinCallRequest {
+	location := o.location
+	if location == "" {
+		location = LocationAuto
+	}
 	req := models.JoinCallRequest{
 		Create:       ptrTo(o.create),
 		Ring:         ptrTo(o.ring),
 		Notify:       ptrTo(o.notify),
-		Location:     o.location,
+		Location:     location,
 		MembersLimit: o.membersLimit,
 	}
 	if o.e2ee {
@@ -1833,10 +1837,6 @@ func (c *Call) monitorHealth() {
 					cfg.RejoinLimit, strategy.String(), cfg.RejoinWindow))
 				break
 			}
-			if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST {
-				c.fastReconnectAttempts.Add(1)
-			}
-
 			// Bound every reconnect attempt to AttemptTimeout and tie it to
 			// callCtx so a silent socket or half-open dial during a network
 			// reset cannot wedge monitorHealth permanently.
@@ -1850,15 +1850,31 @@ func (c *Call) monitorHealth() {
 					}
 				}
 
+				// Keep trying FAST when a dial/transport error prevented reaching the
+				// SFU (e.g. a brief TCP reset while UDP media is still healthy). On the
+				// next iteration selectReconnectStrategy re-checks canFastReconnect and
+				// automatically upgrades to REJOIN if peers fail or the SFU deadline
+				// expires.
+				keepFast := strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST &&
+					isFastReconnectTransportError(err)
+				if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST && !keepFast {
+					c.fastReconnectAttempts.Add(1)
+				}
+
 				c.logger.WithField("err", err).Warnf("Failed to reconnect, retrying in %s", backoff)
 				if !sleepCtx(c.callCtx, backoff) {
 					break
 				}
 				backoff = cfg.nextReconnectBackoff(backoff)
-				c.mu.Lock()
-				c.nextReconnectStrategy = escalateReconnectStrategy(c.nextReconnectStrategy)
-				c.mu.Unlock()
+				if !keepFast {
+					c.mu.Lock()
+					c.nextReconnectStrategy = escalateReconnectStrategy(c.nextReconnectStrategy)
+					c.mu.Unlock()
+				}
 				continue
+			}
+			if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST {
+				c.fastReconnectAttempts.Add(1)
 			}
 
 			// Reconnected successfully

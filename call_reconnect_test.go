@@ -3,6 +3,8 @@ package rtc
 import (
 	"context"
 	"errors"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 
 	"github.com/GetStream/getstream-go-webrtc/coordinator"
 	"github.com/GetStream/getstream-go-webrtc/internal/testutil"
+	"github.com/GetStream/getstream-go-webrtc/signal"
 )
 
 const (
@@ -599,4 +602,89 @@ func TestMonitorHealthReconnectsWhenStoredConnIsAlreadyClosed(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("monitorHealth never attempted to reconnect a closed connection")
 	}
+}
+
+// TestMonitorHealthKeepsFastReconnectOnTransportErrorWhileViable verifies that
+// pre-SFU TCP transport errors (such as connection refused during a brief TCP
+// reset while UDP media is still healthy) keep retrying FAST while
+// fastReconnectViable holds, escalate to REJOIN as soon as FAST is no longer
+// viable, and still escalate immediately when the SFU itself rejects FAST.
+func TestMonitorHealthKeepsFastReconnectOnTransportErrorWhileViable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries FAST across TCP connection refused until transport heals", func(t *testing.T) {
+		t.Parallel()
+
+		call := newUnconnectedCall(t)
+		setNextReconnectStrategy(call, strategyFast)
+
+		connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		var strategies []sfu_models.WebsocketReconnectStrategy
+		runMonitorHealth(t, call, func(n int, strategy sfu_models.WebsocketReconnectStrategy) error {
+			strategies = append(strategies, strategy)
+			if n < 5 {
+				return connRefused
+			}
+			setNextReconnectStrategy(call, strategyDisconnect)
+			return nil
+		})
+
+		require.Equal(t, []sfu_models.WebsocketReconnectStrategy{
+			strategyFast, strategyFast, strategyFast, strategyFast, strategyFast,
+		}, strategies)
+	})
+
+	t.Run("upgrades to REJOIN when fast reconnect stops being viable", func(t *testing.T) {
+		t.Parallel()
+
+		call := newUnconnectedCall(t)
+		viable := true
+		call.fastReconnectViable = func() (bool, string) {
+			if viable {
+				return true, ""
+			}
+			return false, "past deadline"
+		}
+		setNextReconnectStrategy(call, strategyFast)
+
+		connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		var strategies []sfu_models.WebsocketReconnectStrategy
+		runMonitorHealth(t, call, func(n int, strategy sfu_models.WebsocketReconnectStrategy) error {
+			strategies = append(strategies, strategy)
+			if n == 2 {
+				viable = false
+				return connRefused
+			}
+			if n == 3 {
+				setNextReconnectStrategy(call, strategyDisconnect)
+				return nil
+			}
+			return connRefused
+		})
+
+		require.Equal(t, []sfu_models.WebsocketReconnectStrategy{
+			strategyFast, strategyFast, strategyRejoin,
+		}, strategies)
+	})
+
+	t.Run("escalates immediately when SFU rejects FAST with signal error", func(t *testing.T) {
+		t.Parallel()
+
+		call := newUnconnectedCall(t)
+		setNextReconnectStrategy(call, strategyFast)
+
+		var strategies []sfu_models.WebsocketReconnectStrategy
+		runMonitorHealth(t, call, func(n int, strategy sfu_models.WebsocketReconnectStrategy) error {
+			strategies = append(strategies, strategy)
+			if n == 1 {
+				return signal.NewError(sfu_models.ErrorCode_ERROR_CODE_PARTICIPANT_NOT_FOUND, "participant not found", true)
+			}
+			setNextReconnectStrategy(call, strategyDisconnect)
+			return nil
+		})
+
+		require.Equal(t, []sfu_models.WebsocketReconnectStrategy{
+			strategyFast, strategyRejoin,
+		}, strategies)
+	})
 }
