@@ -332,6 +332,7 @@ type Call struct {
 
 	probeCancelMu           sync.Mutex
 	probeCancel             context.CancelFunc
+	probeGen                uint64
 	hasMigratedForBetterSFU atomic.Bool
 
 	GetCred GetCredentialsFunc

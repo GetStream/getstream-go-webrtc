@@ -536,11 +536,15 @@ func (c *Call) probeFastJoinCandidatesInBackground(candidates []models.SFUCandid
 	if prev := c.probeCancel; prev != nil {
 		prev()
 	}
+	c.probeGen++
+	probeGen := c.probeGen
 	c.probeCancel = cancel
 	c.probeCancelMu.Unlock()
 	defer func() {
 		c.probeCancelMu.Lock()
-		c.probeCancel = nil
+		if c.probeGen == probeGen {
+			c.probeCancel = nil
+		}
 		c.probeCancelMu.Unlock()
 		cancel()
 	}()
@@ -597,6 +601,16 @@ func (c *Call) probeFastJoinCandidatesInBackground(candidates []models.SFUCandid
 	}
 
 	if canMigrate {
+		if attached := c.attached.Load(); attached != nil {
+			select {
+			case <-*attached:
+			case <-probeCtx.Done():
+				return
+			}
+		}
+		if probeCtx.Err() != nil || c.connState.Load() != CallConnectionStateConnected {
+			return
+		}
 		c.logger.WithFields(map[string]any{
 			"from_sfu": connectedSFUID,
 			"to_sfu":   decision.TargetSFUID,
