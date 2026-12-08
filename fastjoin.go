@@ -474,6 +474,14 @@ func (c *Call) fastJoined(
 	now := time.Now()
 	c.joinFlow.Store(JoinFlowFast)
 	cred := c.credentials()
+	if state := c.coordinatorState.Load(); state != nil {
+		next := *state
+		next.Url = cred.Server.URL
+		next.Token = cred.Token
+		next.WebsocketUrl = cred.Server.WsEndpoint
+		next.EdgeName = cred.Server.EdgeName
+		c.coordinatorState.Store(&next)
+	}
 	// Reconnects and migrations go through the coordinator's join.
 	c.GetCred = c.cc.legacyCredentials(c.callCtx, c.Type, c.Id, options.coordinatorRequest(), cred)
 	c.cc.watchCall(c.callCtx, c.Type, c.Id)
