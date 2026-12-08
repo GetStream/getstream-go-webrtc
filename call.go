@@ -1531,6 +1531,9 @@ func (c *Call) restorePublishedTracks() error {
 	}
 	c.publishedTracksMu.Lock()
 	defer c.publishedTracksMu.Unlock()
+	if len(c.publishedTracks) == 0 {
+		return nil
+	}
 	for _, t := range c.publishedTracks {
 		if len(t.tracks) == 1 {
 			if _, err := pub.AddTrack(t.info, t.tracks[0]); err != nil {
@@ -1839,8 +1842,15 @@ func (c *Call) monitorHealth() {
 			}
 			// Bound every reconnect attempt to AttemptTimeout and tie it to
 			// callCtx so a silent socket or half-open dial during a network
-			// reset cannot wedge monitorHealth permanently.
-			attemptCtx, cancelAttempt := context.WithTimeout(c.callCtx, cfg.AttemptTimeout)
+			// reset cannot wedge monitorHealth permanently. Cap FAST attempts
+			// at fastReconnectAttemptTimeout so a TCP blackhole retries fresh
+			// SYNs promptly instead of sitting in the OS TCP SYN backoff hole.
+			attemptTimeout := cfg.AttemptTimeout
+			if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST &&
+				attemptTimeout > fastReconnectAttemptTimeout {
+				attemptTimeout = fastReconnectAttemptTimeout
+			}
+			attemptCtx, cancelAttempt := context.WithTimeout(c.callCtx, attemptTimeout)
 			err := c.runReconnect(attemptCtx, strategy)
 			cancelAttempt()
 			if err != nil {

@@ -1,6 +1,7 @@
 package rtc
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -48,6 +49,11 @@ const (
 	// lookup, SFU dial, join handshake, and state restoration) so a half-open socket
 	// or silent peer during a network reset cannot wedge monitorHealth permanently.
 	defaultReconnectAttemptTimeout = 10 * time.Second
+
+	// fastReconnectAttemptTimeout caps a single FAST reconnect attempt so a
+	// silent TCP blackhole retries fresh dials promptly instead of stalling in
+	// the OS TCP SYN exponential backoff window while UDP media is still healthy.
+	fastReconnectAttemptTimeout = 4 * time.Second
 )
 
 // ReconnectConfig bounds how aggressively a dropped call is reconnected. Zero
@@ -215,8 +221,9 @@ func newRejoinLimiter(cfg ReconnectConfig) *ratelimit.SlidingWindow {
 
 // isFastReconnectTransportError reports whether a FAST reconnect failed at the
 // transport layer before the SFU rejected the session (for example, TCP
-// connection refused or reset during a brief signaling-only outage). Timeouts
-// are excluded so a stalled full-attempt blackhole still escalates promptly.
+// connection refused, reset, or dial timeout during a signaling-only outage).
+// On the next iteration canFastReconnect enforces the SFU's fast-reconnect
+// deadline and media health, escalating to REJOIN as soon as either expires.
 func isFastReconnectTransportError(err error) bool {
 	if err == nil {
 		return false
@@ -229,14 +236,13 @@ func isFastReconnectTransportError(err error) bool {
 	if errors.As(err, &coordErr) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return !netErr.Timeout()
-	}
-	return false
+	return errors.As(err, &netErr)
 }
 
 // consumesRejoinBudget reports whether a strategy is expensive enough to be
