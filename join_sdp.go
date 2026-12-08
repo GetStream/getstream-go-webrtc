@@ -1,9 +1,9 @@
 package rtc
 
 import (
-	"github.com/GetStream/getstream-go-webrtc/internal/xerr"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/GetStream/getstream-go-webrtc/internal/xerr"
 	"github.com/GetStream/getstream-go-webrtc/logger"
 	"github.com/GetStream/getstream-go-webrtc/pc"
 )
@@ -34,6 +34,12 @@ func joinSDPFromMediaEngine(
 		}
 	}
 
+	peerConfig.SettingEngine.DisableMediaEngineCopy(true)
+	if len(peerConfig.Config.Certificates) == 0 {
+		if cert, err := pc.CachedDTLSCertificate(); err == nil {
+			peerConfig.Config.Certificates = []webrtc.Certificate{*cert}
+		}
+	}
 	api := webrtc.NewAPI(
 		webrtc.WithMediaEngine(mediaEngine),
 		webrtc.WithSettingEngine(peerConfig.SettingEngine),
