@@ -638,6 +638,9 @@ func (c *Call) migrateToTargetSFU(ctx context.Context, targetSFUID string) error
 	if st := c.coordinatorState.Load(); st != nil && st.JoinCallRequest != nil {
 		req = *st.JoinCallRequest
 	}
+	if req.Location == "" {
+		req.Location = LocationAuto
+	}
 	req.MigratingFrom = &prevSFUID
 	req.MigratingFromList = &[]string{prevSFUID}
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,4 +83,77 @@ func TestJoinSendsLocationAuto(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFastJoinReconnectRejoinSendsLocationAuto guards against a fast-joined
+// call storing an empty Location in its coordinator JoinCallRequest: without
+// defaulting LocationAuto, every subsequent REJOIN or MIGRATE fails with HTTP
+// 400 "location is a required field" from the coordinator.
+func TestFastJoinReconnectRejoinSendsLocationAuto(t *testing.T) {
+	t.Parallel()
+
+	const userID = "fastjoin-location-user"
+	sfu := testutil.NewFakeSFU()
+	t.Cleanup(sfu.Close)
+	token, err := testutil.GenerateToken("test-api-key", "test-api-secret", userID, time.Hour)
+	require.NoError(t, err)
+
+	cred := fakeSFUCredentials(sfu, "sfu-fake", token.Token)
+	var mu sync.Mutex
+	var joinLocations []string
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req models.JoinCallRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Location == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"code":4,"StatusCode":400,"message":"JoinCall failed with error: \"location is a required field\""}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/fast_join") {
+			_ = json.NewEncoder(w).Encode(models.FastJoinCallResponse{
+				Candidates: []models.SFUCandidate{{
+					Server:     cred.Server,
+					Token:      cred.Token,
+					SetupGrant: "grant-1",
+				}},
+			})
+			return
+		}
+		mu.Lock()
+		joinLocations = append(joinLocations, req.Location)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(models.JoinCallResponse{Credentials: cred})
+	}))
+	t.Cleanup(coord.Close)
+
+	client, err := NewClient(token.APIKey, User{ID: userID}, StaticToken(token.Token),
+		WithCoordinatorOptions(coordinator.ApiURL(coord.URL)), WithoutCoordinatorWS())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	call := client.Call(testutil.DefaultCallType, "fastjoin-location-call")
+	call.onceConnect.Do(func() {})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = call.Join(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = call.Leave("test over") })
+	require.Equal(t, JoinFlowFast, call.JoinFlow())
+	require.NotNil(t, call.GetState().JoinCallRequest)
+	require.Equal(t, LocationAuto, call.GetState().JoinCallRequest.Location)
+
+	// Rejoin and migrate both reload credentials through GetCred(true, ...).
+	_, err = call.GetCred(true, "")
+	require.NoError(t, err, "REJOIN credential reload must send location=auto")
+	_, err = call.GetCred(true, "sfu-fake")
+	require.NoError(t, err, "MIGRATE credential reload must send location=auto")
+
+	mu.Lock()
+	require.Equal(t, []string{LocationAuto, LocationAuto}, joinLocations)
+	mu.Unlock()
 }

@@ -1125,6 +1125,9 @@ func (c *Client) legacyCredentials(
 			return first, nil
 		}
 		req := joinCallRequest
+		if req.Location == "" {
+			req.Location = LocationAuto
+		}
 		if excludeSFUID != "" {
 			req.MigratingFrom = &excludeSFUID
 		}
