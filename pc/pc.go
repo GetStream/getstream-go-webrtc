@@ -29,9 +29,19 @@ const (
 	// than pion's one second.
 	dtlsRetransmissionInterval = 100 * time.Millisecond
 
-	iceDisconnectedTimeout = 10 * time.Second
+	iceDisconnectedTimeout = 5 * time.Second
 	iceFailedTimeout       = 10 * time.Second
-	iceKeepaliveInterval   = 3 * time.Second
+	iceKeepaliveInterval   = 2 * time.Second
+
+	// Fast ICE candidate acceptance waits: pion's defaults hold srflx for 500ms,
+	// prflx for 1000ms, and relay for 2000ms. Direct UDP host/srflx checks complete
+	// well before TURN allocation finishes, so tightening these saves ~1.8s on
+	// UDP-blocked TURN-TCP networks without preferring relay over direct UDP.
+	iceHostAcceptanceMinWait  = 0
+	iceSrflxAcceptanceMinWait = 0
+	icePrflxAcceptanceMinWait = 50 * time.Millisecond
+	iceRelayAcceptanceMinWait = 200 * time.Millisecond
+	iceSTUNGatherTimeout      = 500 * time.Millisecond
 
 	// Once ICE connects, DTLS gets three times as long as ICE took, within
 	// these bounds, before the transport is reported failed.
@@ -234,6 +244,11 @@ func newPeerConnection(params TransportParams) (*webrtc.PeerConnection, error) {
 	// for, and browsers never send one either.
 	se.SetDTLSInsecureSkipHelloVerify(true)
 	se.SetICETimeouts(params.iceTimeouts())
+	se.SetHostAcceptanceMinWait(iceHostAcceptanceMinWait)
+	se.SetSrflxAcceptanceMinWait(iceSrflxAcceptanceMinWait)
+	se.SetPrflxAcceptanceMinWait(icePrflxAcceptanceMinWait)
+	se.SetRelayAcceptanceMinWait(iceRelayAcceptanceMinWait)
+	se.SetSTUNGatherTimeout(iceSTUNGatherTimeout)
 	// Offer the WARP connection setup (draft-uberti-tsvwg-warp) that the SFU negotiates in
 	// band: DTLS 1.3, and DTLS in the ICE checks (SPED). An SFU without them answers as
 	// before, so the connection falls back to DTLS 1.2 after ICE.

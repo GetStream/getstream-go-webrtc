@@ -40,6 +40,10 @@ const (
 	// backstop behind the health check, so it only needs to be comfortably
 	// longer than DefaultHealthCheckTimeout.
 	DefaultReadTimeout = 30 * time.Second
+
+	// DefaultJoinTimeout bounds Dial and Join when the caller's context has no
+	// deadline, so a silent or half-open SFU websocket cannot block forever.
+	DefaultJoinTimeout = 10 * time.Second
 )
 
 type options struct {
@@ -334,6 +338,11 @@ func (d *Dialed) Close() {
 // fast join dials while its FastJoin is in flight, and attaches once the SFU has
 // created the participant.
 func (c *Client) Dial(ctx context.Context) (*Dialed, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.joinTimeout())
+		defer cancel()
+	}
 	endpoint := c.cred.Load().Server.WsEndpoint
 	wsConn, err := wsdial.Dial(ctx, endpoint, c.dial, c.tlsConfig)
 	if err != nil {
@@ -356,10 +365,19 @@ func (c *Client) Dial(ctx context.Context) (*Dialed, error) {
 				return nil, err
 			}
 			return &msg, nil
-		})
+		},
+	)
 
 	conn := websocket.NewConnection[sfu_events.SfuEvent, sfu_events.SfuRequest](wsConn, true, websocket.FormatBinary, codec)
 	return &Dialed{conn: conn, endpoint: endpoint}, nil
+}
+
+// joinTimeout bounds Dial and Join when the caller's context carries no deadline.
+func (c *Client) joinTimeout() time.Duration {
+	if c.readTimeout > 0 && c.readTimeout < DefaultJoinTimeout {
+		return c.readTimeout
+	}
+	return DefaultJoinTimeout
 }
 
 // Join sends joinRequest on a dialed websocket and waits for the SFU's JoinResponse.
@@ -367,15 +385,30 @@ func (c *Client) Dial(ctx context.Context) (*Dialed, error) {
 func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_events.JoinRequest) (*sfu_events.JoinResponse, error) {
 	conn, endpoint := dialed.conn, dialed.endpoint
 
+	// Close the socket promptly if ctx is cancelled while Write or Read is blocked,
+	// even before the deadline expires.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+
 	// Every path out of here other than a JoinResponse abandons conn: without
 	// this the websocket stays open with nothing reading it, and a first join
 	// retrying twenty times leaks twenty of them.
 	joined := false
 	defer func() {
+		stopCancel()
 		if !joined {
 			_ = conn.Close()
 		}
 	}()
+
+	// Always enforce a handshake deadline even when the caller passed a context
+	// without one: an SFU that accepts the websocket and then goes quiet produces
+	// no transport error, so without a deadline Write/Read would block forever.
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(c.joinTimeout())
+	}
 
 	c.Tracing.Load().Emit(rtcstats.SignalWSJoinRequestEvent, joinRequest)
 	msg := &sfu_events.SfuRequest{
@@ -383,17 +416,18 @@ func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_even
 			JoinRequest: joinRequest,
 		},
 	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return nil, xerr.Wrap(err)
+	}
 	if err := conn.Write(msg); err != nil {
 		return nil, xerr.Wrap(err)
 	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		return nil, xerr.Wrap(err)
+	}
 
-	// An SFU that accepts the websocket and then goes quiet produces no
-	// transport error, so this read is the only place the caller's join
-	// deadline can be enforced.
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetReadDeadline(deadline); err != nil {
-			return nil, xerr.Wrap(err)
-		}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, xerr.Wrap(err)
 	}
 	response, err := conn.Read()
 	if err != nil {
@@ -407,11 +441,23 @@ func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_even
 
 	switch evt := response.EventPayload.(type) {
 	case *sfu_events.SfuEvent_JoinResponse:
+		if !stopCancel() {
+			// ctx was cancelled concurrently and AfterFunc is closing conn; do not
+			// install an already-closing connection.
+			if ctx.Err() != nil {
+				return nil, xerr.Wrap(ctx.Err())
+			}
+			return nil, xerr.Error("join cancelled")
+		}
 		joined = true
+		// Install conn BEFORE starting readLoop/pingHandler so an immediate
+		// read error's CompareAndSwap(conn, nil) cannot race ahead of Store
+		// and leave a dead connection installed forever.
+		if prev := c.conn.Swap(conn); prev != nil && prev != conn {
+			_ = prev.Close()
+		}
 		go c.readLoop(conn)
 		go c.pingHandler(conn)
-		// todo what to do with prev connection
-		c.conn.Store(conn)
 		c.handle(response)
 		return response.GetJoinResponse(), nil
 	case *sfu_events.SfuEvent_Error:
@@ -431,7 +477,10 @@ func (c *Client) GetConnection() *websocket.Connection[sfu_events.SfuEvent, sfu_
 }
 
 func (c *Client) pingHandler(conn *websocket.Connection[sfu_events.SfuEvent, sfu_events.SfuRequest]) {
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+		c.conn.CompareAndSwap(conn, nil)
+	}()
 	ticker := time.NewTicker(c.healthCheckInterval)
 	defer ticker.Stop()
 
@@ -448,14 +497,16 @@ func (c *Client) pingHandler(conn *websocket.Connection[sfu_events.SfuEvent, sfu
 		}
 
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		err := conn.Write(&sfu_events.SfuRequest{
 			RequestPayload: &sfu_events.SfuRequest_HealthCheckRequest{
 				HealthCheckRequest: &sfu_events.HealthCheckRequest{},
 			},
 		})
-		//
+		_ = conn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			c.logger.Error("failed to send health check request", err)
+			return
 		}
 	}
 }

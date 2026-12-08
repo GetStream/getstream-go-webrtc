@@ -13,7 +13,7 @@ const (
 	// to recover from the "disconnected" state on its own before ICE is
 	// restarted. Short interruptions (a route change, a few lost packets) clear
 	// up by themselves, and restarting immediately would churn for nothing.
-	defaultDisconnectedICERestartDelay = 2500 * time.Millisecond
+	defaultDisconnectedICERestartDelay = 1500 * time.Millisecond
 
 	// defaultMaxICERestartsWithoutRecovery bounds how many ICE restarts may be
 	// attempted before the connection is declared unrecoverable and the call

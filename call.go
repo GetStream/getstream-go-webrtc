@@ -674,7 +674,7 @@ func (c *Call) rejoinReconnect(ctx context.Context) error {
 	if err != nil {
 		return xerr.Wrap(err)
 	}
-	return c.restorePublishedAndSubscribedTracks()
+	return c.restorePublishedAndSubscribedTracks(ctx)
 }
 
 func (c *Call) fastReconnect(ctx context.Context) error {
@@ -758,7 +758,7 @@ func (c *Call) migrateToNewSFU(
 	if _, err := c.Join(ctx, opts...); err != nil {
 		return xerr.Wrap(err)
 	}
-	if err := c.restorePublishedAndSubscribedTracks(); err != nil {
+	if err := c.restorePublishedAndSubscribedTracks(ctx); err != nil {
 		return xerr.Wrap(err)
 	}
 
@@ -1513,11 +1513,11 @@ func sameSubscriptions(current, next []*signal_rpc.TrackSubscriptionDetails) boo
 	return true
 }
 
-func (c *Call) restorePublishedAndSubscribedTracks() error {
+func (c *Call) restorePublishedAndSubscribedTracks(ctx context.Context) error {
 	if err := c.restorePublishedTracks(); err != nil {
 		return err
 	}
-	return c.restoreSubscribedTracks()
+	return c.restoreSubscribedTracks(ctx)
 }
 
 func (c *Call) restorePublishedTracks() error {
@@ -1544,16 +1544,19 @@ func (c *Call) restorePublishedTracks() error {
 	return nil
 }
 
-func (c *Call) restoreSubscribedTracks() error {
+func (c *Call) restoreSubscribedTracks(ctx context.Context) error {
 	c.subscribedTracksMu.Lock()
 	tracks := c.subscribedTracks
 	c.subscribedTracksMu.Unlock()
 	c.logger.Info("restoring subscribed tracks", tracks)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	restoreCtx, cancel := context.WithTimeout(ctx, time.Second*5)
 	defer cancel()
 	// Not SubscribeToTracks: the SFU on the other end of a reconnect has no idea
 	// what this client was subscribed to, so the dedup check must not apply.
-	return c.sendSubscriptions(ctx, tracks)
+	return c.sendSubscriptions(restoreCtx, tracks)
 }
 
 // participantStore returns the call's participant store, or nil before the
@@ -1782,11 +1785,15 @@ func (c *Call) monitorHealth() {
 	backoff := c.reconnectBackoff
 
 	for {
+		if c.callCtx.Err() != nil {
+			break
+		}
+
 		// Get the current connection
 		conn := c.Client().GetConnection()
 
-		if conn == nil {
-			// Connection is nil, attempt to reconnect
+		if conn == nil || conn.IsClosed() {
+			// Connection is nil or already closed, attempt to reconnect
 			c.logger.Warn("No signal connection, attempting to reconnect")
 			c.connState.Store(CallConnectionStateConnecting)
 			c.markDisconnected()
@@ -1830,7 +1837,12 @@ func (c *Call) monitorHealth() {
 				c.fastReconnectAttempts.Add(1)
 			}
 
-			err := c.runReconnect(context.Background(), strategy)
+			// Bound every reconnect attempt to AttemptTimeout and tie it to
+			// callCtx so a silent socket or half-open dial during a network
+			// reset cannot wedge monitorHealth permanently.
+			attemptCtx, cancelAttempt := context.WithTimeout(c.callCtx, cfg.AttemptTimeout)
+			err := c.runReconnect(attemptCtx, strategy)
+			cancelAttempt()
 			if err != nil {
 				if !coordinator.IsRetryableError(err) {
 					if c.unretryableErrorHandler != nil {
@@ -1839,7 +1851,9 @@ func (c *Call) monitorHealth() {
 				}
 
 				c.logger.WithField("err", err).Warnf("Failed to reconnect, retrying in %s", backoff)
-				time.Sleep(backoff)
+				if !sleepCtx(c.callCtx, backoff) {
+					break
+				}
 				backoff = cfg.nextReconnectBackoff(backoff)
 				c.mu.Lock()
 				c.nextReconnectStrategy = escalateReconnectStrategy(c.nextReconnectStrategy)
@@ -1865,6 +1879,8 @@ func (c *Call) monitorHealth() {
 
 		// Connection is not nil, wait for events
 		select {
+		case <-c.callCtx.Done():
+			return
 		case <-conn.Liveness():
 			// Connection is dead
 			c.logger.Warn("Signal connection lost")

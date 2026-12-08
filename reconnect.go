@@ -38,6 +38,11 @@ const (
 	// confirm a migration. Two sets of peer connections are open for this whole
 	// window, so a silent SFU must not hold it open indefinitely.
 	defaultMigrationCompleteTimeout = 7 * time.Second
+
+	// defaultReconnectAttemptTimeout bounds a single reconnect attempt (coordinator
+	// lookup, SFU dial, join handshake, and state restoration) so a half-open socket
+	// or silent peer during a network reset cannot wedge monitorHealth permanently.
+	defaultReconnectAttemptTimeout = 10 * time.Second
 )
 
 // ReconnectConfig bounds how aggressively a dropped call is reconnected. Zero
@@ -68,6 +73,10 @@ type ReconnectConfig struct {
 	// MigrationCompleteTimeout is how long a migration waits for the SFU it is
 	// leaving to confirm the handover before failing and escalating.
 	MigrationCompleteTimeout time.Duration
+
+	// AttemptTimeout bounds a single reconnect attempt before failing, backing
+	// off, and escalating. Zero falls back to defaultReconnectAttemptTimeout.
+	AttemptTimeout time.Duration
 }
 
 func defaultReconnectConfig() ReconnectConfig {
@@ -79,6 +88,7 @@ func defaultReconnectConfig() ReconnectConfig {
 		RejoinLimit:                   defaultRejoinLimit,
 		RejoinWindow:                  defaultRejoinWindow,
 		MigrationCompleteTimeout:      defaultMigrationCompleteTimeout,
+		AttemptTimeout:                defaultReconnectAttemptTimeout,
 	}
 }
 
@@ -104,6 +114,9 @@ func (c ReconnectConfig) withDefaults() ReconnectConfig {
 	}
 	if c.MigrationCompleteTimeout <= 0 {
 		c.MigrationCompleteTimeout = d.MigrationCompleteTimeout
+	}
+	if c.AttemptTimeout <= 0 {
+		c.AttemptTimeout = d.AttemptTimeout
 	}
 	// DisconnectionTimeout intentionally keeps its zero value, which disables it.
 	return c

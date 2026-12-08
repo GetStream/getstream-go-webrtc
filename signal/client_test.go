@@ -595,3 +595,70 @@ func TestRPCTransportIsSharedBetweenClients(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(2), conns.Load(), "a client without it opens its own")
 }
+
+// TestConnectWithoutDeadlineEnforcesFallbackJoinTimeout guards against a caller
+// passing context.Background() to Connect when the SFU accepts the websocket
+// and never answers JoinRequest: Join must still time out and close the socket.
+func TestConnectWithoutDeadlineEnforcesFallbackJoinTimeout(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU(testutil.WithJoinHandler(func(*sfu_events.JoinRequest) *sfu_events.SfuEvent {
+		return nil
+	}))
+	defer sfu.Close()
+
+	client := signal.NewClient(models.Credentials{
+		Token:  sfuToken,
+		Server: models.SFUResponse{URL: sfu.URL(), WsEndpoint: sfu.WsEndpoint()},
+	}, signal.NoOpHandler{}, signal.WithReadTimeout(200*time.Millisecond))
+	t.Cleanup(func() { _ = client.Close() })
+
+	connected := make(chan error, 1)
+	go func() {
+		_, err := client.Connect(context.Background(), &sfu_events.JoinRequest{SessionId: "test-session"})
+		connected <- err
+	}()
+
+	select {
+	case err := <-connected:
+		require.Error(t, err)
+		require.Nil(t, client.GetConnection())
+	case <-time.After(awaitTimeout):
+		t.Fatal("Connect hung forever without a context deadline")
+	}
+
+	requireWebsocketClosed(t, sfu)
+}
+
+// TestConnectUnblocksPromptlyOnContextCancel verifies that cancelling a
+// deadline-less context unblocks a waiting Join immediately instead of waiting
+// for the fallback timeout.
+func TestConnectUnblocksPromptlyOnContextCancel(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU(testutil.WithJoinHandler(func(*sfu_events.JoinRequest) *sfu_events.SfuEvent {
+		return nil
+	}))
+	defer sfu.Close()
+
+	client := newClient(t, sfu, signal.NoOpHandler{})
+	ctx, cancel := context.WithCancel(context.Background())
+
+	connected := make(chan error, 1)
+	go func() {
+		_, err := client.Connect(ctx, &sfu_events.JoinRequest{SessionId: "test-session"})
+		connected <- err
+	}()
+
+	time.AfterFunc(80*time.Millisecond, cancel)
+
+	select {
+	case err := <-connected:
+		require.Error(t, err)
+		require.Nil(t, client.GetConnection())
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect did not unblock promptly when its context was cancelled")
+	}
+
+	requireWebsocketClosed(t, sfu)
+}
