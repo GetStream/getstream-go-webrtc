@@ -30,9 +30,9 @@ const (
 	dtlsRetransmissionInterval = 100 * time.Millisecond
 	dtlsHandshakeTimeout       = time.Minute
 
-	iceDisconnectedTimeout = 10 * time.Second
+	iceDisconnectedTimeout = 5 * time.Second
 	iceFailedTimeout       = 10 * time.Second
-	iceKeepaliveInterval   = 3 * time.Second
+	iceKeepaliveInterval   = 2 * time.Second
 
 	// Fast ICE candidate acceptance waits: pion's defaults hold srflx for 500ms,
 	// prflx for 1000ms, and relay for 2000ms. Direct UDP host/srflx checks complete

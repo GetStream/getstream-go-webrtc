@@ -445,7 +445,8 @@ func TestRestorePublishedAndSubscribedTracks(t *testing.T) {
 	call, _ := joinFakeSFU(t, sfu)
 
 	audioTrack, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "stream-audio")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "stream-audio",
+	)
 	require.NoError(t, err)
 	info := &sfu_models.TrackInfo{
 		TrackId:   "restored-audio",
@@ -457,7 +458,7 @@ func TestRestorePublishedAndSubscribedTracks(t *testing.T) {
 		{UserId: "alice", SessionId: "session-a", TrackType: sfu_models.TrackType_TRACK_TYPE_VIDEO},
 	}
 
-	require.NoError(t, call.restorePublishedAndSubscribedTracks())
+	require.NoError(t, call.restorePublishedAndSubscribedTracks(context.Background()))
 
 	subs, err := testutil.NextRPCRequest[*signal_rpc.UpdateSubscriptionsRequest](sfu, 5*time.Second)
 	require.NoError(t, err)

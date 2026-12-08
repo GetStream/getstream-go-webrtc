@@ -490,3 +490,113 @@ func TestGetReconnectOptionsCountsAttempts(t *testing.T) {
 		require.Equal(t, want, applied.reconnectDetails.GetReconnectAttempt())
 	}
 }
+
+// TestMonitorHealthBoundsReconnectAttemptAndEscalates guards against a silent
+// dial or join handshake wedging monitorHealth forever: each reconnect attempt
+// gets a deadline-bounded context derived from callCtx, times out on its own,
+// and escalates from FAST to REJOIN.
+func TestMonitorHealthBoundsReconnectAttemptAndEscalates(t *testing.T) {
+	t.Parallel()
+
+	call := newUnconnectedCall(t)
+	call.cc.reconnectConfig.AttemptTimeout = 100 * time.Millisecond
+	setNextReconnectStrategy(call, strategyFast)
+
+	var strategies []sfu_models.WebsocketReconnectStrategy
+	call.runReconnect = func(ctx context.Context, strategy sfu_models.WebsocketReconnectStrategy) error {
+		strategies = append(strategies, strategy)
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "monitorHealth must pass a deadline-bounded context to runReconnect")
+		require.WithinDuration(t, time.Now().Add(100*time.Millisecond), deadline, 250*time.Millisecond)
+
+		if len(strategies) == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		setNextReconnectStrategy(call, strategyDisconnect)
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call.monitorHealth()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("monitorHealth hung on a stalled reconnect attempt")
+	}
+
+	require.Equal(t, []sfu_models.WebsocketReconnectStrategy{strategyFast, strategyRejoin}, strategies)
+}
+
+// TestMonitorHealthExitsPromptlyOnCallCancelDuringBackoff verifies that
+// cancelling callCtx interrupts the reconnect backoff instead of blocking until
+// the sleep finishes.
+func TestMonitorHealthExitsPromptlyOnCallCancelDuringBackoff(t *testing.T) {
+	t.Parallel()
+
+	call := newUnconnectedCall(t)
+	call.reconnectBackoff = 5 * time.Second
+	call.cc.reconnectConfig.MaxBackoff = 5 * time.Second
+	setNextReconnectStrategy(call, strategyRejoin)
+
+	firstFailed := make(chan struct{})
+	call.runReconnect = func(_ context.Context, _ sfu_models.WebsocketReconnectStrategy) error {
+		close(firstFailed)
+		return errors.New("tcp reset")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call.monitorHealth()
+	}()
+
+	select {
+	case <-firstFailed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first reconnect attempt did not run")
+	}
+
+	// Give monitorHealth a moment to enter the backoff wait, then cancel.
+	time.Sleep(20 * time.Millisecond)
+	call.callCancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("monitorHealth did not exit promptly when callCtx was cancelled during backoff")
+	}
+}
+
+// TestMonitorHealthReconnectsWhenStoredConnIsAlreadyClosed ensures that if a
+// closed websocket is still stored in signal.Client, monitorHealth treats it as
+// disconnected and runs reconnect rather than spinning forever on Liveness().
+func TestMonitorHealthReconnectsWhenStoredConnIsAlreadyClosed(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU()
+	defer sfu.Close()
+
+	call, _ := joinFakeSFU(t, sfu)
+	conn := call.Client().GetConnection()
+	require.NotNil(t, conn)
+	require.NoError(t, conn.Close())
+
+	reconnected := make(chan sfu_models.WebsocketReconnectStrategy, 1)
+	runMonitorHealth(t, call, func(_ int, strategy sfu_models.WebsocketReconnectStrategy) error {
+		reconnected <- strategy
+		setNextReconnectStrategy(call, strategyDisconnect)
+		return nil
+	})
+
+	select {
+	case got := <-reconnected:
+		require.Equal(t, strategyRejoin, got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("monitorHealth never attempted to reconnect a closed connection")
+	}
+}
