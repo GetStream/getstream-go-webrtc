@@ -120,7 +120,7 @@ func (w *warmer) start() {
 func (w *warmer) connect(ctx context.Context, rawURLs []string) error {
 	var origins []string
 	for _, raw := range rawURLs {
-		if origin := originOf(raw); !slices.Contains(origins, origin) {
+		if origin := originOf(raw); origin != "" && !slices.Contains(origins, origin) {
 			origins = append(origins, origin)
 		}
 	}
@@ -149,7 +149,9 @@ func (w *warmer) preconnect(origins []string) {
 	}
 	for _, origin := range origins {
 		w.running.Go(func() {
-			if err := w.get(w.ctx, origin+"/"); err != nil && w.ctx.Err() == nil {
+			ctx, cancel := context.WithTimeout(w.ctx, warmTimeout)
+			defer cancel()
+			if err := w.get(ctx, origin+"/"); err != nil && w.ctx.Err() == nil {
 				w.logger.Debugf("preconnecting to %s: %v", origin, err)
 			}
 		})
