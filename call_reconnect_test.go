@@ -503,6 +503,13 @@ func TestMonitorHealthBoundsReconnectAttemptAndEscalates(t *testing.T) {
 
 	call := newUnconnectedCall(t)
 	call.cc.reconnectConfig.AttemptTimeout = 100 * time.Millisecond
+	call.cc.reconnectConfig.FallbackFastReconnectDeadline = 50 * time.Millisecond
+	call.fastReconnectViable = func() (bool, string) {
+		if since := call.disconnectedSince(); !since.IsZero() && time.Since(since) > call.fastReconnectDeadline() {
+			return false, "past fast reconnect deadline"
+		}
+		return true, ""
+	}
 	setNextReconnectStrategy(call, strategyFast)
 
 	var strategies []sfu_models.WebsocketReconnectStrategy
@@ -687,4 +694,29 @@ func TestMonitorHealthKeepsFastReconnectOnTransportErrorWhileViable(t *testing.T
 			strategyFast, strategyRejoin,
 		}, strategies)
 	})
+}
+
+// TestRestorePublishedTracksSkipsNegotiateWhenEmpty verifies that a receive-only
+// call with no published tracks does not trigger an empty SetPublisher offer
+// during REJOIN restoration.
+func TestRestorePublishedTracksSkipsNegotiateWhenEmpty(t *testing.T) {
+	t.Parallel()
+
+	setPublisherCalls := make(chan *signal_rpc.SetPublisherRequest, 1)
+	sfu := testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
+		SetPublisher: func(_ context.Context, req *signal_rpc.SetPublisherRequest) (*signal_rpc.SetPublisherResponse, error) {
+			setPublisherCalls <- req
+			return &signal_rpc.SetPublisherResponse{}, nil
+		},
+	}))
+	defer sfu.Close()
+
+	call, _ := joinFakeSFU(t, sfu)
+	require.NoError(t, call.restorePublishedTracks())
+
+	select {
+	case req := <-setPublisherCalls:
+		t.Fatalf("expected no SetPublisher RPC when no tracks are published, got %v", req)
+	case <-time.After(150 * time.Millisecond):
+	}
 }
