@@ -2,8 +2,8 @@ package models
 
 // FastJoinCallResponse is the coordinator's answer to fast_join: the call state join
 // returns, plus the SFUs the client may join, in the order to try them. The coordinator
-// makes no call to any SFU: the first SFU the client reaches creates the call from the
-// bus state (or a legacy candidate setup grant during rolling deploys).
+// makes no call to any SFU: it publishes call settings and explicit per-SFU allow keys to
+// the shard bus, and the first SFU the client reaches creates the call from bus state.
 type FastJoinCallResponse struct {
 	Call            CallResponse     `json:"call"`
 	Created         bool             `json:"created"`
@@ -16,14 +16,11 @@ type FastJoinCallResponse struct {
 }
 
 // SFUCandidate is one SFU a fast join may go to. Its token is bound to that SFU, so a
-// candidate's token, ICE servers and optional grant are only ever used with its own server.
+// candidate's token and ICE servers are only ever used with its own server.
 type SFUCandidate struct {
 	Server     SFUResponse         `json:"server"`
 	Token      string              `json:"token"`
 	IceServers []ICEServerResponse `json:"ice_servers"`
-	// SetupGrant is an optional legacy coordinator-signed call setup grant; omitted when call
-	// settings are delivered via the shard bus.
-	SetupGrant string `json:"setup_grant,omitempty"`
 	// SelectionReason records why the coordinator included this candidate
 	// (e.g. geoip_nearest, model_preferred, diverse_provider, diverse_datacenter, exploration).
 	SelectionReason string `json:"selection_reason,omitempty"`

@@ -127,7 +127,7 @@ func TestJoinCallRequestPath(t *testing.T) {
 }
 
 // TestFastJoinCallRequestPath is TestJoinCallRequestPath for fast_join, which answers
-// with candidate SFUs, each with its own token, ICE servers and grant, in order.
+// with candidate SFUs, each with its own token and ICE servers, in order.
 func TestFastJoinCallRequestPath(t *testing.T) {
 	t.Parallel()
 
@@ -147,8 +147,7 @@ func TestFastJoinCallRequestPath(t *testing.T) {
 				{
 					"server": {"url": "https://sfu-1.example.com/twirp", "ws_endpoint": "wss://sfu-1.example.com/ws", "edge_name": "sfu-1"},
 					"token": "sfu-1-token",
-					"ice_servers": [{"urls": ["turn:turn-1.example.com:3478"], "username": "u1", "password": "p1"}],
-					"setup_grant": "grant-1"
+					"ice_servers": [{"urls": ["turn:turn-1.example.com:3478"], "username": "u1", "password": "p1"}]
 				},
 				{
 					"server": {"url": "https://sfu-2.example.com/twirp", "ws_endpoint": "wss://sfu-2.example.com/ws", "edge_name": "sfu-2"},
@@ -178,9 +177,7 @@ func TestFastJoinCallRequestPath(t *testing.T) {
 	require.Equal(t, "wss://sfu-1.example.com/ws", first.Server.WsEndpoint)
 	require.Equal(t, "sfu-1-token", first.Token)
 	require.Equal(t, []string{"turn:turn-1.example.com:3478"}, first.IceServers[0].Urls)
-	require.Equal(t, "grant-1", resp.Candidates[0].SetupGrant)
 	require.Equal(t, "sfu-2-token", resp.Candidates[1].Token)
-	require.Empty(t, resp.Candidates[1].SetupGrant, "bus-backed coordinator omits setup_grant")
 }
 
 // A coordinator without fast_join answers it with a plain 404: the join goes the

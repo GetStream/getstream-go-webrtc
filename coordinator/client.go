@@ -274,9 +274,9 @@ func (c *Client) JoinCall(
 }
 
 // FastJoinCall is JoinCall for the fast join: instead of credentials for one SFU the
-// coordinator has already set the call up on, it returns candidate SFUs, each with a
-// setup grant that lets it create the call itself. A coordinator without the endpoint
-// answers 404, which IsNotFound reports.
+// coordinator has already set the call up on, it publishes call settings and explicit
+// per-SFU allow keys to the shard bus and returns candidate SFUs. A coordinator without
+// the endpoint answers 404, which IsNotFound reports.
 func (c *Client) FastJoinCall(
 	ctx context.Context,
 	_type string,

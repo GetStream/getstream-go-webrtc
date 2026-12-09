@@ -128,8 +128,12 @@ func (f *fakeCoordinator) fastJoinCandidates(req models.JoinCallRequest) []model
 func (f *fakeCoordinator) serveFastJoin(sfus ...*testutil.FakeSFU) {
 	candidates := make([]models.SFUCandidate, len(sfus))
 	for i, sfu := range sfus {
-		cred := fakeSFUCredentials(sfu, fmt.Sprintf("sfu-fake-%d", i+1), f.token)
-		candidates[i] = models.SFUCandidate{Server: cred.Server, Token: cred.Token, SetupGrant: fmt.Sprintf("grant-%d", i+1)}
+		tok := f.token
+		if i > 0 {
+			tok = fmt.Sprintf("%s-%d", f.token, i+1)
+		}
+		cred := fakeSFUCredentials(sfu, fmt.Sprintf("sfu-fake-%d", i+1), tok)
+		candidates[i] = models.SFUCandidate{Server: cred.Server, Token: cred.Token}
 	}
 	f.candidates.Store(&candidates)
 }

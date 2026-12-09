@@ -56,10 +56,10 @@ type config struct {
 	CallType string
 	Debug    bool
 	DAG      bool
-	// BreakCandidates is how many of each fast join's candidates get a broken setup
-	// grant (-break-candidates, fastjoinfault builds only), so the join falls back.
+	// BreakCandidates is how many of each fast join's candidates get a broken token
+	// (-break-candidates, fastjoinfault builds only), so the join falls back.
 	BreakCandidates int
-	// BreakRounds is how many of each fast join's fast_join answers get a broken grant
+	// BreakRounds is how many of each fast join's fast_join answers get a broken token
 	// on every candidate (-break-rounds, fastjoinfault builds only): 1 makes the join ask
 	// fast_join again with the SFUs that failed, 2 makes it fall back to the legacy join.
 	BreakRounds int

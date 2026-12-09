@@ -165,7 +165,7 @@ func (b *bench) join(ctx context.Context, client *rtc.Client, user, callID strin
 	return j, nil
 }
 
-// checkFallback checks that a join whose first candidates got broken grants was taken
+// checkFallback checks that a join whose first candidates got broken tokens was taken
 // by the candidate after them, and not by the pinned SFU, which is the first. With
 // -break-rounds, it checks that the second fast_join's candidates took it; which SFU
 // did is in the result, since the pinned one comes last only when there are others.
@@ -188,7 +188,7 @@ func (b *bench) checkFallback(j *joined) error {
 		return fmt.Errorf("%s: want the join taken by %s, sfu.fastjoin says %q", j.user, want+"N", fast.Note)
 	}
 	if b.cfg.SFU != "" && samePin(b.cfg.SFU, j.sfu()) {
-		return fmt.Errorf("%s: the pinned SFU %s took the join with a broken grant", j.user, b.cfg.SFU)
+		return fmt.Errorf("%s: the pinned SFU %s took the join with a broken token", j.user, b.cfg.SFU)
 	}
 	return nil
 }

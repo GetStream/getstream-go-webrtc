@@ -102,7 +102,7 @@ func fastJoinFallback(rec *jointrace.Recorder, start time.Time, err error) {
 
 const (
 	// fastJoinRounds is how many times fast_join is asked for candidates when none of
-	// them took the client: the grants of the first set may have expired.
+	// them took the client: the first set's tokens or bus allow keys may have expired.
 	fastJoinRounds = 2
 	// fastAttachTimeout bounds the websocket attach. The SFU drops a fast-joined
 	// participant whose websocket has not attached after 10 s.
@@ -236,7 +236,7 @@ func (c *Call) abandonFastJoin(rec *jointrace.Recorder) {
 // fastJoinSFU joins the first candidate SFU that takes the client. If none does, it
 // asks the coordinator for new candidates once, sending the SFUs that failed as
 // migrating_from_list: fast_join returns other SFUs first, and the same ones, with
-// new grants, when there are no others.
+// fresh credentials and bus allow keys, when there are no others.
 func (c *Call) fastJoinSFU(
 	ctx context.Context, options joinOptions, local fastJoinLocal, coord *models.FastJoinCallResponse, rec *jointrace.Recorder,
 ) (*sfu_events.JoinResponse, error) {
@@ -311,6 +311,7 @@ func (c *Call) joinCandidates(
 			return nil, err
 		}
 		cred := candidate.Credentials()
+		cred.Token = breakFastJoinToken(round.n, i, cred.Token)
 		client := signal.NewClient(cred, c, c.signalOptions()...)
 		c.getPeer().client.Store(client)
 		c.SetCredentials(cred)
@@ -320,8 +321,7 @@ func (c *Call) joinCandidates(
 		attempt := rec.Scratch()
 		attach := c.dialAttach(client, attempt)
 		stepCtx := jointrace.WithStep(ctx, attempt, jointrace.SFUFastJoin, jointrace.PeerSFU)
-		req := c.fastJoinRequest(options, local, candidate)
-		breakFastJoinGrant(round.n, i, req)
+		req := c.fastJoinRequest(options, local, cred.Token)
 		attemptStart := time.Now()
 		resp, err := c.fastJoinCandidate(stepCtx, client, req, i < len(candidates)-1)
 		outcome, err := fastJoinOutcome(resp, err)
@@ -383,10 +383,9 @@ func (c *Call) fastJoinCandidate(
 	return client.FastJoin(ctx, req)
 }
 
-func (c *Call) fastJoinRequest(options joinOptions, local fastJoinLocal, candidate models.SFUCandidate) *signal_rpc.FastJoinRequest {
+func (c *Call) fastJoinRequest(options joinOptions, local fastJoinLocal, token string) *signal_rpc.FastJoinRequest {
 	return &signal_rpc.FastJoinRequest{
-		Token:                     candidate.Token,
-		SetupGrant:                candidate.SetupGrant,
+		Token:                     token,
 		SessionId:                 c.SessionID.Load(),
 		UnifiedSessionId:          c.unifiedSessionID(),
 		PublisherSdp:              local.offer.sdp.SDP,
@@ -439,7 +438,7 @@ func fastJoinOutcome(resp *signal_rpc.FastJoinResponse, err error) (fastJoinResu
 		return fastJoinLegacy, err
 	}
 	// SFU_FULL and SFU_SHUTTING_DOWN created nothing; UNAUTHENTICATED is about this
-	// candidate's token or grant, and the next has its own.
+	// candidate's token or bus authorization, and the next has its own.
 	return fastJoinNext, err
 }
 
