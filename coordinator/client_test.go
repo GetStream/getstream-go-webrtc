@@ -3,9 +3,13 @@ package coordinator_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,10 +97,9 @@ func TestJoinCallRequestPath(t *testing.T) {
 
 	client := newTestClient(t, coordinator.ApiURL(srv.URL))
 
-	connectionID := "connection-1"
 	resp, err := client.JoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{
 		Location: "AMS",
-	}, &connectionID)
+	})
 	require.NoError(t, err)
 
 	require.Equal(t, http.MethodPost, got.method)
@@ -105,8 +108,7 @@ func TestJoinCallRequestPath(t *testing.T) {
 		"api_key":          "api-key",
 		"user_id":          "thierry",
 		"stream-auth-type": "jwt",
-		"connection_id":    "connection-1",
-	}, got.query)
+	}, got.query, "no connection_id: the join does not wait for the websocket")
 	// The coordinator wants the raw JWT, not a Bearer-prefixed one.
 	require.Equal(t, "jwt-token", got.auth)
 	require.Equal(t, "AMS", got.body.Location)
@@ -124,6 +126,144 @@ func TestJoinCallRequestPath(t *testing.T) {
 	}}, resp.Credentials.IceServers)
 }
 
+// TestFastJoinCallRequestPath is TestJoinCallRequestPath for fast_join, which answers
+// with candidate SFUs, each with its own token and ICE servers, in order.
+func TestFastJoinCallRequestPath(t *testing.T) {
+	t.Parallel()
+
+	var path, auth string
+	var query url.Values
+	var body models.JoinCallRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth, query = r.URL.Path, r.Header.Get("authorization"), r.URL.Query()
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &body))
+		w.Header().Set("Content-Type", "application/json")
+		_, err = io.WriteString(w, `{
+			"call": {"id": "the-call", "type": "default", "cid": "default:the-call"},
+			"duration": "1ms",
+			"candidates": [
+				{
+					"server": {"url": "https://sfu-1.example.com/twirp", "ws_endpoint": "wss://sfu-1.example.com/ws", "edge_name": "sfu-1"},
+					"token": "sfu-1-token",
+					"ice_servers": [{"urls": ["turn:turn-1.example.com:3478"], "username": "u1", "password": "p1"}]
+				},
+				{
+					"server": {"url": "https://sfu-2.example.com/twirp", "ws_endpoint": "wss://sfu-2.example.com/ws", "edge_name": "sfu-2"},
+					"token": "sfu-2-token"
+				}
+			]
+		}`)
+		require.NoError(t, err)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, coordinator.ApiURL(srv.URL),
+		coordinator.WithJoinQuery(map[string][]string{"sfu_id": {"sfu-2"}}))
+	resp, err := client.FastJoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{Location: "auto"})
+	require.NoError(t, err)
+
+	require.Equal(t, "/api/v2/video/call/default/the-call/fast_join", path)
+	require.Equal(t, "jwt-token", auth)
+	require.Equal(t, "sfu-2", query.Get("sfu_id"), "pinned like join")
+	require.NotContains(t, query, "connection_id")
+	require.Equal(t, "auto", body.Location)
+
+	require.Equal(t, "the-call", resp.Call.ID)
+	require.Len(t, resp.Candidates, 2)
+	first := resp.Candidates[0].Credentials()
+	require.Equal(t, "https://sfu-1.example.com/twirp", first.Server.URL)
+	require.Equal(t, "wss://sfu-1.example.com/ws", first.Server.WsEndpoint)
+	require.Equal(t, "sfu-1-token", first.Token)
+	require.Equal(t, []string{"turn:turn-1.example.com:3478"}, first.IceServers[0].Urls)
+	require.Equal(t, "sfu-2-token", resp.Candidates[1].Token)
+}
+
+// A coordinator without fast_join answers it with a plain 404: the join goes the
+// legacy way, which an unknown user's 404 must not be mistaken for.
+func TestFastJoinCallNotFound(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	client := newTestClient(t, coordinator.ApiURL(srv.URL))
+	_, err := client.FastJoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{})
+	require.Error(t, err)
+	require.True(t, coordinator.IsNotFound(err))
+	require.False(t, coordinator.IsUnknownUser(err))
+	require.True(t, coordinator.IsFastJoinUnavailable(err))
+}
+
+// IsFastJoinUnavailable tells a fast_join the deployment does not serve from the
+// handler's own refusals, which the legacy join would get too.
+func TestIsFastJoinUnavailable(t *testing.T) {
+	t.Parallel()
+
+	refusal := func(status, code int, handler, message string) error {
+		e := coordinator.NewError(code, fmt.Sprintf("%s failed with error: \"%s\"", handler, message), status/100 == 5)
+		e.Status = status
+		return e
+	}
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"switched off":            {refusal(404, 143, "FastJoinCall", "fast_join is turned off for this app; join with join"), true},
+		"switched off (factory)":  {refusal(404, 114, "FastJoinCall", "fast_join is turned off for this app; use join"), true},
+		"edge without route":      {refusal(404, 16, "", "Not Found"), true},
+		"router without route":    {&coordinator.Error{Message: "unexpected status code 404: 404 page not found", Status: 404}, true},
+		"call not found":          {refusal(404, 16, "FastJoinCall", "Can't find call with id default:x"), false},
+		"unknown user":            {refusal(404, 16, "FastJoinCall", "the user thierry does not exist"), false},
+		"deactivated user":        {refusal(404, 16, "FastJoinCall", "the user thierry was deactivated"), false},
+		"deleted user":            {refusal(404, 16, "FastJoinCall", "the user thierry was deleted"), false},
+		"blocked":                 {refusal(403, 17, "FastJoinCall", "User 'thierry' is blocked from the call"), false},
+		"no SFU":                  {refusal(500, 101, "FastJoinCall", "could not find any available server for this call, try again"), false},
+		"not a coordinator error": {io.EOF, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, coordinator.IsFastJoinUnavailable(tc.err))
+		})
+	}
+}
+
+// The coordinator's codes are its own: printing them under the SFU's names made code 101
+// read ERROR_CODE_PUBLISH_TRACKS_MISMATCH.
+func TestErrorPrintsTheCoordinatorCode(t *testing.T) {
+	t.Parallel()
+
+	e := coordinator.NewError(101, "could not find any available server for this call, try again", true)
+	require.Equal(t, "code: 101, message: could not find any available server for this call, try again", e.Error())
+	e.Status = 500
+	require.Equal(t, "code: 101, status: 500, message: could not find any available server for this call, try again", e.Error())
+	require.True(t, coordinator.IsJoinFlowFailure(e))
+	e.Status = 400
+	require.False(t, coordinator.IsJoinFlowFailure(e), "a join the request itself made impossible")
+}
+
+func TestJoinCallCarriesTheJoinQuery(t *testing.T) {
+	t.Parallel()
+
+	queries := make(chan map[string][]string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, coordinator.ApiURL(srv.URL),
+		coordinator.WithJoinQuery(map[string][]string{"sfu_id": {"sfu-2"}}))
+	_, err := client.JoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{})
+	require.NoError(t, err)
+
+	q := <-queries
+	require.Equal(t, []string{"sfu-2"}, q["sfu_id"])
+	require.Equal(t, []string{"api-key"}, q["api_key"], "next to the usual parameters")
+}
+
 // A join the coordinator refused must not look retryable, or Client.connectWithRetries
 // keeps asking until the context expires instead of reporting what the server said.
 func TestJoinCallReportsARefusalAsFinal(t *testing.T) {
@@ -132,7 +272,7 @@ func TestJoinCallReportsARefusalAsFinal(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
-		_, err := io.WriteString(w, `{"code": 16, "message": "the user thierry does not exist", "StatusCode": 404}`)
+		_, err := io.WriteString(w, `{"code": 16, "message": "JoinCall failed with error: \"the user thierry does not exist\"", "StatusCode": 404}`)
 		require.NoError(t, err)
 	}))
 	defer srv.Close()
@@ -140,10 +280,83 @@ func TestJoinCallReportsARefusalAsFinal(t *testing.T) {
 	client := newTestClient(t, coordinator.ApiURL(srv.URL))
 	_, err := client.JoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{
 		Location: "AMS",
-	}, nil)
+	})
 
 	require.ErrorContains(t, err, "the user thierry does not exist")
 	require.False(t, coordinator.IsRetryableError(err))
+	require.True(t, coordinator.IsUnknownUser(err), "what the websocket's connect cures")
+}
+
+func TestIsUnknownUserIsOnlyTheUser(t *testing.T) {
+	t.Parallel()
+
+	require.False(t, coordinator.IsUnknownUser(coordinator.NewError(16, `GetCall failed with error: "Can't find call with id default:x"`, false)))
+	require.False(t, coordinator.IsUnknownUser(coordinator.NewError(17, `JoinCall failed with error: "the user thierry does not exist"`, false)))
+	require.False(t, coordinator.IsUnknownUser(io.EOF))
+}
+
+// WatchCall is GetCall with the websocket's connection id: what subscribes the
+// connection to the call's events.
+func TestWatchCallRequestPath(t *testing.T) {
+	t.Parallel()
+
+	type capture struct {
+		method, path string
+		query        url.Values
+		body         []byte
+	}
+	requests := make(chan capture, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests <- capture{method: r.Method, path: r.URL.Path, query: r.URL.Query(), body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"call": {"id": "the-call"}, "members": []}`)
+	}))
+	defer srv.Close()
+
+	client := newTestClient(t, coordinator.ApiURL(srv.URL))
+	require.NoError(t, client.WatchCall(context.Background(), "default", "the-call", "connection-1"))
+
+	got := <-requests
+	require.Equal(t, http.MethodGet, got.method)
+	require.Equal(t, "/api/v2/video/call/default/the-call", got.path)
+	require.Equal(t, "connection-1", got.query.Get("connection_id"))
+	require.Equal(t, "0", got.query.Get("members_limit"))
+	require.Empty(t, got.body)
+}
+
+// Warm is an authenticated GET /hi that any answer satisfies, sent on the transport the
+// client was given.
+func TestWarmSendsHiOnTheGivenTransport(t *testing.T) {
+	t.Parallel()
+
+	type capture struct {
+		method, path, auth string
+		query              url.Values
+	}
+	requests := make(chan capture, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- capture{method: r.Method, path: r.URL.Path, auth: r.Header.Get("Authorization"), query: r.URL.Query()}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	var dials atomic.Int32
+	dial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return dial(ctx, network, addr)
+	}
+	client := newTestClient(t, coordinator.ApiURL(srv.URL), coordinator.WithHTTPTransport(tr))
+	require.NoError(t, client.Warm(context.Background()))
+
+	got := <-requests
+	require.Equal(t, http.MethodGet, got.method)
+	require.Equal(t, "/hi", got.path)
+	require.Equal(t, "jwt-token", got.auth)
+	require.Equal(t, "jwt", got.query.Get("stream-auth-type"))
+	require.EqualValues(t, 1, dials.Load())
 }
 
 // A body the models cannot read reads no better on a second attempt.
@@ -160,7 +373,7 @@ func TestJoinCallReportsAnUndecodableBodyAsFinal(t *testing.T) {
 	client := newTestClient(t, coordinator.ApiURL(srv.URL))
 	_, err := client.JoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{
 		Location: "AMS",
-	}, nil)
+	})
 
 	require.ErrorContains(t, err, "decode response")
 	require.False(t, coordinator.IsRetryableError(err))

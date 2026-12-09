@@ -27,11 +27,20 @@ var _ coordinator.CoordinatorClientInterface = &CoordinatorClientInterfaceMock{}
 //			ConnectFunc: func(ctx context.Context, joinRequest *models.WSAuthMessage) (*models.ConnectedEvent, error) {
 //				panic("mock out the Connect method")
 //			},
+//			DisconnectedFunc: func() <-chan struct{} {
+//				panic("mock out the Disconnected method")
+//			},
+//			FastJoinCallFunc: func(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest) (models.FastJoinCallResponse, error) {
+//				panic("mock out the FastJoinCall method")
+//			},
 //			GetInterceptorFunc: func() *event.Store[models.WebsocketEvent] {
 //				panic("mock out the GetInterceptor method")
 //			},
-//			JoinCallFunc: func(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest, connectionID *string) (models.JoinCallResponse, error) {
+//			JoinCallFunc: func(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest) (models.JoinCallResponse, error) {
 //				panic("mock out the JoinCall method")
+//			},
+//			WatchCallFunc: func(ctx context.Context, _type string, id string, connectionID string) error {
+//				panic("mock out the WatchCall method")
 //			},
 //		}
 //
@@ -46,11 +55,20 @@ type CoordinatorClientInterfaceMock struct {
 	// ConnectFunc mocks the Connect method.
 	ConnectFunc func(ctx context.Context, joinRequest *models.WSAuthMessage) (*models.ConnectedEvent, error)
 
+	// DisconnectedFunc mocks the Disconnected method.
+	DisconnectedFunc func() <-chan struct{}
+
+	// FastJoinCallFunc mocks the FastJoinCall method.
+	FastJoinCallFunc func(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest) (models.FastJoinCallResponse, error)
+
 	// GetInterceptorFunc mocks the GetInterceptor method.
 	GetInterceptorFunc func() *event.Store[models.WebsocketEvent]
 
 	// JoinCallFunc mocks the JoinCall method.
-	JoinCallFunc func(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest, connectionID *string) (models.JoinCallResponse, error)
+	JoinCallFunc func(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest) (models.JoinCallResponse, error)
+
+	// WatchCallFunc mocks the WatchCall method.
+	WatchCallFunc func(ctx context.Context, _type string, id string, connectionID string) error
 
 	// calls tracks calls to the methods.
 	calls struct {
@@ -63,6 +81,20 @@ type CoordinatorClientInterfaceMock struct {
 			Ctx context.Context
 			// JoinRequest is the joinRequest argument value.
 			JoinRequest *models.WSAuthMessage
+		}
+		// FastJoinCall holds details about calls to the FastJoinCall method.
+		FastJoinCall []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// _type is the _type argument value.
+			_type string
+			// ID is the id argument value.
+			ID string
+			// JoinCallRequest is the joinCallRequest argument value.
+			JoinCallRequest models.JoinCallRequest
+		}
+		// Disconnected holds details about calls to the Disconnected method.
+		Disconnected []struct {
 		}
 		// GetInterceptor holds details about calls to the GetInterceptor method.
 		GetInterceptor []struct {
@@ -77,14 +109,26 @@ type CoordinatorClientInterfaceMock struct {
 			ID string
 			// JoinCallRequest is the joinCallRequest argument value.
 			JoinCallRequest models.JoinCallRequest
+		}
+		// WatchCall holds details about calls to the WatchCall method.
+		WatchCall []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// _type is the _type argument value.
+			_type string
+			// ID is the id argument value.
+			ID string
 			// ConnectionID is the connectionID argument value.
-			ConnectionID *string
+			ConnectionID string
 		}
 	}
 	lockClose          sync.RWMutex
 	lockConnect        sync.RWMutex
+	lockDisconnected   sync.RWMutex
+	lockFastJoinCall   sync.RWMutex
 	lockGetInterceptor sync.RWMutex
 	lockJoinCall       sync.RWMutex
+	lockWatchCall      sync.RWMutex
 }
 
 // Close calls CloseFunc.
@@ -150,6 +194,77 @@ func (mock *CoordinatorClientInterfaceMock) ConnectCalls() []struct {
 	return calls
 }
 
+// FastJoinCall calls FastJoinCallFunc.
+func (mock *CoordinatorClientInterfaceMock) FastJoinCall(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest) (models.FastJoinCallResponse, error) {
+	if mock.FastJoinCallFunc == nil {
+		panic("CoordinatorClientInterfaceMock.FastJoinCallFunc: method is nil but CoordinatorClientInterface.FastJoinCall was just called")
+	}
+	callInfo := struct {
+		Ctx             context.Context
+		_type           string
+		ID              string
+		JoinCallRequest models.JoinCallRequest
+	}{
+		Ctx:             ctx,
+		_type:           _type,
+		ID:              id,
+		JoinCallRequest: joinCallRequest,
+	}
+	mock.lockFastJoinCall.Lock()
+	mock.calls.FastJoinCall = append(mock.calls.FastJoinCall, callInfo)
+	mock.lockFastJoinCall.Unlock()
+	return mock.FastJoinCallFunc(ctx, _type, id, joinCallRequest)
+}
+
+// FastJoinCallCalls gets all the calls that were made to FastJoinCall.
+// Check the length with:
+//
+//	len(mockedCoordinatorClientInterface.FastJoinCallCalls())
+func (mock *CoordinatorClientInterfaceMock) FastJoinCallCalls() []struct {
+	Ctx             context.Context
+	_type           string
+	ID              string
+	JoinCallRequest models.JoinCallRequest
+} {
+	var calls []struct {
+		Ctx             context.Context
+		_type           string
+		ID              string
+		JoinCallRequest models.JoinCallRequest
+	}
+	mock.lockFastJoinCall.RLock()
+	calls = mock.calls.FastJoinCall
+	mock.lockFastJoinCall.RUnlock()
+	return calls
+}
+
+// Disconnected calls DisconnectedFunc.
+func (mock *CoordinatorClientInterfaceMock) Disconnected() <-chan struct{} {
+	if mock.DisconnectedFunc == nil {
+		panic("CoordinatorClientInterfaceMock.DisconnectedFunc: method is nil but CoordinatorClientInterface.Disconnected was just called")
+	}
+	callInfo := struct {
+	}{}
+	mock.lockDisconnected.Lock()
+	mock.calls.Disconnected = append(mock.calls.Disconnected, callInfo)
+	mock.lockDisconnected.Unlock()
+	return mock.DisconnectedFunc()
+}
+
+// DisconnectedCalls gets all the calls that were made to Disconnected.
+// Check the length with:
+//
+//	len(mockedCoordinatorClientInterface.DisconnectedCalls())
+func (mock *CoordinatorClientInterfaceMock) DisconnectedCalls() []struct {
+} {
+	var calls []struct {
+	}
+	mock.lockDisconnected.RLock()
+	calls = mock.calls.Disconnected
+	mock.lockDisconnected.RUnlock()
+	return calls
+}
+
 // GetInterceptor calls GetInterceptorFunc.
 func (mock *CoordinatorClientInterfaceMock) GetInterceptor() *event.Store[models.WebsocketEvent] {
 	if mock.GetInterceptorFunc == nil {
@@ -178,7 +293,7 @@ func (mock *CoordinatorClientInterfaceMock) GetInterceptorCalls() []struct {
 }
 
 // JoinCall calls JoinCallFunc.
-func (mock *CoordinatorClientInterfaceMock) JoinCall(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest, connectionID *string) (models.JoinCallResponse, error) {
+func (mock *CoordinatorClientInterfaceMock) JoinCall(ctx context.Context, _type string, id string, joinCallRequest models.JoinCallRequest) (models.JoinCallResponse, error) {
 	if mock.JoinCallFunc == nil {
 		panic("CoordinatorClientInterfaceMock.JoinCallFunc: method is nil but CoordinatorClientInterface.JoinCall was just called")
 	}
@@ -187,18 +302,16 @@ func (mock *CoordinatorClientInterfaceMock) JoinCall(ctx context.Context, _type 
 		_type           string
 		ID              string
 		JoinCallRequest models.JoinCallRequest
-		ConnectionID    *string
 	}{
 		Ctx:             ctx,
 		_type:           _type,
 		ID:              id,
 		JoinCallRequest: joinCallRequest,
-		ConnectionID:    connectionID,
 	}
 	mock.lockJoinCall.Lock()
 	mock.calls.JoinCall = append(mock.calls.JoinCall, callInfo)
 	mock.lockJoinCall.Unlock()
-	return mock.JoinCallFunc(ctx, _type, id, joinCallRequest, connectionID)
+	return mock.JoinCallFunc(ctx, _type, id, joinCallRequest)
 }
 
 // JoinCallCalls gets all the calls that were made to JoinCall.
@@ -210,17 +323,59 @@ func (mock *CoordinatorClientInterfaceMock) JoinCallCalls() []struct {
 	_type           string
 	ID              string
 	JoinCallRequest models.JoinCallRequest
-	ConnectionID    *string
 } {
 	var calls []struct {
 		Ctx             context.Context
 		_type           string
 		ID              string
 		JoinCallRequest models.JoinCallRequest
-		ConnectionID    *string
 	}
 	mock.lockJoinCall.RLock()
 	calls = mock.calls.JoinCall
 	mock.lockJoinCall.RUnlock()
+	return calls
+}
+
+// WatchCall calls WatchCallFunc.
+func (mock *CoordinatorClientInterfaceMock) WatchCall(ctx context.Context, _type string, id string, connectionID string) error {
+	if mock.WatchCallFunc == nil {
+		panic("CoordinatorClientInterfaceMock.WatchCallFunc: method is nil but CoordinatorClientInterface.WatchCall was just called")
+	}
+	callInfo := struct {
+		Ctx          context.Context
+		_type        string
+		ID           string
+		ConnectionID string
+	}{
+		Ctx:          ctx,
+		_type:        _type,
+		ID:           id,
+		ConnectionID: connectionID,
+	}
+	mock.lockWatchCall.Lock()
+	mock.calls.WatchCall = append(mock.calls.WatchCall, callInfo)
+	mock.lockWatchCall.Unlock()
+	return mock.WatchCallFunc(ctx, _type, id, connectionID)
+}
+
+// WatchCallCalls gets all the calls that were made to WatchCall.
+// Check the length with:
+//
+//	len(mockedCoordinatorClientInterface.WatchCallCalls())
+func (mock *CoordinatorClientInterfaceMock) WatchCallCalls() []struct {
+	Ctx          context.Context
+	_type        string
+	ID           string
+	ConnectionID string
+} {
+	var calls []struct {
+		Ctx          context.Context
+		_type        string
+		ID           string
+		ConnectionID string
+	}
+	mock.lockWatchCall.RLock()
+	calls = mock.calls.WatchCall
+	mock.lockWatchCall.RUnlock()
 	return calls
 }

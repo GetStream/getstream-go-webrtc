@@ -2,18 +2,20 @@ package signal
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"runtime/debug"
 	"sync/atomic"
 	"time"
 
+	"github.com/GetStream/getstream-go-webrtc/internal/wsdial"
 	"github.com/GetStream/getstream-go-webrtc/internal/xerr"
 	sfu_events "github.com/GetStream/protocol/protobuf/video/sfu/event"
 	sfu_models "github.com/GetStream/protocol/protobuf/video/sfu/models"
 	sfu_signal_rpc "github.com/GetStream/protocol/protobuf/video/sfu/signal_rpc"
-	"github.com/gobwas/ws"
 	"github.com/twitchtv/twirp"
 
 	"github.com/GetStream/getstream-go-webrtc/coordinator/models"
@@ -38,6 +40,10 @@ const (
 	// backstop behind the health check, so it only needs to be comfortably
 	// longer than DefaultHealthCheckTimeout.
 	DefaultReadTimeout = 30 * time.Second
+
+	// DefaultJoinTimeout bounds Dial and Join when the caller's context has no
+	// deadline, so a silent or half-open SFU websocket cannot block forever.
+	DefaultJoinTimeout = 10 * time.Second
 )
 
 type options struct {
@@ -49,6 +55,36 @@ type options struct {
 	healthCheckInterval time.Duration
 	healthCheckTimeout  time.Duration
 	readTimeout         time.Duration
+
+	dial         func(ctx context.Context, network, addr string) (net.Conn, error)
+	tlsConfig    *tls.Config
+	rpcTransport http.RoundTripper
+	transport    http.RoundTripper
+}
+
+// WithRPCTransport sends the RPCs through rt, which may be shared with other clients so
+// a later call to the same SFU reuses an open connection. WithTLSConfig overrides it:
+// the RPCs then get a transport of their own.
+func WithRPCTransport(rt http.RoundTripper) Option {
+	return func(o *options) {
+		o.rpcTransport = rt
+	}
+}
+
+// WithTLSConfig sets the TLS configuration of the websocket and the RPC connections, so a
+// test can trust its own certificate.
+func WithTLSConfig(cfg *tls.Config) Option {
+	return func(o *options) {
+		o.tlsConfig = cfg
+	}
+}
+
+// WithDialContext opens the websocket and the RPC connections through dial instead of a
+// plain net.Dialer.
+func WithDialContext(dial func(ctx context.Context, network, addr string) (net.Conn, error)) Option {
+	return func(o *options) {
+		o.dial = dial
+	}
 }
 
 func WithLogger(l logger.ILogger) Option {
@@ -96,7 +132,8 @@ var defaultOptions = options{
 var _ sfu_signal_rpc.SignalServer = (*Client)(nil)
 
 type Client struct {
-	rpc atomic.Value
+	rpc     atomic.Value
+	fastRPC atomic.Value
 	options
 
 	signalEventStore *event.Store[*sfu_events.SfuEvent]
@@ -105,6 +142,8 @@ type Client struct {
 	lastHealthCheckNanos atomic.Int64
 	conn                 atomic.Pointer[websocket.Connection[sfu_events.SfuEvent, sfu_events.SfuRequest]]
 	cred                 atomic.Pointer[models.Credentials]
+	// dialedAtNanos is when the last websocket to the SFU finished opening.
+	dialedAtNanos atomic.Int64
 
 	disconnected atomic.Bool
 	// detached stops events from reaching the Handler while still recording them
@@ -194,6 +233,18 @@ func NewClient(cred models.Credentials, handler Handler, opts ...Option) *Client
 	if o.logger == nil {
 		o.logger = logger.Noop{}
 	}
+	o.transport = http.DefaultTransport
+	switch {
+	case o.rpcTransport != nil && o.tlsConfig == nil:
+		o.transport = o.rpcTransport
+	case o.dial != nil || o.tlsConfig != nil:
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if o.dial != nil {
+			tr.DialContext = o.dial
+		}
+		tr.TLSClientConfig = o.tlsConfig
+		o.transport = tr
+	}
 	client := &Client{
 		options: o,
 		signalEventStore: event.NewStore(func(e *sfu_events.SfuEvent) any {
@@ -204,8 +255,7 @@ func NewClient(cred models.Credentials, handler Handler, opts ...Option) *Client
 	if o.withTracing {
 		client.Tracing.Store(rtcstats.NewClientTraceBuffer(""))
 	}
-	client.setRPC(client.getSignalRPCClient(cred))
-	client.cred.Store(&cred)
+	client.SetCredentials(cred)
 	return client
 }
 
@@ -214,29 +264,91 @@ func (c *Client) getSignalRPCClient(cred models.Credentials) sfu_signal_rpc.Sign
 	if c.format == websocket.FormatText {
 		clientCreator = sfu_signal_rpc.NewSignalServerJSONClient
 	}
-	rpcClient := clientCreator(
-		cred.Server.URL,
-		&http.Client{
-			Timeout:   5 * time.Second,
-			Transport: rtretry.NewRoundTripperRetryer(http.DefaultTransport),
-		},
+	return clientCreator(cred.Server.URL, c.rpcHTTPClient(), c.rpcClientOptions(cred)...)
+}
+
+// getFastJoinRPCClient is the FastJoinServer twin of getSignalRPCClient: same base URL,
+// HTTP client and authorization.
+func (c *Client) getFastJoinRPCClient(cred models.Credentials) sfu_signal_rpc.FastJoinServer {
+	clientCreator := sfu_signal_rpc.NewFastJoinServerProtobufClient
+	if c.format == websocket.FormatText {
+		clientCreator = sfu_signal_rpc.NewFastJoinServerJSONClient
+	}
+	return clientCreator(cred.Server.URL, c.rpcHTTPClient(), c.rpcClientOptions(cred)...)
+}
+
+func (c *Client) rpcHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: rtretry.NewRoundTripperRetryer(c.transport),
+	}
+}
+
+func (c *Client) rpcClientOptions(cred models.Credentials) []twirp.ClientOption {
+	return []twirp.ClientOption{
 		twirp.WithClientPathPrefix(""),
 		twirp.WithClientInterceptors(twirpAuthInterceptor(cred.Token)),
-	)
-	return rpcClient
+	}
 }
 
 func (c *Client) SetCredentials(cred models.Credentials) {
 	c.cred.Store(&cred)
 	c.setRPC(c.getSignalRPCClient(cred))
+	c.fastRPC.Store(c.getFastJoinRPCClient(cred))
+}
+
+// FastJoin joins the SFU in one request: it loads the call from Redis bus state
+// if needed, answers the publisher offer and returns the subscriber offer. The
+// websocket then attaches to the participant it created: Connect with a JoinRequest
+// that has AttachFastJoin set.
+func (c *Client) FastJoin(ctx context.Context, request *sfu_signal_rpc.FastJoinRequest) (*sfu_signal_rpc.FastJoinResponse, error) {
+	return c.fastRPC.Load().(sfu_signal_rpc.FastJoinServer).FastJoin(ctx, request)
+}
+
+// DialedAt is when the last websocket to the SFU finished opening, or the zero time if
+// none has.
+func (c *Client) DialedAt() time.Time {
+	nanos := c.dialedAtNanos.Load()
+	if nanos == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, nanos)
 }
 
 func (c *Client) Connect(ctx context.Context, joinRequest *sfu_events.JoinRequest) (*sfu_events.JoinResponse, error) {
-	endpoint := c.cred.Load().Server.WsEndpoint
-	wsConn, _, _, err := ws.DefaultDialer.Dial(ctx, endpoint)
+	dialed, err := c.Dial(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return c.Join(ctx, dialed, joinRequest)
+}
+
+// Dialed is a websocket to the SFU that has not sent its JoinRequest yet.
+type Dialed struct {
+	conn     *websocket.Connection[sfu_events.SfuEvent, sfu_events.SfuRequest]
+	endpoint string
+}
+
+// Close drops a websocket that will not be joined.
+func (d *Dialed) Close() {
+	_ = d.conn.Close()
+}
+
+// Dial opens the websocket to the SFU without joining: Join sends the JoinRequest. A
+// fast join dials while its FastJoin is in flight, and attaches once the SFU has
+// created the participant.
+func (c *Client) Dial(ctx context.Context) (*Dialed, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.joinTimeout())
+		defer cancel()
+	}
+	endpoint := c.cred.Load().Server.WsEndpoint
+	wsConn, err := wsdial.Dial(ctx, endpoint, c.dial, c.tlsConfig)
+	if err != nil {
+		return nil, err
+	}
+	c.dialedAtNanos.Store(time.Now().UnixNano())
 	c.Tracing.Load().Emit(rtcstats.SignalWSOpenEvent, map[string]any{
 		"url": endpoint,
 	})
@@ -253,19 +365,50 @@ func (c *Client) Connect(ctx context.Context, joinRequest *sfu_events.JoinReques
 				return nil, err
 			}
 			return &msg, nil
-		})
+		},
+	)
 
 	conn := websocket.NewConnection[sfu_events.SfuEvent, sfu_events.SfuRequest](wsConn, true, websocket.FormatBinary, codec)
+	return &Dialed{conn: conn, endpoint: endpoint}, nil
+}
+
+// joinTimeout bounds Dial and Join when the caller's context carries no deadline.
+func (c *Client) joinTimeout() time.Duration {
+	if c.readTimeout > 0 && c.readTimeout < DefaultJoinTimeout {
+		return c.readTimeout
+	}
+	return DefaultJoinTimeout
+}
+
+// Join sends joinRequest on a dialed websocket and waits for the SFU's JoinResponse.
+// It takes ownership of dialed: on any error the websocket is closed.
+func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_events.JoinRequest) (*sfu_events.JoinResponse, error) {
+	conn, endpoint := dialed.conn, dialed.endpoint
+
+	// Close the socket promptly if ctx is cancelled while Write or Read is blocked,
+	// even before the deadline expires.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
 
 	// Every path out of here other than a JoinResponse abandons conn: without
 	// this the websocket stays open with nothing reading it, and a first join
 	// retrying twenty times leaks twenty of them.
 	joined := false
 	defer func() {
+		stopCancel()
 		if !joined {
 			_ = conn.Close()
 		}
 	}()
+
+	// Always enforce a handshake deadline even when the caller passed a context
+	// without one: an SFU that accepts the websocket and then goes quiet produces
+	// no transport error, so without a deadline Write/Read would block forever.
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(c.joinTimeout())
+	}
 
 	c.Tracing.Load().Emit(rtcstats.SignalWSJoinRequestEvent, joinRequest)
 	msg := &sfu_events.SfuRequest{
@@ -273,17 +416,18 @@ func (c *Client) Connect(ctx context.Context, joinRequest *sfu_events.JoinReques
 			JoinRequest: joinRequest,
 		},
 	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return nil, xerr.Wrap(err)
+	}
 	if err := conn.Write(msg); err != nil {
 		return nil, xerr.Wrap(err)
 	}
+	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
+		return nil, xerr.Wrap(err)
+	}
 
-	// An SFU that accepts the websocket and then goes quiet produces no
-	// transport error, so this read is the only place the caller's join
-	// deadline can be enforced.
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetReadDeadline(deadline); err != nil {
-			return nil, xerr.Wrap(err)
-		}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, xerr.Wrap(err)
 	}
 	response, err := conn.Read()
 	if err != nil {
@@ -295,20 +439,32 @@ func (c *Client) Connect(ctx context.Context, joinRequest *sfu_events.JoinReques
 		return nil, xerr.Wrap(err)
 	}
 
-	switch evt := response.EventPayload.(type) {
+	switch response.EventPayload.(type) {
 	case *sfu_events.SfuEvent_JoinResponse:
+		if !stopCancel() {
+			// ctx was cancelled concurrently and AfterFunc is closing conn; do not
+			// install an already-closing connection.
+			if ctx.Err() != nil {
+				return nil, xerr.Wrap(ctx.Err())
+			}
+			return nil, xerr.Error("join cancelled")
+		}
 		joined = true
+		// Install conn and seed lastHealthCheckNanos BEFORE starting
+		// readLoop/pingHandler so an immediate read error's CompareAndSwap(conn, nil)
+		// cannot race ahead of Store and pingHandler cannot observe a stale timestamp
+		// from an earlier connection on the same signal.Client.
+		c.lastHealthCheckNanos.Store(time.Now().UnixNano())
+		if prev := c.conn.Swap(conn); prev != nil && prev != conn {
+			_ = prev.Close()
+		}
 		go c.readLoop(conn)
 		go c.pingHandler(conn)
-		// todo what to do with prev connection
-		c.conn.Store(conn)
 		c.handle(response)
 		return response.GetJoinResponse(), nil
 	case *sfu_events.SfuEvent_Error:
-		c.handler.RawHandler(response)
-		c.handler.OnError(evt)
 		merr := response.GetError().GetError()
-		err = NewError(merr.Code, merr.Message, merr.ShouldRetry)
+		err = NewError(merr.GetCode(), merr.GetMessage(), merr.GetShouldRetry())
 		c.handle(response)
 		return nil, fmt.Errorf("error response from server(%s): %w", endpoint, err)
 	default:
@@ -321,11 +477,19 @@ func (c *Client) GetConnection() *websocket.Connection[sfu_events.SfuEvent, sfu_
 }
 
 func (c *Client) pingHandler(conn *websocket.Connection[sfu_events.SfuEvent, sfu_events.SfuRequest]) {
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+		c.conn.CompareAndSwap(conn, nil)
+	}()
 	ticker := time.NewTicker(c.healthCheckInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-conn.Liveness():
+			return
+		case <-ticker.C:
+		}
 		// Closing the connection is what wakes the call's health monitor, so the
 		// sooner a silent SFU is detected the sooner the reconnect starts.
 		if time.Since(time.Unix(0, c.lastHealthCheckNanos.Load())) > c.healthCheckTimeout {
@@ -337,15 +501,16 @@ func (c *Client) pingHandler(conn *websocket.Connection[sfu_events.SfuEvent, sfu
 			return
 		}
 
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		err := conn.Write(&sfu_events.SfuRequest{
 			RequestPayload: &sfu_events.SfuRequest_HealthCheckRequest{
 				HealthCheckRequest: &sfu_events.HealthCheckRequest{},
 			},
 		})
-		//
+		_ = conn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			c.logger.Error("failed to send health check request", err)
+			return
 		}
 	}
 }
@@ -464,6 +629,8 @@ func (c *Client) handle(msg *sfu_events.SfuEvent) {
 	case *sfu_events.SfuEvent_TrackUnpublished:
 		c.Tracing.Load().Emit(rtcstats.SignalWSTrackUnpublishedEvent, m.TrackUnpublished)
 		c.handler.OnTrackUnpublished(m)
+	case *sfu_events.SfuEvent_AudioReceiveSlotBound:
+		c.handler.OnAudioReceiveSlotBound(m)
 	default:
 		c.logger.Warnf("unexpected message: %v", msg)
 	}
@@ -475,6 +642,9 @@ func (c *Client) handle(msg *sfu_events.SfuEvent) {
 // JoinRequest.SessionId and in every signalling RPC. It changes on a REJOIN, so
 // the caller passes it per request rather than the client caching it.
 func (c *Client) SendLeaveCallRequest(sessionID, reason string) error {
+	if c == nil {
+		return nil
+	}
 	conn := c.conn.Load()
 	if conn == nil {
 		return nil
@@ -487,6 +657,8 @@ func (c *Client) SendLeaveCallRequest(sessionID, reason string) error {
 			},
 		},
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
 	if err := conn.Write(leaveRequest); err != nil {
 		return err
 	}
@@ -507,6 +679,9 @@ func (c *Client) IsDetached() bool {
 }
 
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	conn := c.conn.Load()
 	if conn == nil {
 		return nil
@@ -515,6 +690,9 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) Disconnect(forGood bool) error {
+	if c == nil {
+		return nil
+	}
 	if forGood {
 		c.disconnected.Store(true)
 	}

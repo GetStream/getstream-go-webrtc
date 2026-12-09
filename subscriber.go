@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"github.com/thesyncim/skipset"
 	"github.com/valyala/bytebufferpool"
 
+	sdkinterceptor "github.com/GetStream/getstream-go-webrtc/interceptor"
+	"github.com/GetStream/getstream-go-webrtc/jointrace"
 	"github.com/GetStream/getstream-go-webrtc/logger"
 	"github.com/GetStream/getstream-go-webrtc/pc"
 	"github.com/GetStream/getstream-go-webrtc/rtcstats"
@@ -60,12 +63,22 @@ type subscriber struct {
 
 	logger logger.ILogger
 
-	iceRestartRequestNum int
+	iceRestartRequestNum atomic.Int32
 	statsGetter          stats.Getter
 	subscribedTracks     *skipset.SkipSet[subscribedTrackEntry]
 	beforeSendAnswer     func(*signal_rpc.SendAnswerRequest) error
 
 	iceRecovery *iceRecovery
+
+	// fastPath marks a subscriber of a fast join: it sends the ICE-lite SFU no
+	// candidates, and sends its answers without holding up the peer connection.
+	fastPath atomic.Bool
+	// answerMu guards lastAnswer, the send of the previous answer, which the next one
+	// waits for so the SFU gets them in order.
+	answerMu   sync.Mutex
+	lastAnswer chan struct{}
+
+	slots receiveSlots
 
 	Tracing atomic.Pointer[rtcstats.TraceBuffer]
 }
@@ -80,11 +93,7 @@ func newSubscriber(c *Call, s Subscriber, peerConfig pc.PeerConfig, beforeSendAn
 			return a.SSRC < b.SSRC
 		}),
 	}
-	attempt := int64(c.reconnectAttempt.Load()) - 1
-	sfuid := c.cred.Load().Server.EdgeName
-	if c.statsEnabled() {
-		sub.Tracing.Store(rtcstats.NewSubTraceBuffer("", attempt, sfuid))
-	}
+	sub.startTracing()
 
 	if peerConfig.MediaEngine == nil {
 		peerConfig.MediaEngine = &webrtc.MediaEngine{}
@@ -123,14 +132,27 @@ func newSubscriber(c *Call, s Subscriber, peerConfig pc.PeerConfig, beforeSendAn
 		c.logger.Warnf("external RTCP is enabled, RTCP reports will not be sent by the SDK")
 	}
 
+	peerConfig.Registry.Add(sdkinterceptor.NewFirstPacketFactory(nil, func(at time.Time) {
+		var dtls time.Time
+		if sub.Transport != nil {
+			dtls = sub.Timing().DTLSConnected
+		}
+		c.firstRTP(false, dtls, at)
+	}))
+
+	if peerConfig.Config.ICEServers == nil {
+		peerConfig.Config.ICEServers = iceServers(c.credentials().IceServers)
+	}
+
 	sub.Tracing.Load().Emit(rtcstats.PeerCreateEvent, peerConfig.Config)
 
 	peerc, err := pc.NewPCTransport(pc.TransportParams{
-		Logger:     sub.logger,
-		PeerConfig: peerConfig,
-		Handler:    sub,
-		IsOfferer:  false,
-		Transport:  sfu_models.PeerType_PEER_TYPE_SUBSCRIBER,
+		Logger:         sub.logger,
+		PeerConfig:     peerConfig,
+		Handler:        sub,
+		IsOfferer:      false,
+		Transport:      sfu_models.PeerType_PEER_TYPE_SUBSCRIBER,
+		OnTimingChange: func(timing pc.Timing) { c.peerSpans(false, timing) },
 	})
 	sub.c = c
 	sub.Transport = peerc
@@ -144,6 +166,14 @@ func newSubscriber(c *Call, s Subscriber, peerConfig pc.PeerConfig, beforeSendAn
 		c.setReconnectStrategyAndDisconnect(sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_REJOIN)
 	})
 	return sub, nil
+}
+
+// startTracing gives the subscriber its stats trace buffer, when the call reports stats.
+func (s *subscriber) startTracing() {
+	if s.c.statsEnabled() {
+		attempt := int64(s.c.reconnectAttempt.Load()) - 1
+		s.Tracing.Store(rtcstats.NewSubTraceBuffer("", attempt, s.c.credentials().Server.EdgeName))
+	}
 }
 
 // requestICERestart asks the SFU to restart ICE on the subscriber peer
@@ -167,6 +197,12 @@ func (s *subscriber) requestICERestart() error {
 }
 
 func (s *subscriber) Unbind() {
+	if s.iceRecovery != nil {
+		s.iceRecovery.close()
+	}
+	if s.Transport != nil {
+		s.Transport.Detach()
+	}
 	s.PC.OnICECandidate(nil)
 	s.PC.OnICEConnectionStateChange(nil)
 	s.PC.OnDataChannel(nil)
@@ -178,7 +214,7 @@ func (s *subscriber) Unbind() {
 }
 
 func (s *subscriber) OnICECandidateSender(c *webrtc.ICECandidate, target sfu_models.PeerType) error {
-	if c == nil {
+	if c == nil || s.fastPath.Load() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -231,16 +267,31 @@ func (s *subscriber) OnFailed(info pc.ConnectionInfo) {
 }
 
 func (s *subscriber) OnTrack(track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
+	if track.StreamID() == receiveSlotStreamID {
+		s.onReceiveSlotTrack(track, rtpReceiver)
+		return
+	}
 	participant, trackType := s.trackOwner(track.StreamID())
+	if participant == nil {
+		s.logger.Warnw("a track arrived from a participant the call does not know", nil, "stream", track.StreamID())
+	}
+	s.deliverTrack(participant, trackType, track, rtpReceiver)
+}
+
+// deliverTrack hands a remote track to the app. participant is nil when the call never
+// learnt who published it (the app still gets the media).
+func (s *subscriber) deliverTrack(participant *Participant, trackType sfu_models.TrackType, track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
 	var publisherParticipantID ParticipantID
 	if participant != nil {
 		publisherParticipantID = ParticipantID{
 			UserID:    participant.UserID,
 			SessionID: participant.SessionID,
 		}
-	} else {
-		s.logger.Warnw("a track arrived from a participant the call does not know", nil, "stream", track.StreamID())
 	}
+	s.deliverTrackWithID(publisherParticipantID, participant, trackType, track, rtpReceiver)
+}
+
+func (s *subscriber) deliverTrackWithID(publisherParticipantID ParticipantID, participant *Participant, trackType sfu_models.TrackType, track *webrtc.TrackRemote, rtpReceiver *webrtc.RTPReceiver) {
 	entry := subscribedTrackEntry{
 		SSRC:      track.SSRC(),
 		TrackID:   track.ID(),
@@ -271,11 +322,24 @@ const trackOwnerWait = 2 * time.Second
 func (s *subscriber) trackOwner(streamID string) (*Participant, sfu_models.TrackType) {
 	deadline := time.Now().Add(trackOwnerWait)
 	for {
-		participant, trackType := s.c.store.Load().LookupParticipantByTrack(streamID)
-		if participant != nil || time.Now().After(deadline) {
-			return participant, trackType
+		if store := s.c.participantStore(); store != nil {
+			participant, trackType := store.LookupParticipantByTrack(streamID)
+			if participant != nil {
+				return participant, trackType
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		if time.Now().After(deadline) {
+			return nil, 0
+		}
+		if s.c.callCtx != nil {
+			select {
+			case <-s.c.callCtx.Done():
+				return nil, 0
+			case <-time.After(20 * time.Millisecond):
+			}
+		} else {
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 }
 
@@ -293,15 +357,74 @@ func (s *subscriber) OnAnswer(sd webrtc.SessionDescription, negotiationId uint32
 		SessionId:     s.c.SessionID.Load(),
 		NegotiationId: negotiationId,
 	}
+	if s.fastPath.Load() {
+		s.c.subscriberAnswered(time.Now())
+		s.sendAnswerAsync(req)
+		return nil
+	}
+	return s.sendAnswer(req)
+}
+
+// sendAnswerAsync sends req without waiting for the SFU, so ICE can start on the
+// candidates queued behind it. Answers still reach the SFU one at a time and in order,
+// and a failed one is reported as a negotiation failure.
+func (s *subscriber) sendAnswerAsync(req *signal_rpc.SendAnswerRequest) {
+	done := make(chan struct{})
+	s.answerMu.Lock()
+	prev := s.lastAnswer
+	s.lastAnswer = done
+	s.answerMu.Unlock()
+	go func() {
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		if s.c.subscriberPeer() != s || (s.c.callCtx != nil && s.c.callCtx.Err() != nil) {
+			return
+		}
+		if err := s.sendAnswer(req); err != nil {
+			if s.c.subscriberPeer() != s || (s.c.callCtx != nil && s.c.callCtx.Err() != nil) {
+				return
+			}
+			s.ReportFailure("send answer", err)
+		}
+	}()
+}
+
+func (s *subscriber) sendAnswer(req *signal_rpc.SendAnswerRequest) error {
 	if s.beforeSendAnswer != nil {
 		if err := s.beforeSendAnswer(req); err != nil {
 			return xerr.Wrap(err)
 		}
 	}
-	answer, err := s.c.Client().SendAnswer(context.Background(), req)
+	rec := s.c.trace.recorder()
+	ctx := s.c.callCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	answer, err := s.c.Client().SendAnswer(
+		jointrace.WithStep(ctx, rec, jointrace.SubSendAnswer, jointrace.PeerSFU), req)
 	if err != nil {
 		return xerr.Wrap(err)
 	}
+	if answered, ok := rec.Get(jointrace.SubAnswer); ok {
+		rec.Add(jointrace.Span{
+			Name: jointrace.SubSendAnswer, After: []string{jointrace.SubAnswer},
+			Start: answered.End, End: time.Now(), Kind: jointrace.KindNet, Peer: jointrace.PeerSFU,
+			Note: "not awaited",
+		})
+	} else {
+		s.c.trace.mu.Lock()
+		offerAt := s.c.trace.subOfferAt
+		s.c.trace.mu.Unlock()
+		rec.Add(jointrace.Span{
+			Name: jointrace.SubSendAnswer, After: []string{jointrace.SubOffer},
+			Start: offerAt, End: time.Now(), Kind: jointrace.KindNet, Peer: jointrace.PeerSFU,
+			Note: "includes creating the answer",
+		})
+	}
+	// ICE may have finished while the RPC was in flight.
+	s.c.peerSpans(false, s.Timing())
 	if err := answer.GetError(); err != nil {
 		return errors.New(err.Message)
 	}
@@ -314,17 +437,39 @@ func (s *subscriber) OnNegotiationStateChanged(state pc.NegotiationState) {
 
 func (s *subscriber) OnNegotiationFailed(err *pc.NegotiationError) {
 	s.c.handleSubscriberNegotiationFailed(err)
-	if s.iceRestartRequestNum > 3 {
+	if s.c.subscriberPeer() != s {
 		return
 	}
-	s.iceRestartRequestNum++
-	_, iceRestartErr := s.c.Client().IceRestart(context.Background(), &signal_rpc.ICERestartRequest{
-		PeerType:  sfu_models.PeerType_PEER_TYPE_SUBSCRIBER,
-		SessionId: s.c.SessionID.Load(),
-	})
-	if iceRestartErr != nil {
-		s.c.logger.Error("failed to restart ice", iceRestartErr)
+	if s.iceRestartRequestNum.Add(1) > 3 {
+		s.logger.Warn("subscriber negotiation failed repeatedly; escalating to rejoin")
+		s.c.setReconnectStrategyAndDisconnect(sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_REJOIN)
+		return
 	}
+	go func() {
+		if s.c.subscriberPeer() != s {
+			return
+		}
+		cl := s.c.Client()
+		if cl == nil {
+			return
+		}
+		baseCtx := s.c.callCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		if baseCtx.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+		defer cancel()
+		_, iceRestartErr := cl.IceRestart(ctx, &signal_rpc.ICERestartRequest{
+			PeerType:  sfu_models.PeerType_PEER_TYPE_SUBSCRIBER,
+			SessionId: s.c.SessionID.Load(),
+		})
+		if iceRestartErr != nil && baseCtx.Err() == nil {
+			s.c.logger.Error("failed to restart ice", iceRestartErr)
+		}
+	}()
 }
 
 func (s *subscriber) OnAddIceCandidate(c *webrtc.ICECandidateInit) {
@@ -339,6 +484,7 @@ func (s *subscriber) OnConnectionStateChange(state webrtc.PeerConnectionState) {
 	s.Tracing.Load().Emit(rtcstats.PeerConnectionStateChangeEvent, state.String())
 	switch state {
 	case webrtc.PeerConnectionStateConnected:
+		s.iceRestartRequestNum.Store(0)
 		s.iceRecovery.onConnected()
 	case webrtc.PeerConnectionStateDisconnected:
 		s.iceRecovery.onDisconnected()
@@ -417,17 +563,22 @@ func (s *subscriber) GetStats() []any {
 	}
 
 	tm := toStatsTimestamp(time.Now())
-	for _, aps := range s.c.cc.audioPlayoutStatsProviders {
+	for _, aps := range s.c.cc.GetAudioPlayoutStatsProviders() {
 		if st := aps.GetAudioPlayoutStats(); st != nil {
 			sts = append(sts, *st)
 		}
 	}
-	s.subscribedTracks.Range(func(ste subscribedTrackEntry) bool {
-		collectedStats := s.statsGetter.Get(uint32(ste.SSRC))
-		sts = append(sts, s.buildInboundRTPStreamStats(ste, tm, codecStats, collectedStats))
-		sts = append(sts, s.buildRemoteOutboundRTPStreamStats(ste, tm, codecStats, collectedStats))
-		return true
-	})
+	if s.statsGetter != nil {
+		s.subscribedTracks.Range(func(ste subscribedTrackEntry) bool {
+			collectedStats := s.statsGetter.Get(uint32(ste.SSRC))
+			if collectedStats == nil {
+				return true
+			}
+			sts = append(sts, s.buildInboundRTPStreamStats(ste, tm, codecStats, collectedStats))
+			sts = append(sts, s.buildRemoteOutboundRTPStreamStats(ste, tm, codecStats, collectedStats))
+			return true
+		})
+	}
 	return sts
 }
 
@@ -475,6 +626,9 @@ func (s *subscriber) GetRtcStats() map[string]any {
 			codecId = c.ID
 		}
 
+		if s.statsGetter == nil {
+			continue
+		}
 		statsCollected := s.statsGetter.Get(uint32(ssrc))
 		if statsCollected == nil {
 			continue
