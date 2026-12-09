@@ -87,12 +87,12 @@ type Transport struct {
 	detached bool
 	// offerQueued is set while a "send offer" event waits in the queue, so the
 	// Negotiate calls before it runs share its offer.
-	offerQueued    bool
-	connectTimer   *time.Timer
+	offerQueued      bool
+	connectTimer     *time.Timer
 	negotiationTimer *time.Timer
 	negotiationGen   uint64
-	iceStartedAt   time.Time
-	iceConnectedAt time.Time
+	iceStartedAt     time.Time
+	iceConnectedAt   time.Time
 	// dtlsConnectedAt is when the DTLS handshake finished for the first time.
 	dtlsConnectedAt time.Time
 	connectedAt     time.Time
