@@ -217,6 +217,7 @@ func (o joinOptions) publishAfterFastJoin() bool {
 // abandonFastJoin undoes a fast join that did not work out, so a legacy join starts
 // from a call that was never joined.
 func (c *Call) abandonFastJoin(rec *jointrace.Recorder) {
+	c.cancelBackgroundProbe()
 	c.releaseOldPubSub(0)
 	c.publishedTracksMu.Lock()
 	c.publishedTracks = nil
@@ -439,9 +440,16 @@ func fastJoinOutcome(resp *signal_rpc.FastJoinResponse, err error) (fastJoinResu
 }
 
 // terminalRefusal reports whether an SFU refuses the client for a reason that holds on
-// every SFU and for the legacy join too, such as a full call: Join fails with it at once.
+// every SFU and for the legacy join too, such as a full call or revoked/denied permission:
+// Join fails with it at once instead of hammering the remaining candidates.
 func terminalRefusal(sfuErr *sfu_models.Error) bool {
-	return sfuErr.GetCode() == sfu_models.ErrorCode_ERROR_CODE_CALL_PARTICIPANT_LIMIT_REACHED
+	switch sfuErr.GetCode() {
+	case sfu_models.ErrorCode_ERROR_CODE_CALL_PARTICIPANT_LIMIT_REACHED,
+		sfu_models.ErrorCode_ERROR_CODE_PERMISSION_DENIED:
+		return true
+	default:
+		return false
+	}
 }
 
 // serverTimings records the SFU's own account of the FastJoin, as a Server-Timing header
@@ -511,6 +519,12 @@ func (c *Call) fastJoined(
 		pub.HandleRemoteDescriptionWithNegotiationID(webrtc.SessionDescription{
 			Type: webrtc.SDPTypeAnswer, SDP: sdp,
 		}, local.offer.negotiationID)
+		// The publisher offer gathered before the SFU's TURN servers were known; if direct UDP
+		// does not connect promptly (e.g. behind symmetric NAT), trigger one ICE restart so Pion
+		// gathers TURN relay candidates from cred.IceServers instead of stalling until OnFailed.
+		if len(options.publisherPeerConfig.Config.ICEServers) == 0 && len(cred.IceServers) > 0 {
+			c.schedulePublisherTurnFallback(pub)
+		}
 	}
 	if sdp := resp.GetSubscriberSdp(); sdp != "" {
 		c.trace.mu.Lock()
@@ -561,6 +575,33 @@ func setICEServers(pc *webrtc.PeerConnection, servers []models.ICEServerResponse
 	if err := pc.SetConfiguration(cfg); err != nil {
 		c.logger.WithField("err", err).Warn("could not set the SFU's ICE servers")
 	}
+}
+
+const publisherTurnFallbackDelay = 2 * time.Second
+
+func (c *Call) schedulePublisherTurnFallback(pub *publisher) {
+	go func() {
+		timer := time.NewTimer(publisherTurnFallbackDelay)
+		defer timer.Stop()
+		select {
+		case <-c.callCtx.Done():
+			return
+		case <-timer.C:
+		}
+		if c.publisherPeer() != pub || pub.PC == nil {
+			return
+		}
+		switch pub.PC.ICEConnectionState() {
+		case webrtc.ICEConnectionStateConnected,
+			webrtc.ICEConnectionStateCompleted,
+			webrtc.ICEConnectionStateClosed:
+			return
+		}
+		c.logger.Info("fast join publisher direct ICE still connecting; restarting ICE to gather TURN candidates")
+		if err := pub.ICERestart(); err != nil {
+			c.logger.WithField("err", err).Warn("fast join publisher TURN fallback ICE restart failed")
+		}
+	}()
 }
 
 // fastAttach is the websocket of a fast join, dialled while the FastJoin is in flight.
