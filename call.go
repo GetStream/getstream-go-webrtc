@@ -426,7 +426,9 @@ type Call struct {
 	// Tracer for API Calls
 	Tracing atomic.Pointer[rtcstats.TraceBuffer]
 
-	// used for rtcstats delta compression
+	// used for rtcstats delta compression (guarded by rtcStatsMu because both
+	// webrtcStatsWorker and Leave can report stats concurrently).
+	rtcStatsMu             sync.Mutex
 	prevPublisherRtcStats  map[string]any
 	prevSubscriberRtcStats map[string]any
 }
@@ -577,7 +579,15 @@ func (c *Call) retryFirstJoin(ctx context.Context, firstError error) (*sfu_event
 		strategy := c.nextReconnectStrategy
 		c.mu.Unlock()
 
-		prevSFUID := c.coordinatorState.Load().EdgeName
+		if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT ||
+			(c.callCtx != nil && c.callCtx.Err() != nil) {
+			break
+		}
+
+		prevSFUID := ""
+		if st := c.coordinatorState.Load(); st != nil {
+			prevSFUID = st.EdgeName
+		}
 		excludeSfu := prevSFUID
 
 		// If strategy differs from Migrate, force it to rejoin
@@ -667,8 +677,14 @@ func (c *Call) migrateReconnect(ctx context.Context) error {
 	if targetSFU != "" {
 		return c.migrateToTargetSFU(ctx, targetSFU)
 	}
-	prevSFUID := c.coordinatorState.Load().EdgeName
 	fromSFU := c.cred.Load()
+	if fromSFU == nil {
+		return xerr.Error("cannot migrate without active SFU credentials")
+	}
+	prevSFUID := fromSFU.Server.EdgeName
+	if st := c.coordinatorState.Load(); st != nil && st.EdgeName != "" {
+		prevSFUID = st.EdgeName
+	}
 	cred, err := c.GetCred(true, prevSFUID)
 	if err != nil {
 		return xerr.Wrap(err)
@@ -693,7 +709,11 @@ func (c *Call) requestMigrationToTargetSFU(targetSFUID string) {
 }
 
 func (c *Call) rejoinReconnect(ctx context.Context) error {
-	prevSFUID := c.coordinatorState.Load().EdgeName
+	c.cancelBackgroundProbe()
+	prevSFUID := ""
+	if st := c.coordinatorState.Load(); st != nil {
+		prevSFUID = st.EdgeName
+	}
 	cred, err := c.GetCred(true, "")
 	if err != nil {
 		return xerr.Wrap(err)
@@ -707,7 +727,10 @@ func (c *Call) rejoinReconnect(ctx context.Context) error {
 }
 
 func (c *Call) fastReconnect(ctx context.Context) error {
-	prevSFUID := c.coordinatorState.Load().EdgeName
+	prevSFUID := ""
+	if st := c.coordinatorState.Load(); st != nil {
+		prevSFUID = st.EdgeName
+	}
 	_, err := c.Join(ctx, c.getReconnectOptions(sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST, prevSFUID)...)
 	if err != nil {
 		return xerr.Wrap(err)
@@ -726,15 +749,21 @@ func (c *Call) fastReconnect(ctx context.Context) error {
 //
 // Mirrors the JS SDK's Call.reconnectMigrate and the Swift SDK's MigratingStage.
 func (c *Call) migrate(ctx context.Context, fromCred, targetCred models.Credentials) error {
+	c.cancelBackgroundProbe()
 	previous := c.getPeer()
 
-	// Register the awaiter against the old SFU before anything else: it is the
-	// old SFU that reports the migration complete, and it may do so before the
-	// new join has even returned.
+	// Register the awaiter against the old SFU before anything else -- only when
+	// its signaling websocket is still open. When OnGoAway or OnError(MIGRATE)
+	// already closed the old websocket, awaiting ParticipantMigrationComplete on
+	// a dead socket would burn the full timeout before escalating to REJOIN.
 	var migrationComplete *event.EventAwaiter[*sfu_events.SfuEvent_ParticipantMigrationComplete, *sfu_events.SfuEvent]
+	var prevLiveness <-chan struct{}
 	if previous != nil {
 		if prevClient := previous.client.Load(); prevClient != nil {
-			migrationComplete = awaitMigrationCompleteOn(prevClient)
+			if prevConn := prevClient.GetConnection(); prevConn != nil && !prevConn.IsClosed() {
+				migrationComplete = awaitMigrationCompleteOn(prevClient)
+				prevLiveness = prevConn.Liveness()
+			}
 		}
 		previous.detach()
 	}
@@ -748,11 +777,11 @@ func (c *Call) migrate(ctx context.Context, fromCred, targetCred models.Credenti
 	c.peer.Store(next)
 	c.SetCredentials(targetCred)
 
-	if err := c.migrateToNewSFU(ctx, fromCred, previous, migrationComplete); err != nil {
+	if err := c.migrateToNewSFU(ctx, fromCred, previous, migrationComplete, prevLiveness); err != nil {
 		// The new SFU did not work out. Drop whatever peer is current -- the join
 		// may have replaced next with one carrying real peer connections -- and
-		// let the caller escalate to a rejoin. The old peer is already detached
-		// and cannot be revived.
+		// install a fresh non-detached signal client so the caller's ensuing REJOIN
+		// does not inherit a permanently detached client that drops all SFU events.
 		if current := c.getPeer(); current != nil {
 			current.release()
 		} else {
@@ -761,6 +790,9 @@ func (c *Call) migrate(ctx context.Context, fromCred, targetCred models.Credenti
 		if previous != nil {
 			previous.release()
 		}
+		fresh := &peer{}
+		fresh.client.Store(signal.NewClient(targetCred, c, c.signalOptions()...))
+		c.peer.Store(fresh)
 		return xerr.Wrap(err)
 	}
 
@@ -779,6 +811,7 @@ func (c *Call) migrateToNewSFU(
 	fromCred models.Credentials,
 	previous *peer,
 	migrationComplete *event.EventAwaiter[*sfu_events.SfuEvent_ParticipantMigrationComplete, *sfu_events.SfuEvent],
+	prevLiveness <-chan struct{},
 ) error {
 	opts := c.getReconnectOptions(
 		sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE,
@@ -791,14 +824,23 @@ func (c *Call) migrateToNewSFU(
 		return xerr.Wrap(err)
 	}
 
-	// Without a previous peer there is nobody to confirm the migration -- this
-	// only happens if migrate ran before a first join, which the reconnect loop
-	// does not do, but the join above already succeeded so there is nothing to
-	// wait for.
+	// Without a previous peer or live previous websocket there is nobody to
+	// confirm the migration, and the new join + track restore already succeeded.
 	if previous == nil || migrationComplete == nil {
 		return nil
 	}
-	if _, err := migrationComplete.Await(c.cc.reconnectConfig.MigrationCompleteTimeout); err != nil {
+	awaitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if prevLiveness != nil {
+		go func() {
+			select {
+			case <-prevLiveness:
+				cancel()
+			case <-awaitCtx.Done():
+			}
+		}()
+	}
+	if _, err := migrationComplete.AwaitContext(awaitCtx, c.cc.reconnectConfig.MigrationCompleteTimeout); err != nil {
 		return xerr.Wrapf(err, "sfu did not confirm the migration")
 	}
 	return nil
@@ -851,7 +893,9 @@ func (c *Call) SetCredentials(cred models.Credentials) {
 	next.Url = cred.Server.URL
 	c.coordinatorState.Store(&next)
 	c.cred.Store(&cred)
-	c.Client().SetCredentials(cred)
+	if cl := c.Client(); cl != nil {
+		cl.SetCredentials(cred)
+	}
 }
 
 func (c *Call) Client() *signal.Client {
@@ -961,6 +1005,7 @@ func (c *Call) Join(ctx context.Context, opts ...JoinOption) (*sfu_events.JoinRe
 	c.joinFlow.Store(JoinFlowLegacy)
 	for _, t := range options.tracks {
 		if _, err := c.AddTrack(t.info, t.tracks[0]); err != nil {
+			_ = c.disconnect()
 			return nil, xerr.Wrap(err)
 		}
 	}
@@ -1083,6 +1128,14 @@ func (c *Call) legacyJoin(
 		// We need to start it now, in the other case, we just need to return the error
 		if options.reconnectDetails.GetStrategy() == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_UNSPECIFIED {
 			resp, err = c.retryFirstJoin(ctx, err)
+			if err == nil {
+				// retryFirstJoin's nested Join already installed store, publish options,
+				// and health monitor; do not overwrite store or re-fire applyJoinResponse.
+				if !reconnecting {
+					c.trace.markJoined()
+				}
+				return resp, nil
+			}
 		}
 		if err != nil {
 			return nil, xerr.Wrap(err)
@@ -1211,17 +1264,24 @@ func (c *Call) initPubAndSub(options joinOptions) error {
 	}
 	pub, err := newPublisher(c, options.publisherPeerConfig)
 	if err != nil {
+		sub.Close()
 		return xerr.Wrap(err)
 	}
 
 	// Swap in a whole new peer rather than mutating the live one field by field:
 	// readers go through a single atomic load, so they never see a peer with a
-	// new subscriber and a stale publisher.
+	// new subscriber and a stale publisher. Never inherit a detached signal client
+	// (e.g., after a failed migration), or all subsequent SFU events are dropped.
 	current := c.getPeer()
 	next := &peer{subscriber: sub, publisher: pub}
+	var cl *signal.Client
 	if current != nil {
-		next.client.Store(current.client.Load())
+		cl = current.client.Load()
 	}
+	if cl != nil && cl.IsDetached() {
+		cl = signal.NewClient(c.credentials(), c, c.signalOptions()...)
+	}
+	next.client.Store(cl)
 	c.peer.Store(next)
 	return nil
 }
@@ -1333,16 +1393,26 @@ func (c *Call) Leave(reason string) error {
 		case <-time.After(fastAttachTimeout):
 		}
 	}
-	// Report rtcstats for the last time before leaving
-	if err := c.reportRtcStats(c.callCtx); err != nil {
-		c.logger.WithField("err", err).Error("failed to report rtcstats to the SFU")
-	} else {
-		c.logger.Debug("reported rtcstats to the SFU successfully")
+	cl := c.Client()
+	// Report rtcstats for the last time before leaving (only when stats are enabled
+	// and a signal client exists).
+	if cl != nil && c.statsEnabled() {
+		if err := c.reportRtcStats(c.callCtx); err != nil {
+			c.logger.WithField("err", err).Error("failed to report rtcstats to the SFU")
+		} else {
+			c.logger.Debug("reported rtcstats to the SFU successfully")
+		}
 	}
-	if err := c.Client().SendLeaveCallRequest(c.SessionID.Load(), reason); err != nil {
-		return xerr.Wrap(err)
+	var sendErr error
+	if cl != nil {
+		if err := cl.SendLeaveCallRequest(c.SessionID.Load(), reason); err != nil {
+			sendErr = xerr.Wrap(err)
+		}
 	}
-	return c.disconnect()
+	// Always disconnect locally (cancel callCtx, close PCs, set DISCONNECT) even if
+	// sending LeaveCallRequest failed, so monitorHealth never resurrects a left call.
+	_ = c.disconnect()
+	return sendErr
 }
 
 func (c *Call) disconnect() error {
@@ -1453,13 +1523,14 @@ func (c *Call) recordPublishedTrack(trackInfo *sfu_models.TrackInfo, tracks ...w
 }
 
 func (c *Call) AddSimulcastTracks(trackInfo *sfu_models.TrackInfo, tracks ...webrtc.TrackLocal) (*webrtc.RTPTransceiver, error) {
-	trackInfo = c.recordPublishedTrack(trackInfo, tracks...)
 	peerPub := c.publisherPeer()
 	if peerPub == nil {
 		return nil, xerr.Wrap(fmt.Errorf("add simulcast tracks: %w", errNoPeerConnection))
 	}
+	trackInfo = c.recordPublishedTrack(trackInfo, tracks...)
 	transceiver, err := peerPub.AddSimulcastTracks(trackInfo, tracks...)
 	if err != nil {
+		c.rollbackPublishedTrack(trackInfo)
 		return nil, err
 	}
 	peerPub.Negotiate()
@@ -1467,17 +1538,29 @@ func (c *Call) AddSimulcastTracks(trackInfo *sfu_models.TrackInfo, tracks ...web
 }
 
 func (c *Call) AddTrack(trackInfo *sfu_models.TrackInfo, track webrtc.TrackLocal) (*webrtc.RTPTransceiver, error) {
-	trackInfo = c.recordPublishedTrack(trackInfo, track)
 	peerPub := c.publisherPeer()
 	if peerPub == nil {
 		return nil, xerr.Wrap(fmt.Errorf("add track: %w", errNoPeerConnection))
 	}
+	trackInfo = c.recordPublishedTrack(trackInfo, track)
 	t, err := peerPub.AddTrack(trackInfo, track)
 	if err != nil {
+		c.rollbackPublishedTrack(trackInfo)
 		return nil, err
 	}
 	peerPub.Negotiate()
 	return t, nil
+}
+
+func (c *Call) rollbackPublishedTrack(info *sfu_models.TrackInfo) {
+	c.publishedTracksMu.Lock()
+	defer c.publishedTracksMu.Unlock()
+	for i := len(c.publishedTracks) - 1; i >= 0; i-- {
+		if c.publishedTracks[i].info == info {
+			c.publishedTracks = append(c.publishedTracks[:i], c.publishedTracks[i+1:]...)
+			return
+		}
+	}
 }
 
 func (c *Call) SubscribeToTracks(ctx context.Context, trackDetails ...*signal_rpc.TrackSubscriptionDetails) error {
@@ -1768,10 +1851,11 @@ func (c *Call) OnError(eventError *sfu_events.SfuEvent_Error) {
 
 func (c *Call) OnCallEnded(eventError *sfu_events.SfuEvent_CallEnded) {
 	c.logger.WithField("err", eventError.CallEnded.String()).Warn("OnCallEnded")
-	err := c.Leave("call ended")
-	if err != nil {
-		c.logger.WithField("err", err).Error("failed to disconnect")
-	}
+	go func() {
+		if err := c.Leave("call ended"); err != nil {
+			c.logger.WithField("err", err).Error("failed to disconnect")
+		}
+	}()
 }
 
 func (c *Call) OnCallGrantsUpdated(updated *sfu_events.SfuEvent_CallGrantsUpdated) {
@@ -1806,9 +1890,10 @@ func (c *Call) abandonCall(err error) {
 	c.logger.WithField("err", err).Error("giving up on the call")
 	c.mu.Lock()
 	c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT
+	handler := c.unretryableErrorHandler
 	c.mu.Unlock()
-	if c.unretryableErrorHandler != nil {
-		c.unretryableErrorHandler(err)
+	if handler != nil {
+		handler(err)
 	}
 }
 
@@ -1829,21 +1914,41 @@ func (c *Call) monitorHealth() {
 		}
 
 		// Get the current connection
-		conn := c.Client().GetConnection()
+		var conn interface {
+			IsClosed() bool
+			Liveness() chan struct{}
+		}
+		if cl := c.Client(); cl != nil {
+			if raw := cl.GetConnection(); raw != nil {
+				conn = raw
+			}
+		}
 
 		c.mu.Lock()
-		pendingMigrate := c.requestedStrategyPending &&
-			c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE
+		pendingRequested := c.requestedStrategyPending &&
+			(c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE ||
+				c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_REJOIN)
 		c.mu.Unlock()
 
-		if conn == nil || conn.IsClosed() || pendingMigrate {
-			// Connection is nil, closed, or a serialized migration was requested
+		connDead := conn == nil || conn.IsClosed()
+		if connDead || pendingRequested {
+			// Drain any queued migrateRequest signal so a migration processed via
+			// pendingRequested does not immediately trigger a second migration on
+			// the next select.
+			select {
+			case <-c.migrateRequest:
+			default:
+			}
+
+			// Connection is nil, closed, or a serialized migration/rejoin was requested
 			c.logger.Warn("No signal connection, attempting to reconnect")
 			c.connState.Store(CallConnectionStateConnecting)
-			c.markDisconnected()
+			if connDead {
+				c.markDisconnected()
+			}
 
 			// A call that has been down this long is not coming back on its own.
-			if cfg.DisconnectionTimeout > 0 {
+			if cfg.DisconnectionTimeout > 0 && connDead {
 				if down := time.Since(c.disconnectedSince()); down > cfg.DisconnectionTimeout {
 					c.abandonCall(xerr.Errorf("call disconnected for %s, exceeding the %s budget",
 						down.Round(time.Millisecond), cfg.DisconnectionTimeout))
@@ -1892,10 +1997,9 @@ func (c *Call) monitorHealth() {
 			err := c.runReconnect(attemptCtx, strategy)
 			cancelAttempt()
 			if err != nil {
-				if !coordinator.IsRetryableError(err) {
-					if c.unretryableErrorHandler != nil {
-						c.unretryableErrorHandler(err)
-					}
+				if !coordinator.IsRetryableError(err) || isTerminalSignalError(err) {
+					c.abandonCall(err)
+					break
 				}
 
 				// Keep trying FAST when a dial/transport error prevented reaching the
@@ -1943,6 +2047,14 @@ func (c *Call) monitorHealth() {
 		}
 		c.mu.Unlock()
 
+		// If a live-WS proactive migration failed before detaching the healthy
+		// connection, restore the connected state so stats and future outage
+		// timers do not stay poisoned.
+		if c.connState.Load() != CallConnectionStateConnected {
+			c.connState.Store(CallConnectionStateConnected)
+			c.markConnected()
+		}
+
 		// Connection is not nil, wait for events
 		select {
 		case <-c.callCtx.Done():
@@ -1974,6 +2086,20 @@ func (c *Call) monitorHealth() {
 	}
 }
 
+func isTerminalSignalError(err error) bool {
+	var sigErr *signal.Error
+	if !errors.As(err, &sigErr) {
+		return false
+	}
+	switch sigErr.Code {
+	case sfu_models.ErrorCode_ERROR_CODE_CALL_PARTICIPANT_LIMIT_REACHED,
+		sfu_models.ErrorCode_ERROR_CODE_PERMISSION_DENIED:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Call) OnGoAway(away *sfu_events.SfuEvent_GoAway) {
 	c.setReconnectStrategyAndDisconnect(sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE)
 }
@@ -1984,13 +2110,14 @@ func (c *Call) setReconnectStrategyAndDisconnect(strategy sfu_models.WebsocketRe
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
+		c.mu.Unlock()
 		return
 	}
 	c.nextReconnectStrategy = strategy
 	c.requestedStrategyPending = true
-	if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
+	forGood := strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT
+	if forGood {
 		c.callCancel()
 		if pub := c.publisherPeer(); pub != nil {
 			go pub.Close()
@@ -1999,7 +2126,10 @@ func (c *Call) setReconnectStrategyAndDisconnect(strategy sfu_models.WebsocketRe
 			go sub.Close()
 		}
 	}
-	_ = c.Client().Disconnect(strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT)
+	c.mu.Unlock()
+	if cl := c.Client(); cl != nil {
+		_ = cl.Disconnect(forGood)
+	}
 }
 
 func (c *Call) OnIceRestart(restart *sfu_events.SfuEvent_IceRestart) {
@@ -2145,6 +2275,9 @@ func decodeRtcStats(stats map[string]any) (report, snapshot map[string]any, err 
 }
 
 func (c *Call) reportRtcStats(ctx context.Context) error {
+	c.rtcStatsMu.Lock()
+	defer c.rtcStatsMu.Unlock()
+
 	var publisherRtcStats, subscriberRtcStats map[string]any
 
 	// Collect publisher stats
@@ -2276,26 +2409,38 @@ func (c *Call) SendSubscriberRTCP(pkts []rtcp.Packet) error {
 }
 
 func (c *Call) OnUnretryableError(handler func(error)) {
+	c.mu.Lock()
 	c.unretryableErrorHandler = handler
+	c.mu.Unlock()
 }
 
 func (c *Call) OnPublisherNegotiationFailed(handler func(err *pc.NegotiationError)) {
+	c.mu.Lock()
 	c.publisherNegotiationFailedHandler = handler
+	c.mu.Unlock()
 }
 
 func (c *Call) OnSubscriberNegotiationFailed(handler func(err *pc.NegotiationError)) {
+	c.mu.Lock()
 	c.subscriberNegotiationFailedHandler = handler
+	c.mu.Unlock()
 }
 
 func (c *Call) handlePublisherNegotiationFailed(err *pc.NegotiationError) {
-	if c.publisherNegotiationFailedHandler != nil {
-		c.publisherNegotiationFailedHandler(err)
+	c.mu.Lock()
+	handler := c.publisherNegotiationFailedHandler
+	c.mu.Unlock()
+	if handler != nil {
+		handler(err)
 	}
 }
 
 func (c *Call) handleSubscriberNegotiationFailed(err *pc.NegotiationError) {
-	if c.subscriberNegotiationFailedHandler != nil {
-		c.subscriberNegotiationFailedHandler(err)
+	c.mu.Lock()
+	handler := c.subscriberNegotiationFailedHandler
+	c.mu.Unlock()
+	if handler != nil {
+		handler(err)
 	}
 }
 

@@ -311,3 +311,43 @@ func TestConcurrentWritesProduceIntactFrames(t *testing.T) {
 		require.GreaterOrEqual(t, len(got.Body), 100)
 	}
 }
+
+func TestReadHandlesPingAndPongWithPayloadsAndRepliesPong(t *testing.T) {
+	t.Parallel()
+
+	client, server := dial(t, websocket.FormatBinary)
+
+	require.NoError(t, ws.WriteFrame(server.raw, ws.NewPingFrame([]byte("nonce-12345"))))
+	require.NoError(t, ws.WriteFrame(server.raw, ws.NewPongFrame([]byte("pong-payload-6789"))))
+	require.NoError(t, server.conn.Write(&message{Type: "aligned.after.control"}))
+
+	got, err := client.Read()
+	require.NoError(t, err)
+	require.Equal(t, "aligned.after.control", got.Type, "non-empty Ping/Pong payloads must not desync frame alignment")
+
+	require.NoError(t, server.raw.SetReadDeadline(time.Now().Add(2*time.Second)))
+	frame, err := ws.ReadFrame(server.raw)
+	require.NoError(t, err)
+	frame = ws.UnmaskFrameInPlace(frame)
+	require.Equal(t, ws.OpPong, frame.Header.OpCode)
+	require.Equal(t, []byte("nonce-12345"), frame.Payload)
+}
+
+func TestDisconnectForGoodClosesSocketEvenWhenWriteFails(t *testing.T) {
+	t.Parallel()
+
+	client, server := dial(t, websocket.FormatBinary)
+	// Expire write deadline so writing the close frame fails immediately.
+	require.NoError(t, client.SetWriteDeadline(time.Now().Add(-time.Second)))
+	_ = server.raw.Close()
+
+	// Even if writing the close frame errors, Disconnect must still close the
+	// underlying connection and signal Liveness().
+	_ = client.Disconnect(true)
+	require.True(t, client.IsClosed())
+	select {
+	case <-client.Liveness():
+	case <-time.After(time.Second):
+		t.Fatal("Disconnect(true) must close Liveness even when close-frame write fails")
+	}
+}

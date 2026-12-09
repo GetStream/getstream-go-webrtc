@@ -631,38 +631,16 @@ func (c *Call) runBackgroundProbe(
 	reason := decision.Reason
 	if decision.ShouldMigrate && decision.TargetSFUID != "" &&
 		c.connState.Load() == CallConnectionStateConnected {
-		if c.hasMigratedForBetterSFU.CompareAndSwap(false, true) {
-			canMigrate = true
-		} else {
-			reason = MigrationReasonAlreadyMigrated
-		}
-	}
-
-	// Always report user + IP + best SFU feedback (fire-and-forget, even when
-	// not migrating or when connection failed).
-	if reporter, ok := c.cc.CoordinatorClientInterface.(coordinator.SFUProbeFeedbackReporter); ok {
-		callSessionID := ""
-		if st := c.coordinatorState.Load(); st != nil {
-			callSessionID = st.CallResponse.CurrentSessionID
-		}
-		sdkVer, _ := readBuildVersions()
-		fbReq := models.ReportSFUProbeFeedbackRequest{
-			CallSessionID:   callSessionID,
-			ConnectedSFUID:  connectedSFUID,
-			BestSFUID:       decision.BestSFUID,
-			Migrated:        canMigrate,
-			MigrationReason: string(reason),
-			SDK:             "getstream-go-webrtc",
-			SDKVersion:      sdkVer,
-			Probes:          probes,
-		}
-		go func() {
-			fbCtx, fbCancel := context.WithTimeout(context.Background(), defaultFeedbackTimeout)
-			defer fbCancel()
-			if err := reporter.ReportSFUProbeFeedback(fbCtx, c.Type, c.Id, fbReq); err != nil {
-				c.logger.WithField("err", err).Debug("failed to report SFU probe feedback")
+		// Verify the call is still connected to the SFU this probe evaluated (not
+		// already rejoined/migrated elsewhere while probing ran).
+		currentSFU := c.credentials().Server.EdgeName
+		if currentSFU == connectedSFUID && decision.TargetSFUID != currentSFU {
+			if c.hasMigratedForBetterSFU.CompareAndSwap(false, true) {
+				canMigrate = true
+			} else {
+				reason = MigrationReasonAlreadyMigrated
 			}
-		}()
+		}
 	}
 
 	if canMigrate {
@@ -673,9 +651,43 @@ func (c *Call) runBackgroundProbe(
 				return
 			}
 		}
-		if probeCtx.Err() != nil || c.connState.Load() != CallConnectionStateConnected {
-			return
+		currentSFU := c.credentials().Server.EdgeName
+		if probeCtx.Err() != nil || c.connState.Load() != CallConnectionStateConnected ||
+			currentSFU != connectedSFUID || decision.TargetSFUID == currentSFU {
+			canMigrate = false
 		}
+	}
+
+	// Always report user + IP + best SFU feedback (fire-and-forget, even when
+	// not migrating or when connection failed).
+	if c.cc != nil {
+		if reporter, ok := c.cc.CoordinatorClientInterface.(coordinator.SFUProbeFeedbackReporter); ok {
+			callSessionID := ""
+			if st := c.coordinatorState.Load(); st != nil {
+				callSessionID = st.CallResponse.CurrentSessionID
+			}
+			sdkVer, _ := readBuildVersions()
+			fbReq := models.ReportSFUProbeFeedbackRequest{
+				CallSessionID:   callSessionID,
+				ConnectedSFUID:  connectedSFUID,
+				BestSFUID:       decision.BestSFUID,
+				Migrated:        canMigrate,
+				MigrationReason: string(reason),
+				SDK:             "getstream-go-webrtc",
+				SDKVersion:      sdkVer,
+				Probes:          probes,
+			}
+			go func() {
+				fbCtx, fbCancel := context.WithTimeout(context.Background(), defaultFeedbackTimeout)
+				defer fbCancel()
+				if err := reporter.ReportSFUProbeFeedback(fbCtx, c.Type, c.Id, fbReq); err != nil {
+					c.logger.WithField("err", err).Debug("failed to report SFU probe feedback")
+				}
+			}()
+		}
+	}
+
+	if canMigrate {
 		c.logger.WithFields(map[string]any{
 			"from_sfu": connectedSFUID,
 			"to_sfu":   decision.TargetSFUID,
@@ -720,6 +732,10 @@ func (c *Call) migrateToTargetSFU(ctx context.Context, targetSFUID string) error
 			return xerr.Wrap(err)
 		}
 		targetCred = cred
+	}
+	if targetCred.Server.EdgeName != "" && targetCred.Server.EdgeName == prevSFUID {
+		c.logger.WithField("sfu", prevSFUID).Debug("coordinator returned current SFU for target migration; staying put")
+		return nil
 	}
 	return c.migrate(ctx, *fromSFU, targetCred)
 }

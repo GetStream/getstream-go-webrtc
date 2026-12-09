@@ -151,6 +151,7 @@ func (c *Call) fastJoin(ctx context.Context, opts []JoinOption, options joinOpti
 			if options.publishAfterFastJoin() {
 				for _, t := range options.tracks {
 					if _, err := c.AddTrack(t.info, t.tracks[0]); err != nil {
+						_ = c.disconnect()
 						return nil, xerr.Wrap(err)
 					}
 				}
@@ -160,6 +161,11 @@ func (c *Call) fastJoin(ctx context.Context, opts []JoinOption, options joinOpti
 	}
 
 	c.abandonFastJoin(rec)
+	if errors.Is(err, errFastJoinFailed) && ctx.Err() == nil && coord.resp != nil && len(coord.resp.Candidates) > 0 {
+		// Report connection-failed probe feedback after abandoning the failed fast join
+		// (abandonFastJoin would otherwise cancel a probe started inside joinCandidates).
+		c.startBackgroundProbe(slices.Clone(coord.resp.Candidates), "")
+	}
 	if coordinator.IsFastJoinUnavailable(err) {
 		return nil, fmt.Errorf("%w: the coordinator does not serve fast_join: %w", errFastJoinUnavailable, err)
 	}
@@ -219,6 +225,7 @@ func (o joinOptions) publishAfterFastJoin() bool {
 func (c *Call) abandonFastJoin(rec *jointrace.Recorder) {
 	c.cancelBackgroundProbe()
 	c.releaseOldPubSub(0)
+	c.peer.Store(&peer{})
 	c.publishedTracksMu.Lock()
 	c.publishedTracks = nil
 	c.publishedTracksMu.Unlock()
@@ -356,9 +363,6 @@ func (c *Call) joinCandidates(
 			unavailable++
 		}
 		errs = append(errs, err)
-	}
-	if len(candidates) > 0 && ctx.Err() == nil {
-		c.startBackgroundProbe(slices.Clone(candidates), "")
 	}
 	if unavailable == len(candidates) {
 		return nil, fmt.Errorf("%w: no SFU has FastJoin: %w", errFastJoinUnavailable, errors.Join(errs...))
@@ -589,6 +593,9 @@ func (c *Call) schedulePublisherTurnFallback(pub *publisher) {
 		case <-timer.C:
 		}
 		if c.publisherPeer() != pub || pub.PC == nil {
+			return
+		}
+		if !pub.Timing().ICEConnected.IsZero() {
 			return
 		}
 		switch pub.PC.ICEConnectionState() {

@@ -168,6 +168,7 @@ func (wsc *wsclient) Connect(ctx context.Context, joinRequest *models.WSAuthMess
 		done := make(chan struct{})
 		wsc.closed.Store(&done)
 		wsc.conn.Store(conn)
+		wsc.lastHealthCheckNanos.Store(time.Now().UnixNano())
 		go wsc.run(func() { wsc.pingHandler(conn, done) })
 		go wsc.run(func() { wsc.readLoop(conn, done) })
 		wsc.handle(v)

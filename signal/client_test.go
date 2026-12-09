@@ -662,3 +662,68 @@ func TestConnectUnblocksPromptlyOnContextCancel(t *testing.T) {
 
 	requireWebsocketClosed(t, sfu)
 }
+
+// TestConnectSfuErrorDispatchesOnceAndHandlesNilInnerError guards against
+// duplicate OnError/RawHandler dispatch and a nil-pointer panic when an SFU
+// sends an SfuEvent_Error with no inner Error message.
+func TestConnectSfuErrorDispatchesOnceAndHandlesNilInnerError(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU(testutil.WithJoinHandler(func(*sfu_events.JoinRequest) *sfu_events.SfuEvent {
+		return &sfu_events.SfuEvent{
+			EventPayload: &sfu_events.SfuEvent_Error{
+				Error: &sfu_events.Error{
+					ReconnectStrategy: sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_REJOIN,
+				},
+			},
+		}
+	}))
+	defer sfu.Close()
+
+	handler := newRecordingHandler()
+	client := newClient(t, sfu, handler)
+
+	var err error
+	require.NotPanics(t, func() {
+		_, err = connect(t, client)
+	})
+	require.Error(t, err)
+	require.Len(t, handler.errs, 1, "OnError must be dispatched exactly once")
+	require.Len(t, handler.raw, 1, "RawHandler must be dispatched exactly once")
+}
+
+// TestPingHandlerHonorsHealthCheckTimeoutOverShortReadDeadline verifies that
+// pingHandler does not slam a 3s read deadline that overrides healthCheckTimeout
+// or prematurely drops a reconnected client due to a stale lastHealthCheckNanos.
+func TestPingHandlerHonorsHealthCheckTimeoutOverShortReadDeadline(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU()
+	defer sfu.Close()
+
+	client := signal.NewClient(models.Credentials{
+		Token:  sfuToken,
+		Server: models.SFUResponse{URL: sfu.URL(), WsEndpoint: sfu.WsEndpoint()},
+	}, signal.NoOpHandler{},
+		signal.WithHealthCheck(50*time.Millisecond, 600*time.Millisecond),
+		signal.WithReadTimeout(2*time.Second),
+	)
+	t.Cleanup(func() { _ = client.Close() })
+
+	_, err := connect(t, client)
+	require.NoError(t, err)
+	// First health check arrives within 50ms; keep connection alive across several
+	// ticks without immediately replying, staying within healthCheckTimeout.
+	time.Sleep(250 * time.Millisecond)
+	require.NotNil(t, client.GetConnection(), "connection must stay alive while within healthCheckTimeout")
+
+	// Disconnect and reconnect after > healthCheckTimeout to ensure lastHealthCheckNanos
+	// is refreshed before pingHandler ticks on the new connection.
+	require.NoError(t, client.Disconnect(false))
+	time.Sleep(650 * time.Millisecond)
+
+	_, err = connect(t, client)
+	require.NoError(t, err)
+	time.Sleep(150 * time.Millisecond)
+	require.NotNil(t, client.GetConnection(), "reconnected client must not be killed by stale lastHealthCheckNanos")
+}
