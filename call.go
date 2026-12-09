@@ -1277,6 +1277,13 @@ func (c *Call) restoreICE(ctx context.Context) error {
 	if err := pub.ICERestart(); err != nil {
 		return xerr.Wrap(err)
 	}
+	// The SFU's FinishFastReconnect already initiates a subscriber ICE restart
+	// on FAST reconnect. When the subscriber peer connection is still connected
+	// (e.g. a TCP-only signaling split with uninterrupted UDP audio), skip the
+	// duplicate client-side IceRestart RPC to avoid back-to-back ICE restarts.
+	if sub := c.subscriberPeer(); sub != nil && sub.PC.ConnectionState() == webrtc.PeerConnectionStateConnected {
+		return nil
+	}
 	resp, err := c.Client().IceRestart(ctx, &signal_rpc.ICERestartRequest{
 		SessionId: c.SessionID.Load(),
 		PeerType:  sfu_models.PeerType_PEER_TYPE_SUBSCRIBER,

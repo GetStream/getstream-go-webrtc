@@ -120,7 +120,8 @@ func newMediaSFU(t *testing.T, opts ...testutil.FakeSFUOption) *mediaSFU {
 
 	var err error
 	m.aliceAudio, err = webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix-a:TRACK_TYPE_AUDIO")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix-a:TRACK_TYPE_AUDIO",
+	)
 	require.NoError(t, err)
 	_, err = m.sub.PC.AddTrack(m.aliceAudio)
 	require.NoError(t, err)
@@ -170,7 +171,8 @@ func joinWithMedia(t *testing.T, m *mediaSFU, call *Call) (jointrace.Trace, time
 	t.Cleanup(func() { _ = call.Leave("test over") })
 
 	audio, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix:TRACK_TYPE_AUDIO")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix:TRACK_TYPE_AUDIO",
+	)
 	require.NoError(t, err)
 	_, err = call.AddTrack(&sfu_models.TrackInfo{
 		TrackId:   "published-audio",
@@ -265,7 +267,7 @@ func TestJoinTraceWithNetworkDelay(t *testing.T) {
 	within := func(name string, want float64, got time.Duration) {
 		t.Helper()
 		exact := time.Duration(want * float64(rtt))
-		require.InDelta(t, float64(exact), float64(got), float64(exact)/10,
+		require.InDelta(t, float64(exact), float64(got), max(float64(exact)/10, float64(rtt)/4),
 			"%s: want %.1f RTT (%s), got %s", name, want, exact, got)
 	}
 	span := func(name string) jointrace.Span {

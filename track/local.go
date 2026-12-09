@@ -599,7 +599,8 @@ func (s *Local) runPump(ctx context.Context, provider SampleProvider) {
 		next = next.Add(sample.Duration)
 		wait := time.Until(next)
 		if wait < -maxLag {
-			next = time.Now()
+			next = time.Now().Add(sample.Duration)
+			wait = sample.Duration
 		}
 		if wait <= 0 {
 			continue

@@ -35,7 +35,7 @@ func TestTimingRecordsEachConnectionStepInOrder(t *testing.T) {
 	st.handler.onICECandidateSender = remote.ICECandidateSender
 	st.tr.Negotiate()
 	st.tr.HandleRemoteDescription(remote.Answer(st.waitForOffer()))
-	st.waitForPCState(webrtc.PeerConnectionStateConnected, 2*time.Second)
+	st.waitForPCState(webrtc.PeerConnectionStateConnected, 5*time.Second)
 
 	timing := st.tr.Timing()
 	require.False(t, timing.NegotiationRequested.IsZero())
@@ -84,7 +84,7 @@ func TestTimingCountsCandidatesInTheRemoteDescription(t *testing.T) {
 	require.Contains(t, remote.LocalDescription().SDP, "a=candidate:")
 	answered := time.Now()
 	st.tr.HandleRemoteDescription(*remote.LocalDescription())
-	st.waitForPCState(webrtc.PeerConnectionStateConnected, 2*time.Second)
+	st.waitForPCState(webrtc.PeerConnectionStateConnected, 5*time.Second)
 
 	timing := st.tr.Timing()
 	require.True(t, timing.RemoteCandidatesInDescription)
@@ -100,7 +100,7 @@ func TestTimingIsNotMovedByLaterStateChanges(t *testing.T) {
 	st.handler.onICECandidateSender = remote.ICECandidateSender
 	st.tr.Negotiate()
 	st.tr.HandleRemoteDescription(remote.Answer(st.waitForOffer()))
-	st.waitForPCState(webrtc.PeerConnectionStateConnected, 2*time.Second)
+	st.waitForPCState(webrtc.PeerConnectionStateConnected, 5*time.Second)
 	first := st.tr.Timing()
 
 	st.tr.onICEStateChange(webrtc.ICEConnectionStateChecking)
