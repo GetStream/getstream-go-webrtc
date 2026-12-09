@@ -117,9 +117,8 @@ func TestFastJoinReconnectRejoinSendsLocationAuto(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/fast_join") {
 			_ = json.NewEncoder(w).Encode(models.FastJoinCallResponse{
 				Candidates: []models.SFUCandidate{{
-					Server:     cred.Server,
-					Token:      cred.Token,
-					SetupGrant: "grant-1",
+					Server: cred.Server,
+					Token:  cred.Token,
 				}},
 			})
 			return

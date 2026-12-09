@@ -76,7 +76,7 @@ func TestFastJoinOutcome(t *testing.T) {
 		"joined":          {resp: &signal_rpc.FastJoinResponse{}, want: fastJoinJoined},
 		"full":            {resp: answer(sfu_models.ErrorCode_ERROR_CODE_SFU_FULL, "full"), want: fastJoinNext},
 		"shutting down":   {resp: answer(sfu_models.ErrorCode_ERROR_CODE_SFU_SHUTTING_DOWN, "bye"), want: fastJoinNext},
-		"unauthenticated": {resp: answer(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "grant"), want: fastJoinNext},
+		"unauthenticated": {resp: answer(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "unauthenticated"), want: fastJoinNext},
 		"call is full":    {resp: answer(sfu_models.ErrorCode_ERROR_CODE_CALL_PARTICIPANT_LIMIT_REACHED, "limit"), want: fastJoinRefused},
 		"no bus credential": {
 			resp: answer(sfu_models.ErrorCode_ERROR_CODE_INTERNAL_SERVER_ERROR, "this server cannot create the call; join through the coordinator"),
@@ -135,7 +135,7 @@ func TestFastJoin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Bearer "+f.token, <-m.fake.Authorizations, "the candidate's token")
 	require.Equal(t, f.token, req.GetToken())
-	require.Equal(t, "grant-1", req.GetSetupGrant())
+	require.Empty(t, req.GetSetupGrant())
 	require.Equal(t, call.SessionID.Load(), req.GetSessionId())
 	require.Contains(t, req.GetPublisherSdp(), "m=audio", "the offer was built before the FastJoin")
 	require.Len(t, req.GetTracks(), 1)
@@ -340,7 +340,7 @@ func TestFastJoinTriesTheNextCandidate(t *testing.T) {
 		},
 		"unauthenticated": func(*testing.T) *testutil.FakeSFU {
 			return testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
-				FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "grant for another sfu"),
+				FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "sfu not authorized"),
 			}))
 		},
 		"unreachable": func(*testing.T) *testutil.FakeSFU {
@@ -363,7 +363,8 @@ func TestFastJoinTriesTheNextCandidate(t *testing.T) {
 
 			req, err := testutil.NextRPCRequest[*signal_rpc.FastJoinRequest](sfu2, time.Second)
 			require.NoError(t, err)
-			require.Equal(t, "grant-2", req.GetSetupGrant(), "with its own grant")
+			require.Equal(t, f.token+"-2", req.GetToken(), "with its own token")
+			require.Empty(t, req.GetSetupGrant())
 			attach, err := testutil.NextRequestOf[*sfu_events.SfuRequest_JoinRequest](sfu2, 5*time.Second)
 			require.NoError(t, err)
 			require.True(t, attach.JoinRequest.GetAttachFastJoin())
@@ -416,7 +417,7 @@ func TestFastJoinSkipsBrokenSFUs(t *testing.T) {
 	down := testutil.NewFakeSFU()
 	down.Close()
 	refusing := testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
-		FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "grant for another sfu"),
+		FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "sfu not authorized"),
 	}))
 	good := testutil.NewFakeSFU()
 	for _, sfu := range []*testutil.FakeSFU{full, refusing, good} {
@@ -519,7 +520,8 @@ func TestFastJoinRetriesWithTheFailedSFUs(t *testing.T) {
 		require.Len(t, rpcsOf[*signal_rpc.FastJoinRequest](full), 1, "the failed SFU is not tried before the new one")
 		req, err := testutil.NextRPCRequest[*signal_rpc.FastJoinRequest](good, time.Second)
 		require.NoError(t, err)
-		require.Equal(t, "grant-3", req.GetSetupGrant())
+		require.Equal(t, f.token+"-3", req.GetToken())
+		require.Empty(t, req.GetSetupGrant())
 		fast, _ := call.JoinTrace().Span(jointrace.SFUFastJoin)
 		require.Contains(t, fast.Note, "candidate 1 of 2 of fast_join 2, after ")
 		require.Empty(t, f.joins, "no legacy join")
@@ -556,8 +558,8 @@ func TestFastJoinRetriesWithTheFailedSFUs(t *testing.T) {
 	})
 }
 
-// TestFastJoinAsksForNewCandidatesOnce: when every candidate refuses the grant, the
-// grants may have expired, and fast_join is asked once more before Join gives up.
+// TestFastJoinAsksForNewCandidatesOnce: when every candidate refuses auth, the
+// allow keys or tokens may have expired, and fast_join is asked once more before Join gives up.
 func TestFastJoinAsksForNewCandidatesOnce(t *testing.T) {
 	t.Parallel()
 
@@ -568,7 +570,7 @@ func TestFastJoinAsksForNewCandidatesOnce(t *testing.T) {
 		sfu := testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
 			FastJoin: func(ctx context.Context, req *signal_rpc.FastJoinRequest) (*signal_rpc.FastJoinResponse, error) {
 				if calls.Add(1) == 1 {
-					return sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "grant expired")(ctx, req)
+					return sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "allow key expired")(ctx, req)
 				}
 				return &signal_rpc.FastJoinResponse{}, nil
 			},
@@ -587,7 +589,7 @@ func TestFastJoinAsksForNewCandidatesOnce(t *testing.T) {
 		t.Parallel()
 
 		sfu := testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
-			FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "bad grant"),
+			FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "sfu not authorized"),
 		}))
 		t.Cleanup(sfu.Close)
 		f := newFakeCoordinator(t, 0, false)
@@ -608,7 +610,7 @@ func TestFastJoinAsksForNewCandidatesOnce(t *testing.T) {
 		fallback, ok := trace.Span(jointrace.FastJoinFallback)
 		require.True(t, ok, "no %s span", jointrace.FastJoinFallback)
 		require.Contains(t, fallback.Note, "no candidate took the client in 2 rounds")
-		require.Contains(t, fallback.Note, "bad grant")
+		require.Contains(t, fallback.Note, "sfu not authorized")
 		require.Equal(t, jointrace.PeerSFU, fallback.Peer)
 		coord, _ := trace.Span(jointrace.CoordJoin)
 		require.Equal(t, []string{jointrace.FastJoinFallback}, coord.After)
@@ -621,7 +623,7 @@ func TestFastJoinAsksForNewCandidatesOnce(t *testing.T) {
 		t.Parallel()
 
 		sfu := testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
-			FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "bad grant"),
+			FastJoin: sfuError(sfu_models.ErrorCode_ERROR_CODE_UNAUTHENTICATED, "sfu not authorized"),
 		}))
 		t.Cleanup(sfu.Close)
 		f := newFakeCoordinator(t, 0, false)

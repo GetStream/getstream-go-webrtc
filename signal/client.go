@@ -297,8 +297,8 @@ func (c *Client) SetCredentials(cred models.Credentials) {
 	c.fastRPC.Store(c.getFastJoinRPCClient(cred))
 }
 
-// FastJoin joins the SFU in one request: it creates the call from the request's setup
-// grant if needed, answers the publisher offer and returns the subscriber offer. The
+// FastJoin joins the SFU in one request: it loads the call from Redis bus state
+// if needed, answers the publisher offer and returns the subscriber offer. The
 // websocket then attaches to the participant it created: Connect with a JoinRequest
 // that has AttachFastJoin set.
 func (c *Client) FastJoin(ctx context.Context, request *sfu_signal_rpc.FastJoinRequest) (*sfu_signal_rpc.FastJoinResponse, error) {

@@ -60,7 +60,7 @@ check-no-private-deps:
 .PHONY: test-fault
 test-fault:
 	@go vet -tags fastjoinfault ./...
-	@go test -race -tags fastjoinfault -run 'BrokenGrant|BreakFastJoinGrants|BreakCandidates|TestFastJoin' . ./cmd/joinbench
+	@go test -race -tags fastjoinfault -run 'BrokenToken|BreakFastJoinTokens|BreakCandidates|TestFastJoin' . ./cmd/joinbench
 
 .PHONY: ci
 ci: build vet fmt-check test-race test-fault check-no-private-deps
