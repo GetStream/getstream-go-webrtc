@@ -201,8 +201,10 @@ func TestFastJoin(t *testing.T) {
 	for _, s := range trace.Spans {
 		require.NotContains(t, s.After, jointrace.SubSendAnswer, "%s waits for SendAnswer", s.Name)
 	}
+	dial, _ := trace.Span(jointrace.SFUWSDial)
+	require.Equal(t, []string{jointrace.CoordFastJoin}, dial.After, "the websocket dial runs alongside the FastJoin")
+	require.True(t, dial.Start.Before(fast.End), "the websocket dial started before FastJoin finished")
 	names := trace.CriticalPath().Names()
-	require.NotContains(t, names, jointrace.SFUWSDial, "the websocket dial runs alongside the FastJoin")
 	require.NotContains(t, names, jointrace.SubSendAnswer)
 }
 
