@@ -270,6 +270,14 @@ func TestJoinTraceWithNetworkDelay(t *testing.T) {
 		require.InDelta(t, float64(exact), float64(got), max(float64(exact)/10, float64(rtt)/4),
 			"%s: want %.1f RTT (%s), got %s", name, want, exact, got)
 	}
+	withinTLS := func(name string, want float64, got time.Duration) {
+		t.Helper()
+		exact := time.Duration(want * float64(rtt))
+		// ECDSA handshake CPU under -race on shared CI runners can add ~50ms on top
+		// of the network RTT; 0.75 RTT still catches an extra round trip (>= 1.0 RTT).
+		require.InDelta(t, float64(exact), float64(got), max(float64(exact)/10, float64(rtt)*3/4),
+			"%s: want %.1f RTT (%s), got %s", name, want, exact, got)
+	}
 	span := func(name string) jointrace.Span {
 		t.Helper()
 		s, ok := trace.Span(name)
@@ -280,11 +288,11 @@ func TestJoinTraceWithNetworkDelay(t *testing.T) {
 	within("RTT sfu", 1, trace.RTT[jointrace.PeerSFU])
 	within("RTT udp", 1, trace.RTT[jointrace.PeerUDP])
 	// TCP, TLS 1.3, then the websocket upgrade.
-	within(jointrace.SFUWSDial, 3, span(jointrace.SFUWSDial).Duration())
+	withinTLS(jointrace.SFUWSDial, 3, span(jointrace.SFUWSDial).Duration())
 	within(jointrace.SFUJoin, 1, span(jointrace.SFUJoin).Duration())
-	for _, suffix := range []string{jointrace.DetailTCP, jointrace.DetailTLS, jointrace.DetailFirstByte} {
-		within(jointrace.SFUWSDial+suffix, 1, span(jointrace.SFUWSDial+suffix).Duration())
-	}
+	within(jointrace.SFUWSDial+jointrace.DetailTCP, 1, span(jointrace.SFUWSDial+jointrace.DetailTCP).Duration())
+	withinTLS(jointrace.SFUWSDial+jointrace.DetailTLS, 1, span(jointrace.SFUWSDial+jointrace.DetailTLS).Duration())
+	within(jointrace.SFUWSDial+jointrace.DetailFirstByte, 1, span(jointrace.SFUWSDial+jointrace.DetailFirstByte).Duration())
 }
 
 func TestJoinTraceIgnoresRepairsAfterTheFirstJoin(t *testing.T) {
