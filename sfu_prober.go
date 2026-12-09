@@ -24,6 +24,7 @@ type MigrationDecisionReason string
 const (
 	MigrationReasonRTTImprovement       MigrationDecisionReason = "rtt_improvement"
 	MigrationReasonStabilityImprovement MigrationDecisionReason = "stability_improvement"
+	MigrationReasonCallAffinity         MigrationDecisionReason = "call_affinity"
 	MigrationReasonBelowThreshold       MigrationDecisionReason = "below_threshold"
 	MigrationReasonCurrentIsBest        MigrationDecisionReason = "current_is_best"
 	MigrationReasonInsufficientSamples  MigrationDecisionReason = "insufficient_samples"
@@ -467,6 +468,16 @@ func EvaluateMigrationDecision(
 			BestSFUID:     best.SFUID,
 			TargetSFUID:   best.SFUID,
 			Reason:        MigrationReasonStabilityImprovement,
+		}
+	}
+
+	// Preserve same-call SFU affinity (and explicit pins) while the connected SFU is
+	// healthy; only severe instability overrides coordinator-directed pinning.
+	if current.SelectionReason == "call_affinity" || current.SelectionReason == "pinned" {
+		return MigrationDecision{
+			ShouldMigrate: false,
+			BestSFUID:     best.SFUID,
+			Reason:        MigrationReasonCallAffinity,
 		}
 	}
 
