@@ -202,6 +202,29 @@ func TestEvaluateMigrationDecision_Thresholds(t *testing.T) {
 	require.False(t, d.ShouldMigrate)
 	require.Equal(t, "sfu-1", d.BestSFUID)
 	require.Equal(t, MigrationReasonConnectionFailed, d.Reason)
+
+	// Healthy call_affinity or pinned SFU: must NOT migrate away purely for lower RTT.
+	for _, reason := range []string{"call_affinity", "pinned"} {
+		cur := mkProbe("sfu-0", 95, 4, 0, 5)
+		cur.SelectionReason = reason
+		local := mkProbe("sfu-1", 12, 2, 0, 5)
+		local.SelectionReason = "geoip_nearest"
+		d = EvaluateMigrationDecision([]models.SFUCandidateProbeFeedback{cur, local}, "sfu-0", th)
+		require.False(t, d.ShouldMigrate, "must preserve %s when healthy", reason)
+		require.Equal(t, "sfu-1", d.BestSFUID)
+		require.Equal(t, MigrationReasonCallAffinity, d.Reason)
+	}
+
+	// Severely unstable call_affinity SFU: still migrates for stability.
+	curBad := mkProbe("sfu-0", 95, 10, 0.40, 3)
+	curBad.SelectionReason = "call_affinity"
+	d = EvaluateMigrationDecision([]models.SFUCandidateProbeFeedback{
+		curBad,
+		mkProbe("sfu-1", 15, 2, 0, 5),
+	}, "sfu-0", th)
+	require.True(t, d.ShouldMigrate)
+	require.Equal(t, "sfu-1", d.TargetSFUID)
+	require.Equal(t, MigrationReasonStabilityImprovement, d.Reason)
 }
 
 func TestCoordinatorClient_ReportSFUProbeFeedbackAndPinnedJoin(t *testing.T) {
