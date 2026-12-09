@@ -152,8 +152,7 @@ func TestFastJoinCallRequestPath(t *testing.T) {
 				},
 				{
 					"server": {"url": "https://sfu-2.example.com/twirp", "ws_endpoint": "wss://sfu-2.example.com/ws", "edge_name": "sfu-2"},
-					"token": "sfu-2-token",
-					"setup_grant": "grant-2"
+					"token": "sfu-2-token"
 				}
 			]
 		}`)
@@ -181,6 +180,7 @@ func TestFastJoinCallRequestPath(t *testing.T) {
 	require.Equal(t, []string{"turn:turn-1.example.com:3478"}, first.IceServers[0].Urls)
 	require.Equal(t, "grant-1", resp.Candidates[0].SetupGrant)
 	require.Equal(t, "sfu-2-token", resp.Candidates[1].Token)
+	require.Empty(t, resp.Candidates[1].SetupGrant, "bus-backed coordinator omits setup_grant")
 }
 
 // A coordinator without fast_join answers it with a plain 404: the join goes the
