@@ -321,9 +321,11 @@ type Call struct {
 
 	externalRTCP bool
 
-	mu                    sync.Mutex
-	nextReconnectStrategy sfu_models.WebsocketReconnectStrategy
-	onceConnect           sync.Once
+	mu                       sync.Mutex
+	nextReconnectStrategy    sfu_models.WebsocketReconnectStrategy
+	requestedStrategyPending bool
+	pendingMigrateTargetSFU  string
+	onceConnect              sync.Once
 
 	joinOptions      []JoinOption
 	coordinatorState atomic.Pointer[CallState]
@@ -434,7 +436,7 @@ type Call struct {
 func newCall(cc *Client, callType, callID string) *Call {
 	c := &Call{
 		UserID:           cc.UserID,
-		migrateRequest:   make(chan struct{}),
+		migrateRequest:   make(chan struct{}, 1),
 		cc:               cc,
 		Type:             callType,
 		Id:               callID,
@@ -658,6 +660,13 @@ func (c *Call) PublisherPC() *webrtc.PeerConnection {
 }
 
 func (c *Call) migrateReconnect(ctx context.Context) error {
+	c.mu.Lock()
+	targetSFU := c.pendingMigrateTargetSFU
+	c.pendingMigrateTargetSFU = ""
+	c.mu.Unlock()
+	if targetSFU != "" {
+		return c.migrateToTargetSFU(ctx, targetSFU)
+	}
 	prevSFUID := c.coordinatorState.Load().EdgeName
 	fromSFU := c.cred.Load()
 	cred, err := c.GetCred(true, prevSFUID)
@@ -665,6 +674,22 @@ func (c *Call) migrateReconnect(ctx context.Context) error {
 		return xerr.Wrap(err)
 	}
 	return c.migrate(ctx, *fromSFU, cred)
+}
+
+func (c *Call) requestMigrationToTargetSFU(targetSFUID string) {
+	c.mu.Lock()
+	if c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
+		c.mu.Unlock()
+		return
+	}
+	c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE
+	c.requestedStrategyPending = true
+	c.pendingMigrateTargetSFU = targetSFUID
+	c.mu.Unlock()
+	select {
+	case c.migrateRequest <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Call) rejoinReconnect(ctx context.Context) error {
@@ -1806,8 +1831,13 @@ func (c *Call) monitorHealth() {
 		// Get the current connection
 		conn := c.Client().GetConnection()
 
-		if conn == nil || conn.IsClosed() {
-			// Connection is nil or already closed, attempt to reconnect
+		c.mu.Lock()
+		pendingMigrate := c.requestedStrategyPending &&
+			c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE
+		c.mu.Unlock()
+
+		if conn == nil || conn.IsClosed() || pendingMigrate {
+			// Connection is nil, closed, or a serialized migration was requested
 			c.logger.Warn("No signal connection, attempting to reconnect")
 			c.connState.Store(CallConnectionStateConnecting)
 			c.markDisconnected()
@@ -1824,6 +1854,7 @@ func (c *Call) monitorHealth() {
 			// Get the current reconnect strategy in a thread-safe manner
 			c.mu.Lock()
 			strategy := c.nextReconnectStrategy
+			c.requestedStrategyPending = false
 			c.mu.Unlock()
 
 			if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
@@ -1907,7 +1938,9 @@ func (c *Call) monitorHealth() {
 			c.mu.Unlock()
 			return
 		}
-		c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST
+		if !c.requestedStrategyPending {
+			c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_FAST
+		}
 		c.mu.Unlock()
 
 		// Connection is not nil, wait for events
@@ -1927,7 +1960,10 @@ func (c *Call) monitorHealth() {
 			// Migration requested
 			c.logger.Info("Migration requested")
 			c.mu.Lock()
-			c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE
+			if c.nextReconnectStrategy != sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
+				c.nextReconnectStrategy = sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE
+				c.requestedStrategyPending = true
+			}
 			c.mu.Unlock()
 			c.connState.Store(CallConnectionStateConnecting)
 			continue
@@ -1949,7 +1985,11 @@ func (c *Call) setReconnectStrategyAndDisconnect(strategy sfu_models.WebsocketRe
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.nextReconnectStrategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
+		return
+	}
 	c.nextReconnectStrategy = strategy
+	c.requestedStrategyPending = true
 	if strategy == sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_DISCONNECT {
 		c.callCancel()
 		if pub := c.publisherPeer(); pub != nil {

@@ -9,10 +9,14 @@ import (
 	"testing"
 	"time"
 
+	sfu_models "github.com/GetStream/protocol/protobuf/video/sfu/models"
+	"github.com/GetStream/protocol/protobuf/video/sfu/signal_rpc"
 	"github.com/stretchr/testify/require"
 
 	"github.com/GetStream/getstream-go-webrtc/coordinator"
 	"github.com/GetStream/getstream-go-webrtc/coordinator/models"
+	"github.com/GetStream/getstream-go-webrtc/logger"
+	"github.com/GetStream/getstream-go-webrtc/signal"
 )
 
 func TestBuildSFUPingURL(t *testing.T) {
@@ -257,4 +261,74 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestFastJoinPermissionDeniedIsTerminalRefusal(t *testing.T) {
+	t.Parallel()
+
+	resp := &signal_rpc.FastJoinResponse{
+		Error: &sfu_models.Error{
+			Code:    sfu_models.ErrorCode_ERROR_CODE_PERMISSION_DENIED,
+			Message: "credential revoked: request a new one from the coordinator",
+		},
+	}
+	outcome, err := fastJoinOutcome(resp, nil)
+	require.Error(t, err)
+	require.Equal(t, fastJoinRefused, outcome)
+}
+
+func TestRequestMigrationToTargetSFUExecutesSerializedInMonitorHealth(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gotStrategy := make(chan sfu_models.WebsocketReconnectStrategy, 1)
+	gotTarget := make(chan string, 1)
+
+	c := &Call{
+		logger:           logger.Noop{},
+		callCtx:          ctx,
+		callCancel:       cancel,
+		cc:               &Client{options: defaultClientOptions()},
+		migrateRequest:   make(chan struct{}, 1),
+		livenessPoll:     20 * time.Millisecond,
+		reconnectBackoff: 10 * time.Millisecond,
+		rejoinLimiter:    newRejoinLimiter(defaultReconnectConfig()),
+	}
+	p := &peer{}
+	p.client.Store(signal.NewClient(models.Credentials{}, c))
+	c.peer.Store(p)
+	c.runReconnect = func(_ context.Context, strategy sfu_models.WebsocketReconnectStrategy) error {
+		c.mu.Lock()
+		target := c.pendingMigrateTargetSFU
+		c.pendingMigrateTargetSFU = ""
+		c.mu.Unlock()
+		gotStrategy <- strategy
+		gotTarget <- target
+		cancel()
+		return nil
+	}
+
+	c.requestMigrationToTargetSFU("sfu-better")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.monitorHealth()
+	}()
+
+	select {
+	case s := <-gotStrategy:
+		require.Equal(t, sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_MIGRATE, s)
+	case <-time.After(3 * time.Second):
+		t.Fatal("monitorHealth did not execute requested migration")
+	}
+	require.Equal(t, "sfu-better", <-gotTarget)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("monitorHealth did not exit on cancel")
+	}
 }

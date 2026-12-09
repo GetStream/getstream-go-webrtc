@@ -669,10 +669,8 @@ func (c *Call) runBackgroundProbe(
 			"from_sfu": connectedSFUID,
 			"to_sfu":   decision.TargetSFUID,
 			"reason":   decision.Reason,
-		}).Info("background SFU probing found substantially better SFU; migrating")
-		if err := c.migrateToTargetSFU(probeCtx, decision.TargetSFUID); err != nil {
-			c.logger.WithField("err", err).Warn("proactive migration to better SFU failed")
-		}
+		}).Info("background SFU probing found substantially better SFU; requesting serialized migration")
+		c.requestMigrationToTargetSFU(decision.TargetSFUID)
 	}
 }
 
