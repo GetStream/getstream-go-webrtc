@@ -124,8 +124,12 @@ func (r *iceRecovery) onDisconnected() {
 // cannot, so it escalates straight to a reconnect.
 func (r *iceRecovery) onFailed(info pc.ConnectionInfo) {
 	r.mu.Lock()
+	closed := r.closed
 	r.stopTimerLocked()
 	r.mu.Unlock()
+	if closed {
+		return
+	}
 
 	if !info.HasEverConnected {
 		r.escalate("peer connection failed before ever connecting")

@@ -66,19 +66,36 @@ func (s *ParticipantStore) GetByTrackPrefix(prefix string) *Participant {
 }
 
 func (s *ParticipantStore) Set(p *Participant) {
+	existing, exists := s.pByID.Load(p)
+	if exists && existing.TrackLookupPrefix != "" && existing.TrackLookupPrefix != p.TrackLookupPrefix {
+		s.pByTrackPrefix.Remove(existing)
+	}
 	s.pByID.Set(p)
-	s.pByTrackPrefix.Set(p)
-	s.Total.Add(1)
-	if p.UserID == anonymousUserID {
-		s.Anonymous.Add(1)
+	if p.TrackLookupPrefix != "" {
+		s.pByTrackPrefix.Set(p)
+	}
+	if !exists {
+		s.Total.Add(1)
+		if p.UserID == anonymousUserID {
+			s.Anonymous.Add(1)
+		}
 	}
 }
 
 func (s *ParticipantStore) Remove(p *Participant) {
-	s.pByID.Remove(p)
-	s.pByTrackPrefix.Remove(p)
+	existing, exists := s.pByID.Load(p)
+	if !exists {
+		if p.TrackLookupPrefix != "" {
+			s.pByTrackPrefix.Remove(p)
+		}
+		return
+	}
+	s.pByID.Remove(existing)
+	if existing.TrackLookupPrefix != "" {
+		s.pByTrackPrefix.Remove(existing)
+	}
 	s.Total.Add(-1)
-	if p.UserID == anonymousUserID {
+	if existing.UserID == anonymousUserID {
 		s.Anonymous.Add(-1)
 	}
 }

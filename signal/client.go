@@ -439,7 +439,7 @@ func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_even
 		return nil, xerr.Wrap(err)
 	}
 
-	switch evt := response.EventPayload.(type) {
+	switch response.EventPayload.(type) {
 	case *sfu_events.SfuEvent_JoinResponse:
 		if !stopCancel() {
 			// ctx was cancelled concurrently and AfterFunc is closing conn; do not
@@ -450,9 +450,11 @@ func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_even
 			return nil, xerr.Error("join cancelled")
 		}
 		joined = true
-		// Install conn BEFORE starting readLoop/pingHandler so an immediate
-		// read error's CompareAndSwap(conn, nil) cannot race ahead of Store
-		// and leave a dead connection installed forever.
+		// Install conn and seed lastHealthCheckNanos BEFORE starting
+		// readLoop/pingHandler so an immediate read error's CompareAndSwap(conn, nil)
+		// cannot race ahead of Store and pingHandler cannot observe a stale timestamp
+		// from an earlier connection on the same signal.Client.
+		c.lastHealthCheckNanos.Store(time.Now().UnixNano())
 		if prev := c.conn.Swap(conn); prev != nil && prev != conn {
 			_ = prev.Close()
 		}
@@ -461,10 +463,8 @@ func (c *Client) Join(ctx context.Context, dialed *Dialed, joinRequest *sfu_even
 		c.handle(response)
 		return response.GetJoinResponse(), nil
 	case *sfu_events.SfuEvent_Error:
-		c.handler.RawHandler(response)
-		c.handler.OnError(evt)
 		merr := response.GetError().GetError()
-		err = NewError(merr.Code, merr.Message, merr.ShouldRetry)
+		err = NewError(merr.GetCode(), merr.GetMessage(), merr.GetShouldRetry())
 		c.handle(response)
 		return nil, fmt.Errorf("error response from server(%s): %w", endpoint, err)
 	default:
@@ -484,7 +484,12 @@ func (c *Client) pingHandler(conn *websocket.Connection[sfu_events.SfuEvent, sfu
 	ticker := time.NewTicker(c.healthCheckInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
+	for {
+		select {
+		case <-conn.Liveness():
+			return
+		case <-ticker.C:
+		}
 		// Closing the connection is what wakes the call's health monitor, so the
 		// sooner a silent SFU is detected the sooner the reconnect starts.
 		if time.Since(time.Unix(0, c.lastHealthCheckNanos.Load())) > c.healthCheckTimeout {
@@ -496,7 +501,6 @@ func (c *Client) pingHandler(conn *websocket.Connection[sfu_events.SfuEvent, sfu
 			return
 		}
 
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 		err := conn.Write(&sfu_events.SfuRequest{
 			RequestPayload: &sfu_events.SfuRequest_HealthCheckRequest{
@@ -638,6 +642,9 @@ func (c *Client) handle(msg *sfu_events.SfuEvent) {
 // JoinRequest.SessionId and in every signalling RPC. It changes on a REJOIN, so
 // the caller passes it per request rather than the client caching it.
 func (c *Client) SendLeaveCallRequest(sessionID, reason string) error {
+	if c == nil {
+		return nil
+	}
 	conn := c.conn.Load()
 	if conn == nil {
 		return nil
@@ -650,6 +657,8 @@ func (c *Client) SendLeaveCallRequest(sessionID, reason string) error {
 			},
 		},
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
 	if err := conn.Write(leaveRequest); err != nil {
 		return err
 	}
@@ -670,6 +679,9 @@ func (c *Client) IsDetached() bool {
 }
 
 func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
 	conn := c.conn.Load()
 	if conn == nil {
 		return nil
@@ -678,6 +690,9 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) Disconnect(forGood bool) error {
+	if c == nil {
+		return nil
+	}
 	if forGood {
 		c.disconnected.Store(true)
 	}

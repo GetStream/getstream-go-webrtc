@@ -1301,3 +1301,50 @@ func TestPCTransport_CandidateForAnotherGenerationWaitsForItsDescription(t *test
 	drainQueue(t, st.tr)
 	require.Len(t, st.tr.pendingRemoteCandidates, 1)
 }
+
+func TestPCTransport_OnOfferErrorReturnsToIdleAndAllowsRetry(t *testing.T) {
+	st := newPCTest(t)
+	remote := newRemotePeer(t, st.tr)
+	st.handler.onICECandidateSender = remote.ICECandidateSender
+
+	var attempts atomic.Int32
+	st.handler.onOffer = func(sd webrtc.SessionDescription, negotiationID uint32) error {
+		if attempts.Add(1) == 1 {
+			return webrtc.ErrConnectionClosed // transient SetPublisher failure
+		}
+		st.offerCh <- sd
+		st.negotiationIDCh <- negotiationID
+		return nil
+	}
+
+	st.tr.Negotiate()
+	select {
+	case negErr := <-st.negoFailed:
+		require.Error(t, negErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected OnNegotiationFailed on OnOffer error")
+	}
+	drainQueue(t, st.tr)
+	require.Equal(t, NegotiationStateIdle, st.tr.negotiationState, "failed OnOffer must not wedge negotiation in AwaitingAnswer")
+
+	// Subsequent Negotiate must immediately send a fresh offer and settle.
+	st.tr.Negotiate()
+	offer := st.waitForOffer()
+	st.tr.HandleRemoteDescription(remote.Answer(offer))
+	st.waitForPCState(webrtc.PeerConnectionStateConnected, 5*time.Second)
+}
+
+func TestPCTransport_DetachSuppressesTimersAndCallbacks(t *testing.T) {
+	st := newPCTest(t)
+	st.tr.minConnectTimeoutAfterICE = 50 * time.Millisecond
+	st.tr.maxConnectTimeoutAfterICE = 50 * time.Millisecond
+
+	st.tr.Detach()
+	st.tr.onConnectTimeout(50*time.Millisecond, 10*time.Millisecond)
+	select {
+	case info := <-st.failedCh:
+		t.Fatalf("detached transport must not fire OnFailed, got %+v", info)
+	case <-time.After(150 * time.Millisecond):
+	}
+	require.NotEqual(t, webrtc.PeerConnectionStateClosed, st.tr.PC.ConnectionState(), "Detach must keep PC open for media")
+}

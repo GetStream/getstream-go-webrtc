@@ -294,6 +294,12 @@ func (p *publisher) OnFailed(info pc.ConnectionInfo) {
 }
 
 func (s *publisher) Unbind() {
+	if s.iceRecovery != nil {
+		s.iceRecovery.close()
+	}
+	if s.Transport != nil {
+		s.Transport.Detach()
+	}
 	s.PC.OnICECandidate(nil)
 	s.PC.OnICEConnectionStateChange(nil)
 	s.PC.OnDataChannel(nil)
@@ -483,6 +489,9 @@ func (p *publisher) GetStats() []interface{} {
 				// account for it.
 				continue
 			}
+			if p.statsGetter == nil {
+				continue
+			}
 			statsCollected := p.statsGetter.Get(uint32(ssrc))
 			if statsCollected == nil {
 				continue
@@ -586,6 +595,9 @@ func (p *publisher) GetRtcStats() map[string]any {
 				}
 			}
 
+			if p.statsGetter == nil {
+				continue
+			}
 			statsCollected := p.statsGetter.Get(uint32(ssrc))
 			if statsCollected == nil {
 				continue

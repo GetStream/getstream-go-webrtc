@@ -940,13 +940,19 @@ func (c *Client) ClientDetails() ClientDetails {
 func (c *Client) GetAudioSourceStatsProviders() []AudioSourceStatsProvider {
 	c.muStats.RLock()
 	defer c.muStats.RUnlock()
-	return c.audioSourceStatsProviders
+	return slices.Clone(c.audioSourceStatsProviders)
 }
 
 func (c *Client) GetVideoSourceStatsProviders() []VideoSourceStatsProvider {
 	c.muStats.RLock()
 	defer c.muStats.RUnlock()
-	return c.videoSourceStatsProviders
+	return slices.Clone(c.videoSourceStatsProviders)
+}
+
+func (c *Client) GetAudioPlayoutStatsProviders() []AudioPlayoutStatsProvider {
+	c.muStats.RLock()
+	defer c.muStats.RUnlock()
+	return slices.Clone(c.audioPlayoutStatsProviders)
 }
 
 func (c *Client) AddAudioSourceStatsProviders(providers ...AudioSourceStatsProvider) {

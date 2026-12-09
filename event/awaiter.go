@@ -1,6 +1,7 @@
 package event
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -64,9 +65,18 @@ func (e *EventAwaiter[T, Z]) Close() {
 
 // Await waits for a matching event or for the deadline to expire.
 func (e *EventAwaiter[T, Z]) Await(deadline time.Duration) (T, error) {
+	return e.AwaitContext(context.Background(), deadline)
+}
+
+// AwaitContext waits for a matching event, ctx cancellation, or deadline expiry.
+func (e *EventAwaiter[T, Z]) AwaitContext(ctx context.Context, deadline time.Duration) (T, error) {
 	timer := time.NewTimer(deadline)
 	defer timer.Stop()
 	select {
+	case <-ctx.Done():
+		e.timeout.Store(true)
+		var zero T
+		return zero, ctx.Err()
 	case <-timer.C:
 		e.timeout.Store(true)
 		var zero T

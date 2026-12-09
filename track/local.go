@@ -111,6 +111,7 @@ type Local struct {
 	provider   SampleProvider
 	onComplete func()
 	pump       *pump
+	bindings   []*binding
 	onBind     func()
 	onUnbind   func()
 	closed     bool
@@ -118,6 +119,7 @@ type Local struct {
 
 // binding is the state of one negotiation of the track.
 type binding struct {
+	id           string
 	ssrc         webrtc.SSRC
 	audioLevelID uint8
 	midID        uint8
@@ -211,25 +213,31 @@ func (s *Local) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, e
 		return codec, err
 	}
 	sender := s.sender()
-	b.holding = sender != nil && s.Kind() == webrtc.RTPCodecTypeAudio
+
+	s.mu.Lock()
+	hadActive := len(s.bindings) > 0
+	b.holding = !hadActive && sender != nil && s.Kind() == webrtc.RTPCodecTypeAudio
+	if !hadActive && s.provider != nil && !s.closed {
+		if err := s.provider.OnBind(); err != nil {
+			s.mu.Unlock()
+			_ = s.rtp.Unbind(ctx)
+			return codec, err
+		}
+	}
+	s.bindings = append(s.bindings, b)
 	s.binding.Store(b)
+	if !hadActive && s.provider != nil && !s.closed {
+		s.startPumpLocked(s.provider, s.onComplete)
+	}
+	onBind := s.onBind
+	s.mu.Unlock()
+
 	go s.readRTCP(b, ctx.RTCPReader())
 	if b.holding {
 		go s.sendHeldOnConnect(b, sender)
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.provider != nil && !s.closed {
-		if err := s.provider.OnBind(); err != nil {
-			s.binding.Store(nil)
-			_ = s.rtp.Unbind(ctx)
-			return codec, err
-		}
-		s.startPumpLocked(s.provider, s.onComplete)
-	}
-	if s.onBind != nil {
-		go s.onBind()
+	if onBind != nil {
+		go onBind()
 	}
 	return codec, nil
 }
@@ -240,10 +248,22 @@ func (s *Local) Unbind(ctx webrtc.TrackLocalContext) error {
 	if err := s.rtp.Unbind(ctx); err != nil {
 		return err
 	}
-	s.binding.Store(nil)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for i, b := range s.bindings {
+		if b.id == ctx.ID() {
+			s.bindings = append(s.bindings[:i], s.bindings[i+1:]...)
+			break
+		}
+	}
+	if len(s.bindings) > 0 {
+		// Another peer connection still has this track bound (e.g., overlapping
+		// migration or async teardown on rejoin); keep streaming on it.
+		s.binding.Store(s.bindings[len(s.bindings)-1])
+		return nil
+	}
+	s.binding.Store(nil)
 	s.stopPumpLocked()
 	var err error
 	if s.provider != nil {
@@ -620,6 +640,7 @@ func newBinding(ctx webrtc.TrackLocalContext, codec webrtc.RTPCodecParameters) (
 		return nil, err
 	}
 	b := &binding{
+		id:        ctx.ID(),
 		ssrc:      ctx.SSRC(),
 		sequencer: rtp.NewRandomSequencer(),
 		clockRate: codec.ClockRate,

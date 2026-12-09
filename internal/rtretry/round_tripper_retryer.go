@@ -137,14 +137,14 @@ func (rtr *RoundTripperRetryer) RoundTrip(req *http.Request) (*http.Response, er
 		if !shouldRetry {
 			return resp, err
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
 		if resp != nil && resp.Body != nil {
 			// The response is discarded, so the connection has to be drained
 			// to be reusable.
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 		if rewindErr := rewindBody(req); rewindErr != nil {
 			return resp, err
