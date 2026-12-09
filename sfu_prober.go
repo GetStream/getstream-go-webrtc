@@ -520,6 +520,33 @@ func (c *Call) cancelBackgroundProbe() {
 	}
 }
 
+// startBackgroundProbe registers the probe context synchronously before
+// spawning the background goroutine so an immediate Leave() /
+// cancelBackgroundProbe() cannot race with goroutine startup.
+func (c *Call) startBackgroundProbe(candidates []models.SFUCandidate, connectedSFUID string) {
+	if len(candidates) == 0 {
+		return
+	}
+	baseCtx := c.callCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
+	probeCtx, cancel := context.WithCancel(baseCtx)
+	c.probeCancelMu.Lock()
+	if prev := c.probeCancel; prev != nil {
+		prev()
+	}
+	c.probeGen++
+	probeGen := c.probeGen
+	c.probeCancel = cancel
+	c.probeCancelMu.Unlock()
+
+	go c.runBackgroundProbe(probeCtx, cancel, probeGen, candidates, connectedSFUID)
+}
+
 // probeFastJoinCandidatesInBackground probes all fast_join candidates off the
 // join critical path, always reports feedback to the coordinator, and migrates
 // seamlessly if another SFU performs substantially better.
@@ -540,6 +567,17 @@ func (c *Call) probeFastJoinCandidatesInBackground(candidates []models.SFUCandid
 	probeGen := c.probeGen
 	c.probeCancel = cancel
 	c.probeCancelMu.Unlock()
+
+	c.runBackgroundProbe(probeCtx, cancel, probeGen, candidates, connectedSFUID)
+}
+
+func (c *Call) runBackgroundProbe(
+	probeCtx context.Context,
+	cancel context.CancelFunc,
+	probeGen uint64,
+	candidates []models.SFUCandidate,
+	connectedSFUID string,
+) {
 	defer func() {
 		c.probeCancelMu.Lock()
 		if c.probeGen == probeGen {
@@ -548,6 +586,22 @@ func (c *Call) probeFastJoinCandidatesInBackground(candidates []models.SFUCandid
 		c.probeCancelMu.Unlock()
 		cancel()
 	}()
+
+	// Wait for fast-join WebSocket attach to settle before issuing /ping probes
+	// on the shared HTTP transport so probes neither contend with join-critical
+	// RPCs nor churn warm TCP connections on short-lived calls.
+	if connectedSFUID != "" {
+		if attached := c.attached.Load(); attached != nil {
+			select {
+			case <-*attached:
+			case <-probeCtx.Done():
+				return
+			}
+		}
+	}
+	if probeCtx.Err() != nil {
+		return
+	}
 
 	var probeHTTPClient *http.Client
 	if c.cc != nil && c.cc.transport != nil {

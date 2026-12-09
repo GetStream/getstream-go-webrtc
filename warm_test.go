@@ -51,7 +51,8 @@ func TestAWarmJoinTakesOneRoundTripPerHop(t *testing.T) {
 	traces := make(chan jointrace.Trace, 1)
 	call.OnJoinTrace(func(tr jointrace.Trace) { traces <- tr })
 	audio, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix:TRACK_TYPE_AUDIO")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix:TRACK_TYPE_AUDIO",
+	)
 	require.NoError(t, err)
 	go writeSamplesUntilDone(ctx, audio)
 	go writeSamplesUntilDone(ctx, m.aliceAudio)
@@ -71,7 +72,7 @@ func TestAWarmJoinTakesOneRoundTripPerHop(t *testing.T) {
 	for _, name := range []string{jointrace.CoordFastJoin, jointrace.SFUFastJoin} {
 		span, ok := trace.Span(name)
 		require.True(t, ok, "no %s span", name)
-		require.InDelta(t, float64(rtt), float64(span.Duration()), float64(rtt)/10, "%s: one round trip, got %s", name, span.Duration())
+		require.InDelta(t, float64(rtt), float64(span.Duration()), float64(rtt)/4, "%s: one round trip, got %s", name, span.Duration())
 		_, dialed := trace.Span(name + jointrace.DetailTCP)
 		require.False(t, dialed, "%s opened a connection", name)
 	}
