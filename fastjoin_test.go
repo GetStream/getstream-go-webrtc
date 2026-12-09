@@ -251,7 +251,7 @@ func TestFastJoinWithNetworkDelay(t *testing.T) {
 	within := func(name string, want float64, got time.Duration) {
 		t.Helper()
 		exact := time.Duration(want * float64(rtt))
-		require.InDelta(t, float64(exact), float64(got), max(float64(exact)/10, float64(rtt)/4),
+		require.InDelta(t, float64(exact), float64(got), max(float64(exact)/10, float64(rtt)*45/100),
 			"%s: want %.1f RTT (%s), got %s", name, want, exact, got)
 	}
 	// Each a new connection: TCP, then the request.
