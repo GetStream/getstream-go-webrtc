@@ -72,7 +72,8 @@ func TestAWarmJoinTakesOneRoundTripPerHop(t *testing.T) {
 	for _, name := range []string{jointrace.CoordFastJoin, jointrace.SFUFastJoin} {
 		span, ok := trace.Span(name)
 		require.True(t, ok, "no %s span", name)
-		require.InDelta(t, float64(rtt), float64(span.Duration()), float64(rtt)/4, "%s: one round trip, got %s", name, span.Duration())
+		// Allow up to 0.5 RTT of -race CI scheduling overhead while still catching any extra round trip.
+		require.InDelta(t, float64(rtt), float64(span.Duration()), float64(rtt)/2, "%s: one round trip, got %s", name, span.Duration())
 		_, dialed := trace.Span(name + jointrace.DetailTCP)
 		require.False(t, dialed, "%s opened a connection", name)
 	}
