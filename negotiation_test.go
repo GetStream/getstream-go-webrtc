@@ -87,10 +87,16 @@ func newSFUWebRTCPeer(t *testing.T, fake *testutil.FakeSFU, peerType sfu_models.
 	registry := &interceptor.Registry{}
 	require.NoError(t, webrtc.RegisterDefaultInterceptors(mediaEngine, registry))
 
+	se := loopbackSettingEngine()
+	// Match video-sfu's FastPath settings: skip HelloVerifyRequest as DTLS server
+	// and accept prflx immediately without pion/ice's 1000ms default wait.
+	se.SetDTLSInsecureSkipHelloVerify(true)
+	se.SetPrflxAcceptanceMinWait(0)
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	api := webrtc.NewAPI(
 		webrtc.WithMediaEngine(mediaEngine),
 		webrtc.WithInterceptorRegistry(registry),
-		webrtc.WithSettingEngine(loopbackSettingEngine()),
+		webrtc.WithSettingEngine(se),
 	)
 	peerConnection, err := api.NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
@@ -256,7 +262,8 @@ func TestPublisherNegotiation(t *testing.T) {
 		WithSubscriberPeerConfiguration(loopbackPeerConfig()))
 
 	audioTrack, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix:TRACK_TYPE_AUDIO")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "prefix:TRACK_TYPE_AUDIO",
+	)
 	require.NoError(t, err)
 	transceiver, err := call.AddTrack(&sfu_models.TrackInfo{
 		TrackId:   "published-audio",
@@ -327,7 +334,8 @@ func TestSubscriberNegotiation(t *testing.T) {
 				}
 				return &signal_rpc.ICETrickleResponse{}, nil
 			},
-		}))
+		}),
+	)
 	defer fake.Close()
 
 	peer.Store(newSFUWebRTCPeer(t, fake, sfu_models.PeerType_PEER_TYPE_SUBSCRIBER))
@@ -335,7 +343,8 @@ func TestSubscriberNegotiation(t *testing.T) {
 	// The SFU forwards alice's video. The stream ID is how the client resolves
 	// an incoming track back to the participant that published it.
 	videoTrack, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, "video", "prefix-a:TRACK_TYPE_VIDEO")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, "video", "prefix-a:TRACK_TYPE_VIDEO",
+	)
 	require.NoError(t, err)
 	_, err = peer.Load().PC.AddTrack(videoTrack)
 	require.NoError(t, err)

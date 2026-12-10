@@ -1,6 +1,7 @@
 package pc
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -8,9 +9,8 @@ import (
 	"time"
 
 	"github.com/GetStream/protocol/protobuf/video/sfu/models"
-	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v4/pkg/protocol"
-	"github.com/pion/dtls/v4/pkg/protocol/handshake"
+	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v3/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -28,6 +28,7 @@ const (
 	// dtlsRetransmissionInterval makes a lost handshake flight cost 100ms rather
 	// than pion's one second.
 	dtlsRetransmissionInterval = 100 * time.Millisecond
+	dtlsHandshakeTimeout       = time.Minute
 
 	iceDisconnectedTimeout = 5 * time.Second
 	iceFailedTimeout       = 10 * time.Second
@@ -227,6 +228,7 @@ func newPeerConnection(params TransportParams) (*webrtc.PeerConnection, error) {
 	// The call decides when the peer connection goes away, not a close_notify
 	// from the SFU.
 	se.DisableCloseByDTLS(true)
+	se.EnableSCTPZeroChecksum(true)
 	// The SFU gathers no TCP-active candidates to pair with ours.
 	se.DisableActiveTCP(true)
 	// The SFU never uses mDNS candidates, so there is nothing to resolve.
@@ -239,10 +241,12 @@ func newPeerConnection(params TransportParams) (*webrtc.PeerConnection, error) {
 	se.DisableSRTPReplayProtection(true)
 	se.DisableSRTCPReplayProtection(true)
 	se.SetDTLSRetransmissionInterval(dtlsRetransmissionInterval)
-	// As DTLS server (the publisher, which the SFU answers with a=setup:active) pion would
-	// answer the first ClientHello with a HelloVerifyRequest, costing a round trip. The ICE
-	// check has already proved the SFU's address, which is what that cookie exchange is
-	// for, and browsers never send one either.
+	se.SetDTLSConnectContextMaker(func() (context.Context, func()) {
+		return context.WithTimeout(context.Background(), dtlsHandshakeTimeout)
+	})
+	// As DTLS server pion would answer the first ClientHello with a HelloVerifyRequest,
+	// costing a round trip. The ICE check has already proved the SFU's address, which is
+	// what that cookie exchange is for, and browsers never send one either.
 	se.SetDTLSInsecureSkipHelloVerify(true)
 	se.SetICETimeouts(params.iceTimeouts())
 	se.SetHostAcceptanceMinWait(iceHostAcceptanceMinWait)
@@ -250,18 +254,6 @@ func newPeerConnection(params TransportParams) (*webrtc.PeerConnection, error) {
 	se.SetPrflxAcceptanceMinWait(icePrflxAcceptanceMinWait)
 	se.SetRelayAcceptanceMinWait(iceRelayAcceptanceMinWait)
 	se.SetSTUNGatherTimeout(iceSTUNGatherTimeout)
-	// Offer the WARP connection setup (draft-uberti-tsvwg-warp) that the SFU negotiates in
-	// band: DTLS 1.3, and DTLS in the ICE checks (SPED). An SFU without them answers as
-	// before, so the connection falls back to DTLS 1.2 after ICE.
-	if err := se.SetDTLSVersionRange(protocol.Version1_2, protocol.Version1_3); err != nil {
-		return nil, xerr.Wrap(err)
-	}
-	se.EnableSped(true)
-	// On the subscriber, which the ICE-lite SFU offers, pion would answer passive and make
-	// the SFU the DTLS client, whose ClientHello can only ride our checks' responses, one
-	// datagram each. Answering active to an offer with SPED puts our one-datagram ClientHello
-	// in our first check, as browsers do.
-	se.SetAnsweringDTLSRoleWithSPED(webrtc.DTLSRoleClient)
 
 	// One line per handshake message we send pins down which direction a
 	// stalled handshake lost.
@@ -292,6 +284,11 @@ func newPeerConnection(params TransportParams) (*webrtc.PeerConnection, error) {
 		webrtc.WithSettingEngine(se),
 		webrtc.WithInterceptorRegistry(params.Registry),
 	)
+	if len(params.Config.Certificates) == 0 {
+		if cert, err := CachedDTLSCertificate(); err == nil {
+			params.Config.Certificates = []webrtc.Certificate{*cert}
+		}
+	}
 	params.Config.BundlePolicy = webrtc.BundlePolicyMaxCompat
 	return api.NewPeerConnection(params.Config)
 }
