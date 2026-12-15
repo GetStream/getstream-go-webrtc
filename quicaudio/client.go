@@ -904,7 +904,8 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	grant := c.grant
 	mediaSessionID := c.mediaSessionID
 	endpointGen := c.endpointGeneration
-	nextGen := c.attachmentGen + 1
+	c.attachmentGen++
+	nextGen := c.attachmentGen
 	ssrc := c.propSSRC
 	if c.own != nil && c.own.SSRC != 0 {
 		ssrc = c.own.SSRC
