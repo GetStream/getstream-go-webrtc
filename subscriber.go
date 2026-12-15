@@ -208,7 +208,8 @@ func (s *subscriber) Unbind() {
 	s.PC.OnDataChannel(nil)
 	s.PC.OnTrack(nil)
 	s.PC.OnNegotiationNeeded(nil)
-	s.PC.OnICEGatheringStateChange(nil)
+	// Pion wraps f in a non-nil closure and dereferences it when gathering completes.
+	s.PC.OnICEGatheringStateChange(func(webrtc.ICEGatheringState) {})
 	s.PC.OnSignalingStateChange(nil)
 	s.PC.OnConnectionStateChange(nil)
 }
