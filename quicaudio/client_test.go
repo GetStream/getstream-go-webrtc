@@ -1012,3 +1012,130 @@ func TestClientConcurrentWriteRTPAndClose(t *testing.T) {
 
 	srvWG.Wait()
 }
+
+func TestClientHybridMode(t *testing.T) {
+	t.Parallel()
+
+	tlsPair := newLoopbackTLS(t)
+	ln := listenLoopbackQUIC(t, tlsPair.server)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const (
+		pubTrackID     uint32 = 0
+		pubSourceEpoch uint32 = 4
+		pubSSRC        uint32 = 0x10203040
+		subTrackID     uint32 = 19
+		subSSRC        uint32 = 0x50607080
+	)
+
+	srvUpCh := make(chan []byte, 1)
+
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseWithError(0, "done") }()
+
+		ctl, err := conn.AcceptStream(ctx)
+		require.NoError(t, err)
+
+		env := readServerControl(t, ctl)
+		require.Equal(t, "MEDIA_JOIN", env.Type)
+		var join quicaudio.Join
+		require.NoError(t, json.Unmarshal(env.Body, &join))
+		require.Equal(t, "", join.RTPMode)
+		require.Equal(t, quicaudio.RTPModeStream, join.UplinkRTPMode)
+		require.Equal(t, quicaudio.RTPModeDatagram, join.DownlinkRTPMode)
+
+		sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+			SessionID:            "sess-hyb",
+			MediaSessionID:       "msess-hyb",
+			Grant:                "grant-hyb",
+			EndpointGeneration:   "1",
+			AttachmentID:         "att-hyb",
+			AttachmentGeneration: "1",
+			Track: &quicaudio.TrackInfo{
+				TrackID:     pubTrackID,
+				SourceEpoch: pubSourceEpoch,
+				SSRC:        pubSSRC,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+			},
+			Flows:              &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+			MaxAudioMessage:    quicaudio.MaxAudioRTP,
+			LivenessIntervalMs: 10000,
+			UplinkRTPMode:      quicaudio.RTPModeStream,
+			DownlinkRTPMode:    quicaudio.RTPModeDatagram,
+		})
+
+		sendServerControl(t, ctl, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+			State:       "active",
+			TrackID:     subTrackID,
+			SourceEpoch: 1,
+			SSRC:        subSSRC,
+			PayloadType: quicaudio.DefaultPayloadType,
+			Codec:       "opus",
+		})
+
+		// Receive uplink RTP over reliable uni stream with QAS1 preface.
+		rs, err := conn.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		pref, err := quicaudio.ReadStreamPreface(rs)
+		require.NoError(t, err)
+		require.Equal(t, quicaudio.StreamPreface{
+			TrackID:     pubTrackID,
+			SourceEpoch: pubSourceEpoch,
+			SpeechEpoch: 0,
+		}, pref)
+		upPkt, err := quicaudio.ReadStreamRecord(rs)
+		require.NoError(t, err)
+		srvUpCh <- upPkt
+
+		// Send downlink RTP over QUIC datagram.
+		dlPkt := makeRTP(quicaudio.DefaultPayloadType, 7, 6720, subSSRC, []byte("hybrid-down-dg"))
+		require.NoError(t, conn.SendDatagram(quicaudio.AppendFlowDatagram(nil, quicaudio.FlowRTP, dlPkt)))
+
+		<-conn.Context().Done()
+	}()
+
+	trackCh := make(chan *quicaudio.RemoteTrack, 1)
+	client, err := quicaudio.Dial(ctx, quicaudio.Config{
+		Addr:            ln.Addr().String(),
+		Token:           "tok-hyb",
+		Room:            "room-hyb",
+		TLSConfig:       tlsPair.client,
+		Publish:         true,
+		SSRC:            pubSSRC,
+		UplinkRTPMode:   quicaudio.RTPModeStream,
+		DownlinkRTPMode: quicaudio.RTPModeDatagram,
+		OnTrack: func(rt *quicaudio.RemoteTrack) {
+			trackCh <- rt
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+
+	require.Equal(t, "hybrid", client.EffectiveMode())
+	require.Equal(t, quicaudio.RTPModeStream, client.EffectiveUplinkMode())
+	require.Equal(t, quicaudio.RTPModeDatagram, client.EffectiveDownlinkMode())
+
+	rt := <-trackCh
+	require.Error(t, client.CancelSpeech(ctx, subTrackID))
+
+	require.NoError(t, client.WriteOpus([]byte("hybrid-up-stream"), 960, true))
+	upPkt := <-srvUpCh
+	require.Equal(t, []byte("hybrid-up-stream"), upPkt[12:])
+
+	downPkt, err := rt.ReadRTP(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []byte("hybrid-down-dg"), downPkt[12:])
+
+	require.NoError(t, client.Close())
+	srvWG.Wait()
+}

@@ -296,14 +296,16 @@ type Flows struct {
 
 // Join is the body of MEDIA_JOIN.
 type Join struct {
-	Token        string       `json:"token"`
-	Room         string       `json:"room"`
-	Nonce        string       `json:"nonce"`
-	Transport    string       `json:"transport"`
-	Capabilities Capabilities `json:"capabilities"`
-	Publish      bool         `json:"publish"`
-	SSRC         uint32       `json:"ssrc"`
-	RTPMode      string       `json:"rtp_mode,omitempty"`
+	Token           string       `json:"token"`
+	Room            string       `json:"room"`
+	Nonce           string       `json:"nonce"`
+	Transport       string       `json:"transport"`
+	Capabilities    Capabilities `json:"capabilities"`
+	Publish         bool         `json:"publish"`
+	SSRC            uint32       `json:"ssrc"`
+	RTPMode         string       `json:"rtp_mode,omitempty"`
+	UplinkRTPMode   string       `json:"uplink_rtp_mode,omitempty"`
+	DownlinkRTPMode string       `json:"downlink_rtp_mode,omitempty"`
 }
 
 // Joined is the body of MEDIA_JOINED.
@@ -326,6 +328,8 @@ type Joined struct {
 	RTCPFB               []string   `json:"rtcp_fb,omitempty"`
 	RedUplink            bool       `json:"red_uplink,omitempty"`
 	RTPMode              string     `json:"rtp_mode,omitempty"`
+	UplinkRTPMode        string     `json:"uplink_rtp_mode,omitempty"`
+	DownlinkRTPMode      string     `json:"downlink_rtp_mode,omitempty"`
 }
 
 // Hello is the body of MEDIA_HELLO (one-step re-attachment using a saved grant).
@@ -340,6 +344,8 @@ type Hello struct {
 	AttachmentGeneration string       `json:"attachment_generation,omitempty"`
 	SSRC                 uint32       `json:"ssrc,omitempty"`
 	RTPMode              string       `json:"rtp_mode,omitempty"`
+	UplinkRTPMode        string       `json:"uplink_rtp_mode,omitempty"`
+	DownlinkRTPMode      string       `json:"downlink_rtp_mode,omitempty"`
 }
 
 // Ready is the body of MEDIA_READY.
@@ -354,6 +360,8 @@ type Ready struct {
 	RedUplink            bool       `json:"red_uplink,omitempty"`
 	Flows                *Flows     `json:"flows,omitempty"`
 	RTPMode              string     `json:"rtp_mode,omitempty"`
+	UplinkRTPMode        string     `json:"uplink_rtp_mode,omitempty"`
+	DownlinkRTPMode      string     `json:"downlink_rtp_mode,omitempty"`
 }
 
 // TrackConfig is the body of TRACK_CONFIG.

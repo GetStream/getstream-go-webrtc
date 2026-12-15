@@ -45,8 +45,15 @@ type Config struct {
 	// a random non-zero SSRC is generated automatically.
 	SSRC uint32
 	// RTPMode requests the RTP framing mode: RTPModeStream ("stream-v1", default)
-	// or RTPModeDatagram ("datagram-v1").
+	// or RTPModeDatagram ("datagram-v1"). Used as fallback when UplinkRTPMode or
+	// DownlinkRTPMode is empty.
 	RTPMode string
+	// UplinkRTPMode optionally overrides the RTP framing mode for client->server
+	// publication. When empty, falls back to RTPMode.
+	UplinkRTPMode string
+	// DownlinkRTPMode optionally overrides the RTP framing mode for server->client
+	// subscription. When empty, falls back to RTPMode.
+	DownlinkRTPMode string
 
 	// OnTrack is called when a remote audio track becomes active.
 	OnTrack func(*RemoteTrack)
@@ -265,9 +272,10 @@ func (t *RemoteTrack) close() {
 }
 
 type attachment struct {
-	conn *quic.Conn
-	ctl  *quic.Stream
-	mode string
+	conn         *quic.Conn
+	ctl          *quic.Stream
+	uplinkMode   string
+	downlinkMode string
 
 	flowRTP  uint64
 	flowRTCP uint64
@@ -290,7 +298,7 @@ type attachment struct {
 	closed   atomic.Bool
 }
 
-func newAttachment(conn *quic.Conn, ctl *quic.Stream, mode string, flows *Flows, livenessMs uint32) *attachment {
+func newAttachment(conn *quic.Conn, ctl *quic.Stream, uplinkMode, downlinkMode string, flows *Flows, livenessMs uint32) *attachment {
 	ctx, cancel := context.WithCancel(conn.Context())
 	flowRTP := uint64(FlowRTP)
 	flowRTCP := uint64(FlowRTCP)
@@ -311,7 +319,8 @@ func newAttachment(conn *quic.Conn, ctl *quic.Stream, mode string, flows *Flows,
 	return &attachment{
 		conn:             conn,
 		ctl:              ctl,
-		mode:             mode,
+		uplinkMode:       uplinkMode,
+		downlinkMode:     downlinkMode,
 		flowRTP:          flowRTP,
 		flowRTCP:         flowRTCP,
 		livenessInterval: pingEvery,
@@ -585,10 +594,11 @@ func (t *LocalTrack) Close() error {
 
 // Client is a QuicAudio QUIC media client supporting both stream-v1 and datagram-v1 modes.
 type Client struct {
-	cfg      Config
-	tlsCfg   *tls.Config
-	reqMode  string
-	propSSRC uint32
+	cfg         Config
+	tlsCfg      *tls.Config
+	reqUplink   string
+	reqDownlink string
+	propSSRC    uint32
 
 	reconnectMu sync.Mutex
 
@@ -602,7 +612,8 @@ type Client struct {
 	mediaSessionID     string
 	endpointGeneration string
 	attachmentGen      uint64
-	effectiveMode      string
+	effUplink          string
+	effDownlink        string
 	own                *TrackInfo
 	primaryLocal       *LocalTrack
 	tracks             map[uint32]*RemoteTrack
@@ -618,12 +629,9 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.Token == "" {
 		return nil, errors.New("quicaudio: Token is required")
 	}
-	reqMode := cfg.RTPMode
-	if reqMode == "" {
-		reqMode = RTPModeStream
-	}
-	if reqMode != RTPModeStream && reqMode != RTPModeDatagram {
-		return nil, fmt.Errorf("quicaudio: unsupported RTPMode %q", reqMode)
+	reqUp, reqDown, err := resolveRequestedModes(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	ssrc := cfg.SSRC
@@ -647,7 +655,12 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		Capabilities: clientCapabilities(),
 		Publish:      cfg.Publish,
 		SSRC:         ssrc,
-		RTPMode:      reqMode,
+	}
+	if reqUp == reqDown {
+		joinBody.RTPMode = reqUp
+	} else {
+		joinBody.UplinkRTPMode = reqUp
+		joinBody.DownlinkRTPMode = reqDown
 	}
 	if err := writeControl(ctl, "MEDIA_JOIN", reqID, joinBody); err != nil {
 		_ = conn.CloseWithError(1, "join write failed")
@@ -676,7 +689,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("quicaudio: decode MEDIA_JOINED: %w", err)
 	}
 
-	effMode, err := negotiateMode(reqMode, joined.RTPMode)
+	effUp, effDown, err := negotiateDirections(reqUp, reqDown, joined.RTPMode, joined.UplinkRTPMode, joined.DownlinkRTPMode)
 	if err != nil {
 		_ = conn.CloseWithError(1, "invalid rtp_mode")
 		return nil, err
@@ -693,12 +706,13 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		endpointGen = "1"
 	}
 
-	att := newAttachment(conn, ctl, effMode, joined.Flows, joined.LivenessIntervalMs)
+	att := newAttachment(conn, ctl, effUp, effDown, joined.Flows, joined.LivenessIntervalMs)
 
 	c := &Client{
 		cfg:                cfg,
 		tlsCfg:             tlsCfg,
-		reqMode:            reqMode,
+		reqUplink:          reqUp,
+		reqDownlink:        reqDown,
 		propSSRC:           ssrc,
 		doneCh:             make(chan struct{}),
 		att:                att,
@@ -706,7 +720,8 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		mediaSessionID:     joined.MediaSessionID,
 		endpointGeneration: endpointGen,
 		attachmentGen:      attGen,
-		effectiveMode:      effMode,
+		effUplink:          effUp,
+		effDownlink:        effDown,
 		own:                cloneTrackInfo(joined.Track),
 		tracks:             make(map[uint32]*RemoteTrack),
 		bySSRC:             make(map[uint32]*RemoteTrack),
@@ -731,11 +746,29 @@ func (c *Client) markDone() {
 	})
 }
 
-// EffectiveMode returns the negotiated RTP transport mode ("stream-v1" or "datagram-v1").
+// EffectiveMode returns the negotiated RTP transport mode ("stream-v1" or "datagram-v1")
+// when both directions use the same mode, or "hybrid" when uplink and downlink differ.
 func (c *Client) EffectiveMode() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.effectiveMode
+	if c.effUplink == c.effDownlink {
+		return c.effUplink
+	}
+	return "hybrid"
+}
+
+// EffectiveUplinkMode returns the negotiated client->server RTP transport mode.
+func (c *Client) EffectiveUplinkMode() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.effUplink
+}
+
+// EffectiveDownlinkMode returns the negotiated server->client RTP transport mode.
+func (c *Client) EffectiveDownlinkMode() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.effDownlink
 }
 
 // MediaSessionID returns the media session ID assigned by the server.
@@ -808,7 +841,7 @@ func (c *Client) writeTrackRTP(preface StreamPreface, pkt []byte) error {
 	if att == nil {
 		return errors.New("quicaudio: no active attachment")
 	}
-	if att.mode == RTPModeDatagram {
+	if att.uplinkMode == RTPModeDatagram {
 		dgram := AppendFlowDatagram(make([]byte, 0, len(pkt)+2), att.flowRTP, pkt)
 		return att.conn.SendDatagram(dgram)
 	}
@@ -837,6 +870,9 @@ func (c *Client) CancelSpeech(ctx context.Context, trackID uint32) error {
 	}
 	if att == nil {
 		return errors.New("quicaudio: no active attachment")
+	}
+	if att.downlinkMode != RTPModeStream {
+		return errors.New("quicaudio: CancelSpeech requires stream-v1 downlink")
 	}
 
 	sourceEpoch, nextEpoch, ok := rt.bumpSpeechEpoch()
@@ -895,7 +931,12 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		Publish:              c.cfg.Publish,
 		AttachmentGeneration: strconv.FormatUint(nextGen, 10),
 		SSRC:                 ssrc,
-		RTPMode:              c.reqMode,
+	}
+	if c.reqUplink == c.reqDownlink {
+		helloBody.RTPMode = c.reqUplink
+	} else {
+		helloBody.UplinkRTPMode = c.reqUplink
+		helloBody.DownlinkRTPMode = c.reqDownlink
 	}
 	if err := writeControl(ctl, "MEDIA_HELLO", reqID, helloBody); err != nil {
 		_ = conn.CloseWithError(1, "hello write failed")
@@ -924,13 +965,13 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		return fmt.Errorf("quicaudio: decode MEDIA_READY: %w", err)
 	}
 
-	effMode, err := negotiateMode(c.reqMode, ready.RTPMode)
+	effUp, effDown, err := negotiateDirections(c.reqUplink, c.reqDownlink, ready.RTPMode, ready.UplinkRTPMode, ready.DownlinkRTPMode)
 	if err != nil {
 		_ = conn.CloseWithError(1, "invalid rtp_mode")
 		return err
 	}
 
-	newAtt := newAttachment(conn, ctl, effMode, ready.Flows, ready.LivenessIntervalMs)
+	newAtt := newAttachment(conn, ctl, effUp, effDown, ready.Flows, ready.LivenessIntervalMs)
 
 	c.mu.Lock()
 	if c.closed {
@@ -941,7 +982,8 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	oldAtt := c.att
 	c.att = newAtt
 	c.attachmentGen = nextGen
-	c.effectiveMode = effMode
+	c.effUplink = effUp
+	c.effDownlink = effDown
 	if ready.Track != nil {
 		c.own = cloneTrackInfo(ready.Track)
 		if c.primaryLocal != nil {
@@ -999,7 +1041,7 @@ func (c *Client) startAttachmentLoops(att *attachment) {
 	go c.pingLoop(att)
 	go c.datagramReadLoop(att)
 
-	if att.mode == RTPModeStream {
+	if att.downlinkMode == RTPModeStream {
 		att.wg.Add(1)
 		go c.acceptUniLoop(att)
 	}
@@ -1184,8 +1226,8 @@ func (c *Client) datagramReadLoop(att *attachment) {
 			// RTCP datagrams (flowRTCP) are tolerated; nothing to forward to RTP tracks.
 			continue
 		}
-		// Reject flow-RTP datagrams when stream-v1 is selected.
-		if att.mode == RTPModeStream {
+		// Reject flow-RTP datagrams when stream-v1 is selected for downlink.
+		if att.downlinkMode == RTPModeStream {
 			continue
 		}
 		if len(pkt) < MinAudioRTP || len(pkt) > MaxAudioRTP || IsRTCP(pkt) || pkt[0]>>6 != 2 {
@@ -1406,6 +1448,54 @@ func clientCapabilities() Capabilities {
 		DredProfiles: []string{},
 		E2EEProfiles: []string{},
 	}
+}
+
+func resolveRequestedModes(cfg Config) (uplink, downlink string, err error) {
+	base := cfg.RTPMode
+	if base == "" {
+		base = RTPModeStream
+	}
+	if base != RTPModeStream && base != RTPModeDatagram {
+		return "", "", fmt.Errorf("quicaudio: unsupported RTPMode %q", base)
+	}
+	uplink = cfg.UplinkRTPMode
+	if uplink == "" {
+		uplink = base
+	}
+	if uplink != RTPModeStream && uplink != RTPModeDatagram {
+		return "", "", fmt.Errorf("quicaudio: unsupported UplinkRTPMode %q", uplink)
+	}
+	downlink = cfg.DownlinkRTPMode
+	if downlink == "" {
+		downlink = base
+	}
+	if downlink != RTPModeStream && downlink != RTPModeDatagram {
+		return "", "", fmt.Errorf("quicaudio: unsupported DownlinkRTPMode %q", downlink)
+	}
+	return uplink, downlink, nil
+}
+
+func negotiateDirections(reqUp, reqDown, repMode, repUp, repDown string) (effUp, effDown string, err error) {
+	if repMode != "" && repMode != RTPModeStream && repMode != RTPModeDatagram {
+		return "", "", fmt.Errorf("quicaudio: unknown rtp_mode %q", repMode)
+	}
+	up := repUp
+	if up == "" {
+		up = repMode
+	}
+	down := repDown
+	if down == "" {
+		down = repMode
+	}
+	effUp, err = negotiateMode(reqUp, up)
+	if err != nil {
+		return "", "", err
+	}
+	effDown, err = negotiateMode(reqDown, down)
+	if err != nil {
+		return "", "", err
+	}
+	return effUp, effDown, nil
 }
 
 func negotiateMode(requested, replied string) (string, error) {
