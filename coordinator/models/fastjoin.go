@@ -1,5 +1,12 @@
 package models
 
+// FastJoinCallRequest is JoinCallRequest plus the WS connect's user_details so a
+// coordinator that has never seen the user creates it inline on fast_join.
+type FastJoinCallRequest struct {
+	JoinCallRequest
+	UserDetails *ConnectUserDetailsRequest `json:"user_details,omitempty"`
+}
+
 // FastJoinCallResponse is the coordinator's answer to fast_join: the call state join
 // returns, plus the SFUs the client may join, in the order to try them. The coordinator
 // makes no call to any SFU: it publishes call settings and explicit per-SFU allow keys to

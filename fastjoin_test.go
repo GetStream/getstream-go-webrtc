@@ -392,7 +392,7 @@ func fastJoinBody(t *testing.T, f *fakeCoordinator) models.JoinCallRequest {
 	t.Helper()
 	select {
 	case req := <-f.fastJoinBodies:
-		return req
+		return req.JoinCallRequest
 	default:
 		require.FailNow(t, "no fast_join body left")
 		return models.JoinCallRequest{}
@@ -1003,4 +1003,33 @@ func TestFastJoinSendAnswerCancelledOnLeave(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("in-flight async SendAnswer was not cancelled when call.Leave() ran")
 	}
+}
+
+func TestFastJoinSendsUserDetailsAndJoinsNewUserWithoutWaitingForWS(t *testing.T) {
+	t.Parallel()
+
+	// Coordinator does not know this user yet and its websocket connect is slow (2s);
+	// fast_join must send user_details so the coordinator creates the user inline on
+	// the very first fast_join without waiting for the websocket.
+	f := newFakeCoordinator(t, 2*time.Second, true)
+	f.createsUsers.Store(true)
+	m := newMediaSFU(t)
+	f.serveFastJoin(m.fake)
+
+	call := fastJoinCall(t, f, "new-user-fastjoin")
+
+	start := time.Now()
+	_, err := call.Join(context.Background(),
+		WithOnTrack(SubscriberFunc(func(OnTrackReceived) {})),
+		WithPublisherPeerConfiguration(loopbackPeerConfig()),
+		WithSubscriberPeerConfiguration(loopbackPeerConfig()))
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), time.Second, "fast_join waited for the slow websocket instead of creating the user via user_details")
+	require.Equal(t, JoinFlowFast, call.JoinFlow())
+	require.Len(t, f.fastJoins, 1, "expected a single fast_join without unknown-user retry")
+
+	body := <-f.fastJoinBodies
+	require.NotNil(t, body.UserDetails)
+	require.Equal(t, "ws-user", body.UserDetails.ID)
+	_ = call.Leave("done")
 }
