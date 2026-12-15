@@ -63,12 +63,17 @@ func (s *Store[T]) removeInterceptor(id uint64) {
 // Intercept passes an event to every interceptor, then to every awaiter,
 // dropping the awaiters that matched.
 func (s *Store[T]) Intercept(event T) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	interceptors := make([]interceptor[T], len(s.interceptors))
+	copy(interceptors, s.interceptors)
+	s.mu.RUnlock()
 
-	for _, in := range s.interceptors {
+	for _, in := range interceptors {
 		in.fn(event)
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	remaining := make([]Awaiter[T], 0, len(s.eventAwaiters))
 	for _, awaiter := range s.eventAwaiters {

@@ -227,6 +227,42 @@ func TestJoinFastReconnectFailsWhenTheSfuRejectsTheIceRestart(t *testing.T) {
 	require.ErrorContains(t, err, "error sending ice restart")
 }
 
+// TestJoinFastReconnectSkipsSubscriberIceRestartWhenConnected verifies that
+// restoreICE does not send a duplicate subscriber IceRestart RPC when the
+// subscriber peer connection is still connected (e.g. a TCP-only signaling
+// split where the SFU's FinishFastReconnect already restarts subscriber ICE).
+func TestJoinFastReconnectSkipsSubscriberIceRestartWhenConnected(t *testing.T) {
+	t.Parallel()
+
+	m := newMediaSFU(t)
+	call := newTracedCall(t, m.fake, nil)
+	_, _ = joinWithMedia(t, m, call)
+	require.Equal(t, webrtc.PeerConnectionStateConnected, call.SubscriberPC().ConnectionState())
+
+	// Drain earlier RPCs recorded during the initial join.
+	for len(m.fake.RPCRequests) > 0 {
+		<-m.fake.RPCRequests
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := call.Join(ctx, withReconnectDetails(&sfu_events.ReconnectDetails{
+		Strategy: strategyFast,
+	}))
+	require.NoError(t, err)
+
+	// Publisher still restarts ICE via SetPublisher, but no subscriber IceRestart RPC is sent.
+	setPub, err := testutil.NextRPCRequest[*signal_rpc.SetPublisherRequest](m.fake, 5*time.Second)
+	require.NoError(t, err)
+	require.NotEmpty(t, setPub.GetSdp())
+
+	for len(m.fake.RPCRequests) > 0 {
+		req := <-m.fake.RPCRequests
+		_, isIceRestart := req.(*signal_rpc.ICERestartRequest)
+		require.False(t, isIceRestart, "unexpected duplicate subscriber IceRestart RPC while subscriber PC is connected")
+	}
+}
+
 // TestJoinRejoinRebuildsThePeerConnections is the contract a REJOIN trades the
 // media path for: both peer connections are replaced and the old ones are
 // closed, which is what makes it able to recover from a broken media path.
@@ -445,7 +481,8 @@ func TestRestorePublishedAndSubscribedTracks(t *testing.T) {
 	call, _ := joinFakeSFU(t, sfu)
 
 	audioTrack, err := webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "stream-audio")
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus}, "audio", "stream-audio",
+	)
 	require.NoError(t, err)
 	info := &sfu_models.TrackInfo{
 		TrackId:   "restored-audio",
@@ -457,18 +494,36 @@ func TestRestorePublishedAndSubscribedTracks(t *testing.T) {
 		{UserId: "alice", SessionId: "session-a", TrackType: sfu_models.TrackType_TRACK_TYPE_VIDEO},
 	}
 
-	require.NoError(t, call.restorePublishedAndSubscribedTracks())
+	require.NoError(t, call.restorePublishedAndSubscribedTracks(context.Background()))
 
-	subs, err := testutil.NextRPCRequest[*signal_rpc.UpdateSubscriptionsRequest](sfu, 5*time.Second)
-	require.NoError(t, err)
+	// restorePublishedTracks triggers an async publisher Negotiate() before
+	// restoreSubscribedTracks sends UpdateSubscriptions, so the two RPCs can
+	// arrive at the SFU in either order.
+	var (
+		subs  *signal_rpc.UpdateSubscriptionsRequest
+		offer *signal_rpc.SetPublisherRequest
+	)
+	deadline := time.After(10 * time.Second)
+	for subs == nil || offer == nil {
+		select {
+		case req := <-sfu.RPCRequests:
+			switch r := req.(type) {
+			case *signal_rpc.UpdateSubscriptionsRequest:
+				subs = r
+			case *signal_rpc.SetPublisherRequest:
+				offer = r
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for restore RPCs (subs=%v, offer=%v)", subs != nil, offer != nil)
+		}
+	}
+
 	require.Equal(t, call.SessionID.Load(), subs.GetSessionId())
 	require.Len(t, subs.GetTracks(), 1)
 	require.Equal(t, "alice", subs.GetTracks()[0].GetUserId())
 
 	// The publisher re-announces the restored track in the offer it negotiates
 	// after the tracks are back on the peer connection.
-	offer, err := testutil.NextRPCRequest[*signal_rpc.SetPublisherRequest](sfu, 10*time.Second)
-	require.NoError(t, err)
 	require.Equal(t, call.SessionID.Load(), offer.GetSessionId())
 	require.Len(t, offer.GetTracks(), 1)
 	require.Equal(t, "restored-audio", offer.GetTracks()[0].GetTrackId())

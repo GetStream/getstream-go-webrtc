@@ -8,8 +8,9 @@ import (
 	"time"
 
 	"github.com/GetStream/protocol/protobuf/video/sfu/models"
-	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
@@ -21,9 +22,6 @@ import (
 )
 
 const (
-	// negotiationDebounce coalesces the Negotiate calls of a burst of track
-	// changes into one offer.
-	negotiationDebounce = 150 * time.Millisecond
 	// negotiationTimeout is how long a connected transport waits for an answer
 	// before it reports the negotiation as failed.
 	negotiationTimeout = 15 * time.Second
@@ -31,9 +29,19 @@ const (
 	// than pion's one second.
 	dtlsRetransmissionInterval = 100 * time.Millisecond
 
-	iceDisconnectedTimeout = 10 * time.Second
+	iceDisconnectedTimeout = 5 * time.Second
 	iceFailedTimeout       = 10 * time.Second
-	iceKeepaliveInterval   = 3 * time.Second
+	iceKeepaliveInterval   = 2 * time.Second
+
+	// Fast ICE candidate acceptance waits: pion's defaults hold srflx for 500ms,
+	// prflx for 1000ms, and relay for 2000ms. Direct UDP host/srflx checks complete
+	// well before TURN allocation finishes, so tightening these saves ~1.8s on
+	// UDP-blocked TURN-TCP networks without preferring relay over direct UDP.
+	iceHostAcceptanceMinWait  = 0
+	iceSrflxAcceptanceMinWait = 0
+	icePrflxAcceptanceMinWait = 50 * time.Millisecond
+	iceRelayAcceptanceMinWait = 200 * time.Millisecond
+	iceSTUNGatherTimeout      = 500 * time.Millisecond
 
 	// Once ICE connects, DTLS gets three times as long as ICE took, within
 	// these bounds, before the transport is reported failed.
@@ -73,15 +81,29 @@ type Transport struct {
 	candidateQueue []*webrtc.ICECandidate
 	candidateWake  chan struct{}
 
-	mu             sync.Mutex
-	queue          []event
-	closed         bool
-	negotiateTimer *time.Timer
-	connectTimer   *time.Timer
-	iceStartedAt   time.Time
-	iceConnectedAt time.Time
-	connectedAt    time.Time
-	lastPCState    webrtc.PeerConnectionState
+	mu       sync.Mutex
+	queue    []event
+	closed   bool
+	detached bool
+	// offerQueued is set while a "send offer" event waits in the queue, so the
+	// Negotiate calls before it runs share its offer.
+	offerQueued      bool
+	connectTimer     *time.Timer
+	negotiationTimer *time.Timer
+	negotiationGen   uint64
+	iceStartedAt     time.Time
+	iceConnectedAt   time.Time
+	// dtlsConnectedAt is when the DTLS handshake finished for the first time.
+	dtlsConnectedAt time.Time
+	connectedAt     time.Time
+	// negotiationRequestedAt, offerStartedAt and firstRemoteCandidateAt are the first
+	// Negotiate call, the first offer being created and the first remote candidate,
+	// trickled or, when remoteCandidatesInDescription, in a remote description.
+	negotiationRequestedAt        time.Time
+	offerStartedAt                time.Time
+	firstRemoteCandidateAt        time.Time
+	remoteCandidatesInDescription bool
+	lastPCState                   webrtc.PeerConnectionState
 	// lastICEState and lastDTLSState skip the Closed transition that Close
 	// causes, so a snapshot taken afterwards still shows where the connection
 	// stalled.
@@ -99,8 +121,6 @@ type Transport struct {
 	restartAfterGathering bool
 	// offerRestartsICE is set while the outstanding offer is an ICE restart.
 	offerRestartsICE bool
-	negotiationTimer *time.Timer
-	negotiationGen   uint64
 	// remoteUfrag is the ICE ufrag of the applied remote description.
 	remoteUfrag string
 	// pendingRemoteCandidates wait for the remote description they belong to.
@@ -124,6 +144,31 @@ type TransportParams struct {
 	IsOfferer bool
 	PeerConfig
 	timeouts *transportTimeouts
+	// OnTimingChange, when set, receives a snapshot each time the transport reaches a
+	// new connection step. It runs on a pion callback goroutine and must not block.
+	OnTimingChange func(Timing)
+}
+
+// Timing is when a transport first reached each step of connecting. A zero time is a
+// step it has not reached. ICE restarts do not move these: they describe how the
+// transport came up in the first place.
+type Timing struct {
+	// NegotiationRequested is the first Negotiate call; OfferStarted is when the first
+	// offer began to be created.
+	NegotiationRequested time.Time
+	OfferStarted         time.Time
+	// FirstRemoteCandidate is when the SFU's first candidate arrived: trickled, or in its
+	// offer or answer when RemoteCandidatesInDescription.
+	FirstRemoteCandidate          time.Time
+	RemoteCandidatesInDescription bool
+	// ICEChecking is when ICE started checking candidate pairs.
+	ICEChecking time.Time
+	// ICEConnected is when ICE found a working pair.
+	ICEConnected time.Time
+	// DTLSConnected is when the DTLS handshake finished on top of ICE.
+	DTLSConnected time.Time
+	// Connected is when the peer connection reported connected.
+	Connected time.Time
 }
 
 type PeerConfig struct {
@@ -194,7 +239,29 @@ func newPeerConnection(params TransportParams) (*webrtc.PeerConnection, error) {
 	se.DisableSRTPReplayProtection(true)
 	se.DisableSRTCPReplayProtection(true)
 	se.SetDTLSRetransmissionInterval(dtlsRetransmissionInterval)
+	// As DTLS server (the publisher, which the SFU answers with a=setup:active) pion would
+	// answer the first ClientHello with a HelloVerifyRequest, costing a round trip. The ICE
+	// check has already proved the SFU's address, which is what that cookie exchange is
+	// for, and browsers never send one either.
+	se.SetDTLSInsecureSkipHelloVerify(true)
 	se.SetICETimeouts(params.iceTimeouts())
+	se.SetHostAcceptanceMinWait(iceHostAcceptanceMinWait)
+	se.SetSrflxAcceptanceMinWait(iceSrflxAcceptanceMinWait)
+	se.SetPrflxAcceptanceMinWait(icePrflxAcceptanceMinWait)
+	se.SetRelayAcceptanceMinWait(iceRelayAcceptanceMinWait)
+	se.SetSTUNGatherTimeout(iceSTUNGatherTimeout)
+	// Offer the WARP connection setup (draft-uberti-tsvwg-warp) that the SFU negotiates in
+	// band: DTLS 1.3, and DTLS in the ICE checks (SPED). An SFU without them answers as
+	// before, so the connection falls back to DTLS 1.2 after ICE.
+	if err := se.SetDTLSVersionRange(protocol.Version1_2, protocol.Version1_3); err != nil {
+		return nil, xerr.Wrap(err)
+	}
+	se.EnableSped(true)
+	// On the subscriber, which the ICE-lite SFU offers, pion would answer passive and make
+	// the SFU the DTLS client, whose ClientHello can only ride our checks' responses, one
+	// datagram each. Answering active to an offer with SPED puts our one-datagram ClientHello
+	// in our first check, as browsers do.
+	se.SetAnsweringDTLSRoleWithSPED(webrtc.DTLSRoleClient)
 
 	// One line per handshake message we send pins down which direction a
 	// stalled handshake lost.
@@ -249,7 +316,10 @@ func (p TransportParams) iceTimeouts() (disconnected, failed, keepalive time.Dur
 func (t *Transport) bindCallbacks() {
 	h := t.Params.Handler
 	if dtls := dtlsTransportOf(t.PC); dtls != nil {
-		dtls.OnStateChange(t.onDTLSStateChange)
+		dtls.OnStateChange(func(state webrtc.DTLSTransportState) {
+			t.onDTLSStateChange(state)
+			t.notifyTiming()
+		})
 	}
 	t.PC.OnICEGatheringStateChange(func(state webrtc.ICEGatheringState) {
 		t.Params.Logger.Debugw("ice gathering state change", "state", state.String())
@@ -270,15 +340,34 @@ func (t *Transport) bindCallbacks() {
 	})
 	t.PC.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
 		t.onICEStateChange(state)
+		t.notifyTiming()
 		h.OnICEConnectionStateChange(state)
 	})
 	t.PC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		t.onPCStateChange(state)
+		t.notifyTiming()
 		h.OnConnectionStateChange(state)
 	})
 	t.PC.OnTrack(h.OnTrack)
 	t.PC.OnNegotiationNeeded(h.OnNegotiationNeeded)
 	t.PC.OnSignalingStateChange(h.OnSignalingStateChange)
+}
+
+// Detach stops this transport from driving its Handler (dropping queued work,
+// timers, and outbound candidates) while keeping the underlying PeerConnection
+// alive so media continues to flow during a migration.
+func (t *Transport) Detach() {
+	t.mu.Lock()
+	t.detached = true
+	t.queue = nil
+	stopTimer(&t.connectTimer)
+	t.negotiationGen++
+	stopTimer(&t.negotiationTimer)
+	t.mu.Unlock()
+
+	t.candidateMu.Lock()
+	t.candidateQueue = nil
+	t.candidateMu.Unlock()
 }
 
 // Close stops the event loop, dropping whatever it had not run yet, and closes
@@ -291,8 +380,9 @@ func (t *Transport) Close() {
 	}
 	t.closed = true
 	t.queue = nil
-	stopTimer(&t.negotiateTimer)
 	stopTimer(&t.connectTimer)
+	t.negotiationGen++
+	stopTimer(&t.negotiationTimer)
 	close(t.stop)
 	t.mu.Unlock()
 
@@ -317,33 +407,23 @@ func (t *Transport) IsHealthy() bool {
 	return true
 }
 
-// Negotiate schedules an offer. Calls within negotiationDebounce of each other
-// share one offer; force sends it without waiting.
-func (t *Transport) Negotiate(force bool) {
+// Negotiate sends an offer as soon as no other is outstanding. Calls made before
+// it is created share it; calls made while it waits for its answer share one
+// more, sent after the answer.
+func (t *Transport) Negotiate() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
 		return
 	}
-	if force {
-		stopTimer(&t.negotiateTimer)
-		t.enqueueLocked("send offer", t.sendOffer)
+	if t.negotiationRequestedAt.IsZero() {
+		t.negotiationRequestedAt = time.Now()
+	}
+	if t.offerQueued {
 		return
 	}
-	if t.negotiateTimer != nil {
-		return
-	}
-	var timer *time.Timer
-	timer = time.AfterFunc(negotiationDebounce, func() {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		if t.negotiateTimer != timer {
-			return
-		}
-		t.negotiateTimer = nil
-		t.enqueueLocked("send offer", t.sendOffer)
-	})
-	t.negotiateTimer = timer
+	t.offerQueued = true
+	t.enqueueLocked("send offer", t.sendOffer)
 }
 
 // ICERestart restarts ICE by renegotiating. Only the offerer can.
@@ -378,8 +458,23 @@ func (t *Transport) HandleRemoteDescriptionWithNegotiationID(sd webrtc.SessionDe
 	})
 }
 
+// ReportFailure hands err, from work done off the event loop on its behalf, to the
+// loop, which reports it through Handler.OnNegotiationFailed like its own failures.
+func (t *Transport) ReportFailure(name string, err error) {
+	t.enqueue(name, func() error { return err })
+}
+
 // AddICECandidate adds a candidate trickled by the SFU.
 func (t *Transport) AddICECandidate(candidate webrtc.ICECandidateInit) {
+	t.mu.Lock()
+	first := t.firstRemoteCandidateAt.IsZero()
+	if first {
+		t.firstRemoteCandidateAt = time.Now()
+	}
+	t.mu.Unlock()
+	if first {
+		t.notifyTiming()
+	}
 	t.enqueue("remote ice candidate", func() error {
 		t.addRemoteCandidate(candidate)
 		return nil
@@ -409,6 +504,18 @@ func (t *Transport) isClosed() bool {
 	return t.closed
 }
 
+func (t *Transport) isInactive() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closed || t.detached
+}
+
+func (t *Transport) isDetached() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.detached
+}
+
 func (t *Transport) queueCandidate(c *webrtc.ICECandidate) {
 	t.candidateMu.Lock()
 	t.candidateQueue = append(t.candidateQueue, c)
@@ -428,7 +535,7 @@ func (t *Transport) sendCandidates() {
 			return
 		case <-t.candidateWake:
 		}
-		for !t.isClosed() {
+		for !t.isInactive() {
 			t.candidateMu.Lock()
 			if len(t.candidateQueue) == 0 {
 				t.candidateMu.Unlock()
@@ -451,7 +558,7 @@ func (t *Transport) enqueue(name string, fn func() error) {
 }
 
 func (t *Transport) enqueueLocked(name string, fn func() error) {
-	if t.closed {
+	if t.closed || t.detached {
 		return
 	}
 	t.queue = append(t.queue, event{name: name, fn: fn})
@@ -481,7 +588,7 @@ func (t *Transport) run() {
 func (t *Transport) next() (event, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed || len(t.queue) == 0 {
+	if t.closed || t.detached || len(t.queue) == 0 {
 		return event{}, false
 	}
 	ev := t.queue[0]
@@ -492,7 +599,7 @@ func (t *Transport) next() (event, bool) {
 
 func (t *Transport) handle(ev event) {
 	err := ev.fn()
-	if err == nil || t.isClosed() {
+	if err == nil || t.isInactive() {
 		return
 	}
 	t.Params.Logger.Warnw("peer connection event failed", err, "event", ev.name)
@@ -509,6 +616,10 @@ func (t *Transport) setNegotiationState(state NegotiationState) {
 }
 
 func (t *Transport) sendOffer() error {
+	// Cleared before the offer is created: a track added from here on needs another one.
+	t.mu.Lock()
+	t.offerQueued = false
+	t.mu.Unlock()
 	return t.offer(false)
 }
 
@@ -528,21 +639,54 @@ func (t *Transport) offer(iceRestart bool) error {
 		iceRestart = true
 	}
 
-	offer, err := t.PC.CreateOffer(&webrtc.OfferOptions{ICERestart: iceRestart})
-	if err != nil {
-		return xerr.Wrapf(err, "create offer failed")
+	t.mu.Lock()
+	if t.offerStartedAt.IsZero() {
+		t.offerStartedAt = time.Now()
 	}
-	t.Params.Handler.OnSetLocalDescription(offer)
-	if err := t.PC.SetLocalDescription(offer); err != nil {
-		return xerr.Wrapf(err, "setting local description failed")
-	}
-	t.Params.Handler.OnSetLocalDescriptionSuccess()
+	t.mu.Unlock()
 
-	t.offerRestartsICE = iceRestart
+	var offer webrtc.SessionDescription
+	nextState := NegotiationStateAwaitingAnswer
+	if t.PC.SignalingState() == webrtc.SignalingStateHaveLocalOffer {
+		// Previous SetLocalDescription succeeded but OnOffer failed before
+		// reaching the remote peer; Pion forbids a second SetLocalDescription(offer)
+		// until an answer returns the PC to stable. Resend the pending local offer
+		// and queue an ICE restart after the answer if requested and not yet included.
+		current := t.PC.LocalDescription()
+		if current == nil {
+			return xerr.Errorf("signaling state is have-local-offer without local description")
+		}
+		offer = *current
+		if iceRestart && !t.offerRestartsICE {
+			t.restartAtNextOffer = true
+			nextState = NegotiationStateRenegotiatePending
+		}
+	} else {
+		var err error
+		offer, err = t.PC.CreateOffer(&webrtc.OfferOptions{ICERestart: iceRestart})
+		if err != nil {
+			return xerr.Wrapf(err, "create offer failed")
+		}
+		t.Params.Handler.OnSetLocalDescription(offer)
+		if err := t.PC.SetLocalDescription(offer); err != nil {
+			return xerr.Wrapf(err, "setting local description failed")
+		}
+		t.Params.Handler.OnSetLocalDescriptionSuccess()
+		t.offerRestartsICE = iceRestart
+	}
+
 	t.localNegotiationID = nextNegotiationID(t.localNegotiationID)
-	t.setNegotiationState(NegotiationStateAwaitingAnswer)
+	t.setNegotiationState(nextState)
 	t.armNegotiationTimeout()
 	if err := t.Params.Handler.OnOffer(offer, t.localNegotiationID); err != nil {
+		// OnOffer failed before the SFU could accept/answer the offer, so no answer
+		// will arrive. Return to Idle so future Negotiate/ICERestart calls are not
+		// wedged in AwaitingAnswer forever.
+		t.stopNegotiationTimeout()
+		if iceRestart && !t.offerRestartsICE {
+			t.restartAtNextOffer = true
+		}
+		t.setNegotiationState(NegotiationStateIdle)
 		return xerr.Wrapf(err, "could not send offer")
 	}
 	return nil
@@ -682,6 +826,18 @@ func (t *Transport) setRemoteDescription(sd webrtc.SessionDescription) error {
 		t.Params.Logger.Warnw("a track does not support the negotiated codec", err)
 	}
 	t.Params.Handler.OnSetRemoteDescriptionSuccess()
+	if strings.Contains(sd.SDP, "a=candidate:") {
+		t.mu.Lock()
+		first := t.firstRemoteCandidateAt.IsZero()
+		if first {
+			t.firstRemoteCandidateAt = time.Now()
+			t.remoteCandidatesInDescription = true
+		}
+		t.mu.Unlock()
+		if first {
+			t.notifyTiming()
+		}
+	}
 
 	t.remoteUfrag = ""
 	if credential, err := iceCredentialOf(sd); err == nil {
@@ -727,14 +883,25 @@ func (t *Transport) applyRemoteCandidate(c webrtc.ICECandidateInit) {
 }
 
 func (t *Transport) armNegotiationTimeout() {
-	t.stopNegotiationTimeout()
+	t.mu.Lock()
+	t.negotiationGen++
+	stopTimer(&t.negotiationTimer)
+	if t.closed || t.detached {
+		t.mu.Unlock()
+		return
+	}
 	gen := t.negotiationGen
 	t.negotiationTimer = time.AfterFunc(negotiationTimeout, func() {
 		t.enqueue("negotiation timeout", func() error {
-			if gen != t.negotiationGen {
+			t.mu.Lock()
+			stale := gen != t.negotiationGen || t.closed || t.detached
+			if !stale {
+				t.negotiationTimer = nil
+			}
+			t.mu.Unlock()
+			if stale {
 				return nil
 			}
-			t.negotiationTimer = nil
 			if t.PC.ConnectionState() != webrtc.PeerConnectionStateConnected {
 				return nil
 			}
@@ -742,14 +909,14 @@ func (t *Transport) armNegotiationTimeout() {
 			return NewNegotiationError("negotiation timed out", nil, nil)
 		})
 	})
+	t.mu.Unlock()
 }
 
 func (t *Transport) stopNegotiationTimeout() {
+	t.mu.Lock()
 	t.negotiationGen++
-	if t.negotiationTimer != nil {
-		t.negotiationTimer.Stop()
-		t.negotiationTimer = nil
-	}
+	stopTimer(&t.negotiationTimer)
+	t.mu.Unlock()
 }
 
 func (t *Transport) onICEStateChange(state webrtc.ICEConnectionState) {
@@ -766,7 +933,7 @@ func (t *Transport) onICEStateChange(state webrtc.ICEConnectionState) {
 			t.iceStartedAt = now
 		}
 	case webrtc.ICEConnectionStateConnected:
-		if !t.iceConnectedAt.IsZero() || t.closed {
+		if !t.iceConnectedAt.IsZero() || t.closed || t.detached {
 			return
 		}
 		t.iceConnectedAt = now
@@ -785,9 +952,9 @@ func (t *Transport) onConnectTimeout(timeout, iceDuration time.Duration) {
 		return
 	}
 	t.mu.Lock()
-	connected := !t.connectedAt.IsZero()
+	skip := t.closed || t.detached || !t.connectedAt.IsZero()
 	t.mu.Unlock()
-	if connected {
+	if skip {
 		return
 	}
 	t.Params.Logger.Infow("connect timeout after ICE connected", "timeout", timeout, "iceDuration", iceDuration)
@@ -797,6 +964,7 @@ func (t *Transport) onConnectTimeout(timeout, iceDuration time.Duration) {
 func (t *Transport) onPCStateChange(state webrtc.PeerConnectionState) {
 	t.Params.Logger.Debugw("peer connection state change", "state", state.String())
 	t.mu.Lock()
+	detached := t.detached
 	prev := t.lastPCState
 	t.lastPCState = state
 	first := false
@@ -811,6 +979,9 @@ func (t *Transport) onPCStateChange(state webrtc.PeerConnectionState) {
 		stopTimer(&t.connectTimer)
 	}
 	t.mu.Unlock()
+	if detached {
+		return
+	}
 
 	switch state {
 	case webrtc.PeerConnectionStateConnected:
@@ -838,6 +1009,9 @@ func (t *Transport) onDTLSStateChange(state webrtc.DTLSTransportState) {
 	if state != webrtc.DTLSTransportStateClosed {
 		t.lastDTLSState = state
 	}
+	if state == webrtc.DTLSTransportStateConnected && t.dtlsConnectedAt.IsZero() {
+		t.dtlsConnectedAt = time.Now()
+	}
 	t.mu.Unlock()
 
 	var sinceICEConnected time.Duration
@@ -848,6 +1022,50 @@ func (t *Transport) onDTLSStateChange(state webrtc.DTLSTransportState) {
 		logger.DtlsState, state.String(),
 		"sinceICEConnected", sinceICEConnected,
 	)
+}
+
+// Timing returns when the transport first reached each connection step.
+func (t *Transport) Timing() Timing {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Timing{
+		NegotiationRequested:          t.negotiationRequestedAt,
+		OfferStarted:                  t.offerStartedAt,
+		FirstRemoteCandidate:          t.firstRemoteCandidateAt,
+		RemoteCandidatesInDescription: t.remoteCandidatesInDescription,
+		ICEChecking:                   t.iceStartedAt,
+		ICEConnected:                  t.iceConnectedAt,
+		DTLSConnected:                 t.dtlsConnectedAt,
+		Connected:                     t.connectedAt,
+	}
+}
+
+// SelectedPairRTT is the round-trip time ICE measured on the selected candidate pair, or
+// zero before it has one.
+func (t *Transport) SelectedPairRTT() time.Duration {
+	// pion reads the ICE transport's gatherer without its lock, while ICETransport.Start
+	// sets it. With SPED, Start runs inside the DTLS start, concurrently with callers here,
+	// so wait until ICE has connected, which happens after Start.
+	switch t.PC.ICEConnectionState() {
+	case webrtc.ICEConnectionStateNew, webrtc.ICEConnectionStateChecking:
+		return 0
+	}
+	dtls := dtlsTransportOf(t.PC)
+	if dtls == nil || dtls.ICETransport() == nil {
+		return 0
+	}
+	stats, ok := dtls.ICETransport().GetSelectedCandidatePairStats()
+	if !ok || stats.CurrentRoundTripTime <= 0 {
+		return 0
+	}
+	return time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
+}
+
+// notifyTiming hands the current timing to OnTimingChange, if one is set.
+func (t *Transport) notifyTiming() {
+	if t.Params.OnTimingChange != nil && !t.isDetached() {
+		t.Params.OnTimingChange(t.Timing())
+	}
 }
 
 // connectionInfo snapshots the transport for a failure report. Duration is

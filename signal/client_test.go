@@ -3,6 +3,10 @@ package signal_test
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -559,4 +563,167 @@ func requireWebsocketClosed(t *testing.T, sfu *testutil.FakeSFU) {
 	case <-time.After(awaitTimeout):
 		t.Fatal("the websocket was abandoned without being closed")
 	}
+}
+
+func TestRPCTransportIsSharedBetweenClients(t *testing.T) {
+	t.Parallel()
+
+	var conns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/protobuf")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	cred := models.Credentials{Token: sfuToken, Server: models.SFUResponse{URL: srv.URL + "/twirp"}}
+	shared := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(shared.CloseIdleConnections)
+	for range 2 {
+		c := signal.NewClient(cred, signal.NoOpHandler{}, signal.WithRPCTransport(shared))
+		_, err := c.SendAnswer(context.Background(), &signal_rpc.SendAnswerRequest{})
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(1), conns.Load(), "the second client reuses the first one's connection")
+
+	c := signal.NewClient(cred, signal.NoOpHandler{})
+	_, err := c.SendAnswer(context.Background(), &signal_rpc.SendAnswerRequest{})
+	require.NoError(t, err)
+	require.Equal(t, int32(2), conns.Load(), "a client without it opens its own")
+}
+
+// TestConnectWithoutDeadlineEnforcesFallbackJoinTimeout guards against a caller
+// passing context.Background() to Connect when the SFU accepts the websocket
+// and never answers JoinRequest: Join must still time out and close the socket.
+func TestConnectWithoutDeadlineEnforcesFallbackJoinTimeout(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU(testutil.WithJoinHandler(func(*sfu_events.JoinRequest) *sfu_events.SfuEvent {
+		return nil
+	}))
+	defer sfu.Close()
+
+	client := signal.NewClient(models.Credentials{
+		Token:  sfuToken,
+		Server: models.SFUResponse{URL: sfu.URL(), WsEndpoint: sfu.WsEndpoint()},
+	}, signal.NoOpHandler{}, signal.WithReadTimeout(200*time.Millisecond))
+	t.Cleanup(func() { _ = client.Close() })
+
+	connected := make(chan error, 1)
+	go func() {
+		_, err := client.Connect(context.Background(), &sfu_events.JoinRequest{SessionId: "test-session"})
+		connected <- err
+	}()
+
+	select {
+	case err := <-connected:
+		require.Error(t, err)
+		require.Nil(t, client.GetConnection())
+	case <-time.After(awaitTimeout):
+		t.Fatal("Connect hung forever without a context deadline")
+	}
+
+	requireWebsocketClosed(t, sfu)
+}
+
+// TestConnectUnblocksPromptlyOnContextCancel verifies that cancelling a
+// deadline-less context unblocks a waiting Join immediately instead of waiting
+// for the fallback timeout.
+func TestConnectUnblocksPromptlyOnContextCancel(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU(testutil.WithJoinHandler(func(*sfu_events.JoinRequest) *sfu_events.SfuEvent {
+		return nil
+	}))
+	defer sfu.Close()
+
+	client := newClient(t, sfu, signal.NoOpHandler{})
+	ctx, cancel := context.WithCancel(context.Background())
+
+	connected := make(chan error, 1)
+	go func() {
+		_, err := client.Connect(ctx, &sfu_events.JoinRequest{SessionId: "test-session"})
+		connected <- err
+	}()
+
+	time.AfterFunc(80*time.Millisecond, cancel)
+
+	select {
+	case err := <-connected:
+		require.Error(t, err)
+		require.Nil(t, client.GetConnection())
+	case <-time.After(2 * time.Second):
+		t.Fatal("Connect did not unblock promptly when its context was cancelled")
+	}
+
+	requireWebsocketClosed(t, sfu)
+}
+
+// TestConnectSfuErrorDispatchesOnceAndHandlesNilInnerError guards against
+// duplicate OnError/RawHandler dispatch and a nil-pointer panic when an SFU
+// sends an SfuEvent_Error with no inner Error message.
+func TestConnectSfuErrorDispatchesOnceAndHandlesNilInnerError(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU(testutil.WithJoinHandler(func(*sfu_events.JoinRequest) *sfu_events.SfuEvent {
+		return &sfu_events.SfuEvent{
+			EventPayload: &sfu_events.SfuEvent_Error{
+				Error: &sfu_events.Error{
+					ReconnectStrategy: sfu_models.WebsocketReconnectStrategy_WEBSOCKET_RECONNECT_STRATEGY_REJOIN,
+				},
+			},
+		}
+	}))
+	defer sfu.Close()
+
+	handler := newRecordingHandler()
+	client := newClient(t, sfu, handler)
+
+	var err error
+	require.NotPanics(t, func() {
+		_, err = connect(t, client)
+	})
+	require.Error(t, err)
+	require.Len(t, handler.errs, 1, "OnError must be dispatched exactly once")
+	require.Len(t, handler.raw, 1, "RawHandler must be dispatched exactly once")
+}
+
+// TestPingHandlerHonorsHealthCheckTimeoutOverShortReadDeadline verifies that
+// pingHandler does not slam a 3s read deadline that overrides healthCheckTimeout
+// or prematurely drops a reconnected client due to a stale lastHealthCheckNanos.
+func TestPingHandlerHonorsHealthCheckTimeoutOverShortReadDeadline(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU()
+	defer sfu.Close()
+
+	client := signal.NewClient(models.Credentials{
+		Token:  sfuToken,
+		Server: models.SFUResponse{URL: sfu.URL(), WsEndpoint: sfu.WsEndpoint()},
+	}, signal.NoOpHandler{},
+		signal.WithHealthCheck(50*time.Millisecond, 600*time.Millisecond),
+		signal.WithReadTimeout(2*time.Second),
+	)
+	t.Cleanup(func() { _ = client.Close() })
+
+	_, err := connect(t, client)
+	require.NoError(t, err)
+	// First health check arrives within 50ms; keep connection alive across several
+	// ticks without immediately replying, staying within healthCheckTimeout.
+	time.Sleep(250 * time.Millisecond)
+	require.NotNil(t, client.GetConnection(), "connection must stay alive while within healthCheckTimeout")
+
+	// Disconnect and reconnect after > healthCheckTimeout to ensure lastHealthCheckNanos
+	// is refreshed before pingHandler ticks on the new connection.
+	require.NoError(t, client.Disconnect(false))
+	time.Sleep(650 * time.Millisecond)
+
+	_, err = connect(t, client)
+	require.NoError(t, err)
+	time.Sleep(150 * time.Millisecond)
+	require.NotNil(t, client.GetConnection(), "reconnected client must not be killed by stale lastHealthCheckNanos")
 }

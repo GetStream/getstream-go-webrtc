@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	sfu_models "github.com/GetStream/protocol/protobuf/video/sfu/models"
 	"github.com/pion/sdp/v3"
@@ -27,6 +28,33 @@ func TestPublisherClose(t *testing.T) {
 
 	// Verify the peer connection is closed
 	require.Equal(t, webrtc.PeerConnectionStateClosed, pub.PC.ConnectionState())
+}
+
+func TestUnbindDuringICEGatheringDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	call := GetDummyCall(t, "test-user", false)
+	pub := call.getPeer().publisher
+	sub := call.getPeer().subscriber
+	require.NotNil(t, pub)
+	require.NotNil(t, sub)
+
+	_, err := pub.PC.CreateDataChannel("probe", nil)
+	require.NoError(t, err)
+	offer, err := pub.PC.CreateOffer(nil)
+	require.NoError(t, err)
+	// Start ICE gathering, then immediately Unbind before gathering completes:
+	// Pion wraps OnICEGatheringStateChange(f) in a non-nil closure, so passing nil
+	// panics on the ICE gatherer goroutine when ICEGathererStateComplete fires.
+	require.NoError(t, pub.PC.SetLocalDescription(offer))
+	pub.Unbind()
+	sub.Unbind()
+
+	require.Eventually(t, func() bool {
+		return pub.PC.ICEGatheringState() == webrtc.ICEGatheringStateComplete
+	}, 5*time.Second, 10*time.Millisecond)
+	pub.Close()
+	sub.Close()
 }
 
 func TestPublisherOffer_AddTrack_AudioOpus_DefaultEngine(t *testing.T) {

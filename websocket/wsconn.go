@@ -18,6 +18,10 @@ type Format int
 const (
 	FormatBinary Format = iota
 	FormatText
+
+	// disconnectWriteTimeout bounds writing the close frame on Disconnect(true)
+	// so a blackholed socket cannot wedge Leave() or Call.mu indefinitely.
+	disconnectWriteTimeout = 2 * time.Second
 )
 
 // Connection is a websocket connection that reads values of type R and writes
@@ -66,9 +70,10 @@ func (w *Connection[R, W]) Disconnect(forGood bool) error {
 		return xerr.Error("connection already closed")
 	}
 
+	var writeErr error
 	if forGood {
 		w.mu.Lock()
-		defer w.mu.Unlock()
+		_ = w.c.SetWriteDeadline(time.Now().Add(disconnectWriteTimeout))
 		f := ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusGoingAway, "user disconnected"))
 		// Only a client masks; a masked frame from a server is a protocol error
 		// the peer must reject (RFC 6455 section 5.1).
@@ -76,11 +81,16 @@ func (w *Connection[R, W]) Disconnect(forGood bool) error {
 			f = ws.MaskFrameInPlace(f)
 		}
 		if err := ws.WriteFrame(w.c, f); err != nil {
-			return xerr.Wrapf(err, "write close frame")
+			writeErr = xerr.Wrapf(err, "write close frame")
 		}
+		w.mu.Unlock()
 	}
 
-	return w.Close()
+	closeErr := w.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 func (w *Connection[R, W]) SetWriteDeadline(t time.Time) error {
@@ -138,7 +148,33 @@ func (w *Connection[R, W]) Read() (*R, error) {
 		case ws.OpClose:
 			return nil, io.EOF
 
-		case ws.OpPing, ws.OpPong:
+		case ws.OpPing:
+			// Control frame payloads are capped at 125 bytes by RFC 6455 §5.5.
+			// Drain r completely so subsequent NextReader calls stay frame-aligned,
+			// and reply with a matching Pong per RFC 6455 §5.5.2.
+			var payload []byte
+			if hdr.Length > 0 {
+				var err error
+				payload, err = io.ReadAll(r)
+				if err != nil {
+					return nil, err
+				}
+			}
+			pong := ws.NewPongFrame(payload)
+			if w.isClient {
+				pong = ws.MaskFrameInPlace(pong)
+			}
+			w.mu.Lock()
+			_ = ws.WriteFrame(w.c, pong)
+			w.mu.Unlock()
+			continue
+
+		case ws.OpPong:
+			if hdr.Length > 0 {
+				if _, err := io.Copy(io.Discard, r); err != nil {
+					return nil, err
+				}
+			}
 			continue
 
 		case ws.OpBinary, ws.OpText:
@@ -153,6 +189,11 @@ func (w *Connection[R, W]) Read() (*R, error) {
 			return msg, nil
 
 		default:
+			if hdr.Length > 0 {
+				if _, err := io.Copy(io.Discard, r); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 	}

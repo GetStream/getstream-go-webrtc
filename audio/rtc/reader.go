@@ -174,6 +174,15 @@ func (r *TrackReader) readPacket() error {
 	if err != nil {
 		return err
 	}
+	// Empty RTP packets are transport padding (e.g., BWE probes), not audio.
+	// Skip them without feeding RED/Opus, advancing expectedSeq if in-order so
+	// the following audio packet does not see a false 1-packet gap.
+	if len(pkt.Payload) == 0 {
+		if r.haveSeq && (pkt.SequenceNumber-r.expectedSeq) <= 0x8000 {
+			r.expectedSeq = pkt.SequenceNumber + 1
+		}
+		return nil
+	}
 
 	packets := []*rtp.Packet{pkt}
 	if r.red != nil {
@@ -181,6 +190,20 @@ func (r *TrackReader) readPacket() error {
 		// reconstruct from the redundant copies this one carries.
 		recovered, rerr := r.red.Decode(pkt)
 		if rerr != nil {
+			if r.conceal {
+				if r.haveSeq {
+					if gap := pkt.SequenceNumber - r.expectedSeq; gap <= 0x8000 && gap > 0 {
+						r.concealGap(int(gap), pkt.Timestamp)
+					}
+				}
+				if !r.haveBase {
+					r.baseTimestamp, r.haveBase = pkt.Timestamp, true
+				}
+				r.expectedSeq = pkt.SequenceNumber + 1
+				r.haveSeq = true
+				r.concealGap(1, pkt.Timestamp)
+				return nil
+			}
 			return fmt.Errorf("audio/rtc: decode RED: %w", rerr)
 		}
 		packets = recovered

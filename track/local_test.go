@@ -332,3 +332,54 @@ func TestNullSampleProviderMeetsItsBitrate(t *testing.T) {
 	require.NoError(t, provider.OnUnbind())
 	require.NoError(t, provider.Close())
 }
+
+// TestOverlappingBindUnbindPreservesOutboundStream models Call.migrate and async
+// REJOIN teardown, where the new publisher binds the same *Local track before
+// the old publisher unbinds it. The old unbind must not wipe out the new binding
+// or stop the pump, and Bind must not leak a duplicate pump.
+func TestOverlappingBindUnbindPreservesOutboundStream(t *testing.T) {
+	t.Parallel()
+
+	provider := newCountingProvider([]byte("opus-frame"))
+	local, err := NewAudioTrack(&sfu_models.TrackInfo{TrackId: "audio"}, provider, opusCapability())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = local.Close() })
+
+	oldCtx := newTrackContext(t, opusCodecParams())
+	oldCtx.id = "binding-old"
+	oldCtx.ssrc = 0x1111
+	newCtx := newTrackContext(t, opusCodecParams())
+	newCtx.id = "binding-new"
+	newCtx.ssrc = 0x2222
+
+	_, err = local.Bind(oldCtx)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return oldCtx.writer.count() > 0 }, 2*time.Second, 5*time.Millisecond)
+
+	// Overlapping bind on the new peer connection during migration.
+	_, err = local.Bind(newCtx)
+	require.NoError(t, err)
+
+	_, binds, unbinds, _ := provider.counts()
+	require.Equal(t, 1, binds, "overlapping bind must not double-bind the provider or spawn a second pump")
+	require.Equal(t, 0, unbinds)
+
+	// Old peer connection closes and unbinds while the new one stays live.
+	require.NoError(t, local.Unbind(oldCtx))
+	require.True(t, local.IsBound(), "unbinding the old peer must keep the new binding active")
+	require.Equal(t, newCtx.ssrc, local.SSRC())
+
+	_, binds, unbinds, _ = provider.counts()
+	require.Equal(t, 0, unbinds, "provider must remain bound while the new peer is active")
+
+	before := newCtx.writer.count()
+	require.Eventually(t, func() bool {
+		return newCtx.writer.count() >= before+3
+	}, 2*time.Second, 10*time.Millisecond, "outbound audio must continue flowing on the new peer after old unbind")
+
+	// Finally unbinding the last active binding stops the pump and unbinds the provider.
+	require.NoError(t, local.Unbind(newCtx))
+	require.False(t, local.IsBound())
+	_, _, unbinds, _ = provider.counts()
+	require.Equal(t, 1, unbinds)
+}

@@ -3,6 +3,8 @@ package rtc
 import (
 	"context"
 	"errors"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 
 	"github.com/GetStream/getstream-go-webrtc/coordinator"
 	"github.com/GetStream/getstream-go-webrtc/internal/testutil"
+	"github.com/GetStream/getstream-go-webrtc/signal"
 )
 
 const (
@@ -488,5 +491,232 @@ func TestGetReconnectOptionsCountsAttempts(t *testing.T) {
 			opt(&applied)
 		}
 		require.Equal(t, want, applied.reconnectDetails.GetReconnectAttempt())
+	}
+}
+
+// TestMonitorHealthBoundsReconnectAttemptAndEscalates guards against a silent
+// dial or join handshake wedging monitorHealth forever: each reconnect attempt
+// gets a deadline-bounded context derived from callCtx, times out on its own,
+// and escalates from FAST to REJOIN.
+func TestMonitorHealthBoundsReconnectAttemptAndEscalates(t *testing.T) {
+	t.Parallel()
+
+	call := newUnconnectedCall(t)
+	call.cc.reconnectConfig.AttemptTimeout = 100 * time.Millisecond
+	call.cc.reconnectConfig.FallbackFastReconnectDeadline = 50 * time.Millisecond
+	call.fastReconnectViable = func() (bool, string) {
+		if since := call.disconnectedSince(); !since.IsZero() && time.Since(since) > call.fastReconnectDeadline() {
+			return false, "past fast reconnect deadline"
+		}
+		return true, ""
+	}
+	setNextReconnectStrategy(call, strategyFast)
+
+	var strategies []sfu_models.WebsocketReconnectStrategy
+	call.runReconnect = func(ctx context.Context, strategy sfu_models.WebsocketReconnectStrategy) error {
+		strategies = append(strategies, strategy)
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "monitorHealth must pass a deadline-bounded context to runReconnect")
+		require.WithinDuration(t, time.Now().Add(100*time.Millisecond), deadline, 250*time.Millisecond)
+
+		if len(strategies) == 1 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		setNextReconnectStrategy(call, strategyDisconnect)
+		return nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call.monitorHealth()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("monitorHealth hung on a stalled reconnect attempt")
+	}
+
+	require.Equal(t, []sfu_models.WebsocketReconnectStrategy{strategyFast, strategyRejoin}, strategies)
+}
+
+// TestMonitorHealthExitsPromptlyOnCallCancelDuringBackoff verifies that
+// cancelling callCtx interrupts the reconnect backoff instead of blocking until
+// the sleep finishes.
+func TestMonitorHealthExitsPromptlyOnCallCancelDuringBackoff(t *testing.T) {
+	t.Parallel()
+
+	call := newUnconnectedCall(t)
+	call.reconnectBackoff = 5 * time.Second
+	call.cc.reconnectConfig.MaxBackoff = 5 * time.Second
+	setNextReconnectStrategy(call, strategyRejoin)
+
+	firstFailed := make(chan struct{})
+	call.runReconnect = func(_ context.Context, _ sfu_models.WebsocketReconnectStrategy) error {
+		close(firstFailed)
+		return errors.New("tcp reset")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call.monitorHealth()
+	}()
+
+	select {
+	case <-firstFailed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first reconnect attempt did not run")
+	}
+
+	// Give monitorHealth a moment to enter the backoff wait, then cancel.
+	time.Sleep(20 * time.Millisecond)
+	call.callCancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("monitorHealth did not exit promptly when callCtx was cancelled during backoff")
+	}
+}
+
+// TestMonitorHealthReconnectsWhenStoredConnIsAlreadyClosed ensures that if a
+// closed websocket is still stored in signal.Client, monitorHealth treats it as
+// disconnected and runs reconnect rather than spinning forever on Liveness().
+func TestMonitorHealthReconnectsWhenStoredConnIsAlreadyClosed(t *testing.T) {
+	t.Parallel()
+
+	sfu := testutil.NewFakeSFU()
+	defer sfu.Close()
+
+	call, _ := joinFakeSFU(t, sfu)
+	conn := call.Client().GetConnection()
+	require.NotNil(t, conn)
+	require.NoError(t, conn.Close())
+
+	reconnected := make(chan sfu_models.WebsocketReconnectStrategy, 1)
+	runMonitorHealth(t, call, func(_ int, strategy sfu_models.WebsocketReconnectStrategy) error {
+		reconnected <- strategy
+		setNextReconnectStrategy(call, strategyDisconnect)
+		return nil
+	})
+
+	select {
+	case got := <-reconnected:
+		require.Equal(t, strategyRejoin, got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("monitorHealth never attempted to reconnect a closed connection")
+	}
+}
+
+// TestMonitorHealthKeepsFastReconnectOnTransportErrorWhileViable verifies that
+// pre-SFU TCP transport errors (such as connection refused during a brief TCP
+// reset while UDP media is still healthy) keep retrying FAST while
+// fastReconnectViable holds, escalate to REJOIN as soon as FAST is no longer
+// viable, and still escalate immediately when the SFU itself rejects FAST.
+func TestMonitorHealthKeepsFastReconnectOnTransportErrorWhileViable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retries FAST across TCP connection refused until transport heals", func(t *testing.T) {
+		t.Parallel()
+
+		call := newUnconnectedCall(t)
+		setNextReconnectStrategy(call, strategyFast)
+
+		connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		var strategies []sfu_models.WebsocketReconnectStrategy
+		runMonitorHealth(t, call, func(n int, strategy sfu_models.WebsocketReconnectStrategy) error {
+			strategies = append(strategies, strategy)
+			if n < 5 {
+				return connRefused
+			}
+			setNextReconnectStrategy(call, strategyDisconnect)
+			return nil
+		})
+
+		require.Equal(t, []sfu_models.WebsocketReconnectStrategy{
+			strategyFast, strategyFast, strategyFast, strategyFast, strategyFast,
+		}, strategies)
+	})
+
+	t.Run("upgrades to REJOIN when fast reconnect stops being viable", func(t *testing.T) {
+		t.Parallel()
+
+		call := newUnconnectedCall(t)
+		viable := true
+		call.fastReconnectViable = func() (bool, string) {
+			if viable {
+				return true, ""
+			}
+			return false, "past deadline"
+		}
+		setNextReconnectStrategy(call, strategyFast)
+
+		connRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		var strategies []sfu_models.WebsocketReconnectStrategy
+		runMonitorHealth(t, call, func(n int, strategy sfu_models.WebsocketReconnectStrategy) error {
+			strategies = append(strategies, strategy)
+			if n == 2 {
+				viable = false
+				return connRefused
+			}
+			if n == 3 {
+				setNextReconnectStrategy(call, strategyDisconnect)
+				return nil
+			}
+			return connRefused
+		})
+
+		require.Equal(t, []sfu_models.WebsocketReconnectStrategy{
+			strategyFast, strategyFast, strategyRejoin,
+		}, strategies)
+	})
+
+	t.Run("escalates immediately when SFU rejects FAST with signal error", func(t *testing.T) {
+		t.Parallel()
+
+		call := newUnconnectedCall(t)
+		setNextReconnectStrategy(call, strategyFast)
+
+		var strategies []sfu_models.WebsocketReconnectStrategy
+		runMonitorHealth(t, call, func(n int, strategy sfu_models.WebsocketReconnectStrategy) error {
+			strategies = append(strategies, strategy)
+			if n == 1 {
+				return signal.NewError(sfu_models.ErrorCode_ERROR_CODE_PARTICIPANT_NOT_FOUND, "participant not found", true)
+			}
+			setNextReconnectStrategy(call, strategyDisconnect)
+			return nil
+		})
+
+		require.Equal(t, []sfu_models.WebsocketReconnectStrategy{
+			strategyFast, strategyRejoin,
+		}, strategies)
+	})
+}
+
+// TestRestorePublishedTracksSkipsNegotiateWhenEmpty verifies that a receive-only
+// call with no published tracks does not trigger an empty SetPublisher offer
+// during REJOIN restoration.
+func TestRestorePublishedTracksSkipsNegotiateWhenEmpty(t *testing.T) {
+	t.Parallel()
+
+	setPublisherCalls := make(chan *signal_rpc.SetPublisherRequest, 1)
+	sfu := testutil.NewFakeSFU(testutil.WithSignalRPC(testutil.SignalRPC{
+		SetPublisher: func(_ context.Context, req *signal_rpc.SetPublisherRequest) (*signal_rpc.SetPublisherResponse, error) {
+			setPublisherCalls <- req
+			return &signal_rpc.SetPublisherResponse{}, nil
+		},
+	}))
+	defer sfu.Close()
+
+	call, _ := joinFakeSFU(t, sfu)
+	require.NoError(t, call.restorePublishedTracks())
+
+	select {
+	case req := <-setPublisherCalls:
+		t.Fatalf("expected no SetPublisher RPC when no tracks are published, got %v", req)
+	case <-time.After(150 * time.Millisecond):
 	}
 }

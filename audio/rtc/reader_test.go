@@ -404,3 +404,39 @@ func TestNewTrackReaderRejectsBadInput(t *testing.T) {
 	})
 	require.Error(t, err)
 }
+
+func TestTrackReaderSkipsEmptyPaddingAndConcealsMalformedRED(t *testing.T) {
+	t.Parallel()
+
+	primary := opusStream(t, 6)
+	redPackets := encodeRED(t, primary)
+
+	// Insert an empty BWE padding packet (payload len 0) and corrupt one RED
+	// packet's payload; neither should fatally abort TrackReader.Frames().
+	padding := &rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    uint8(red.DefaultPayloadType),
+			SequenceNumber: redPackets[2].SequenceNumber,
+			Timestamp:      redPackets[2].Timestamp,
+			SSRC:           redPackets[2].SSRC,
+		},
+		Payload: nil,
+	}
+	stream := make([]*rtp.Packet, 0, len(redPackets)+1)
+	stream = append(stream, redPackets[0], redPackets[1], padding)
+	for _, p := range redPackets[2:] {
+		cp := *p
+		cp.SequenceNumber++
+		stream = append(stream, &cp)
+	}
+	// Corrupt one RED header (F=1 without trailing header bytes -> ErrIncompleteHeader).
+	stream[4].Payload = []byte{0x80}
+
+	src := &fakeRTPSource{packets: stream}
+	r, err := NewRTPReader(src, redCodec(), ReaderConfig{})
+	require.NoError(t, err)
+
+	frames := readAll(t, r)
+	require.GreaterOrEqual(t, len(frames), 6, "reader must skip padding, conceal malformed RED, and decode remaining audio")
+}

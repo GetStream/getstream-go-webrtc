@@ -1,11 +1,17 @@
 package rtc
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net"
 	"time"
 
 	sfu_models "github.com/GetStream/protocol/protobuf/video/sfu/models"
 
+	"github.com/GetStream/getstream-go-webrtc/coordinator"
 	"github.com/GetStream/getstream-go-webrtc/internal/ratelimit"
+	"github.com/GetStream/getstream-go-webrtc/signal"
 )
 
 const (
@@ -38,6 +44,16 @@ const (
 	// confirm a migration. Two sets of peer connections are open for this whole
 	// window, so a silent SFU must not hold it open indefinitely.
 	defaultMigrationCompleteTimeout = 7 * time.Second
+
+	// defaultReconnectAttemptTimeout bounds a single reconnect attempt (coordinator
+	// lookup, SFU dial, join handshake, and state restoration) so a half-open socket
+	// or silent peer during a network reset cannot wedge monitorHealth permanently.
+	defaultReconnectAttemptTimeout = 10 * time.Second
+
+	// fastReconnectAttemptTimeout caps a single FAST reconnect attempt so a
+	// silent TCP blackhole retries fresh dials promptly instead of stalling in
+	// the OS TCP SYN exponential backoff window while UDP media is still healthy.
+	fastReconnectAttemptTimeout = 4 * time.Second
 )
 
 // ReconnectConfig bounds how aggressively a dropped call is reconnected. Zero
@@ -68,6 +84,10 @@ type ReconnectConfig struct {
 	// MigrationCompleteTimeout is how long a migration waits for the SFU it is
 	// leaving to confirm the handover before failing and escalating.
 	MigrationCompleteTimeout time.Duration
+
+	// AttemptTimeout bounds a single reconnect attempt before failing, backing
+	// off, and escalating. Zero falls back to defaultReconnectAttemptTimeout.
+	AttemptTimeout time.Duration
 }
 
 func defaultReconnectConfig() ReconnectConfig {
@@ -79,6 +99,7 @@ func defaultReconnectConfig() ReconnectConfig {
 		RejoinLimit:                   defaultRejoinLimit,
 		RejoinWindow:                  defaultRejoinWindow,
 		MigrationCompleteTimeout:      defaultMigrationCompleteTimeout,
+		AttemptTimeout:                defaultReconnectAttemptTimeout,
 	}
 }
 
@@ -104,6 +125,9 @@ func (c ReconnectConfig) withDefaults() ReconnectConfig {
 	}
 	if c.MigrationCompleteTimeout <= 0 {
 		c.MigrationCompleteTimeout = d.MigrationCompleteTimeout
+	}
+	if c.AttemptTimeout <= 0 {
+		c.AttemptTimeout = d.AttemptTimeout
 	}
 	// DisconnectionTimeout intentionally keeps its zero value, which disables it.
 	return c
@@ -193,6 +217,32 @@ func (c *Call) selectReconnectStrategy(requested sfu_models.WebsocketReconnectSt
 // newRejoinLimiter builds the limiter guarding the expensive strategies.
 func newRejoinLimiter(cfg ReconnectConfig) *ratelimit.SlidingWindow {
 	return ratelimit.New(cfg.RejoinLimit, cfg.RejoinWindow)
+}
+
+// isFastReconnectTransportError reports whether a FAST reconnect failed at the
+// transport layer before the SFU rejected the session (for example, TCP
+// connection refused, reset, or dial timeout during a signaling-only outage).
+// On the next iteration canFastReconnect enforces the SFU's fast-reconnect
+// deadline and media health, escalating to REJOIN as soon as either expires.
+func isFastReconnectTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sigErr *signal.Error
+	if errors.As(err, &sigErr) {
+		return false
+	}
+	var coordErr *coordinator.Error
+	if errors.As(err, &coordErr) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 // consumesRejoinBudget reports whether a strategy is expensive enough to be
