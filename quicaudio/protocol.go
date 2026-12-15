@@ -13,16 +13,14 @@ import (
 	"github.com/quic-go/quic-go/quicvarint"
 )
 
-// Wire constants matching the QuicAudio protocol specification and video-sfu.
+// Wire constants matching the QuicAudio protocol specification and SFU implementations.
 const (
 	ALPN               = "quic-audio/1"
-	MediaProfile       = "qa-rtp-sframe-opus/1"
-	QUICMapping        = "qa-rtp-datagram/1"
-	TCPMapping         = "rfc4571"
-	E2EEProfile        = "qa-sframe-mls/1"
+	PlainDevProfile    = "qa-plain-dev/0"
 	MinAudioRTP        = 13
 	MaxAudioRTP        = 1100
 	MaxControlJSON     = 16 * 1024
+	MaxQUICVarint      = (1 << 62) - 1
 	DefaultPayloadType = 96
 	REDPayloadType     = 63
 	FlowRTP            = 0
@@ -38,9 +36,6 @@ const (
 	StreamRetired  = 0x5102
 	StreamInvalid  = 0x5103
 	StreamOverload = 0x5104
-
-	AgentCancelName    = "QAC1"
-	AgentCancelSubtype = 0
 )
 
 var (
@@ -48,6 +43,7 @@ var (
 	ErrTruncated      = errors.New("truncated")
 	ErrInvalidPreface = errors.New("invalid stream preface")
 	ErrInvalidRecord  = errors.New("invalid stream RTP record")
+	ErrInvalidFlow    = errors.New("flow ID exceeds QUIC varint maximum")
 )
 
 // StreamPreface is the 16-byte header at the start of a unidirectional QUIC RTP stream.
@@ -88,10 +84,13 @@ func IsRTCP(p []byte) bool {
 	return len(p) >= 2 && p[1] >= 192 && p[1] <= 223
 }
 
-// ValidStreamRTP checks RTP v2 header, CSRC list, extension, padding, non-RTCP,
-// and non-empty payload for a stream-v1 RTP record.
-func ValidStreamRTP(pkt []byte) bool {
-	if len(pkt) < MinAudioRTP || len(pkt) > MaxAudioRTP {
+// ValidAudioRTP checks RTP v2 header, CSRC list, extension, padding, non-RTCP,
+// non-empty payload, and bounds [MinAudioRTP, maxLen].
+func ValidAudioRTP(pkt []byte, maxLen int) bool {
+	if maxLen <= 0 || maxLen > MaxAudioRTP {
+		maxLen = MaxAudioRTP
+	}
+	if len(pkt) < MinAudioRTP || len(pkt) > maxLen {
 		return false
 	}
 	if IsRTCP(pkt) || pkt[0]>>6 != 2 {
@@ -121,9 +120,19 @@ func ValidStreamRTP(pkt []byte) bool {
 	return off < end
 }
 
-// AppendFlowDatagram builds `varint flow_id | packet`.
-func AppendFlowDatagram(dst []byte, flow uint64, pkt []byte) []byte {
-	return append(quicvarint.Append(dst, flow), pkt...)
+// ValidStreamRTP checks RTP v2 structure and bounds [MinAudioRTP, MaxAudioRTP]
+// for a stream-v1 RTP record.
+func ValidStreamRTP(pkt []byte) bool {
+	return ValidAudioRTP(pkt, MaxAudioRTP)
+}
+
+// AppendFlowDatagram builds `varint flow_id | packet`, returning ErrInvalidFlow if
+// flow exceeds MaxQUICVarint (2^62 - 1).
+func AppendFlowDatagram(dst []byte, flow uint64, pkt []byte) ([]byte, error) {
+	if flow > MaxQUICVarint {
+		return dst, ErrInvalidFlow
+	}
+	return append(quicvarint.Append(dst, flow), pkt...), nil
 }
 
 // ParseFlowDatagram splits a QUIC DATAGRAM into flow ID and packet.
@@ -176,9 +185,9 @@ func AppendRFC4571(dst, pkt []byte) ([]byte, error) {
 	return append(dst, pkt...), nil
 }
 
-// ReadRFC4571 reads the next non-null RFC 4571 frame, enforcing max before allocation.
-// It preserves underlying stream reset errors rather than masking them as ErrUnexpectedEOF.
-func ReadRFC4571(r io.Reader, maxLen int) ([]byte, error) {
+// readRFC4571Range reads the next non-null RFC 4571 frame with length in [minLen, maxLen],
+// enforcing bounds before allocation and preserving underlying stream reset errors.
+func readRFC4571Range(r io.Reader, minLen, maxLen int, outOfRangeErr error) ([]byte, error) {
 	for {
 		var l [2]byte
 		if _, err := io.ReadFull(r, l[:]); err != nil {
@@ -188,8 +197,8 @@ func ReadRFC4571(r io.Reader, maxLen int) ([]byte, error) {
 		if n == 0 {
 			continue
 		}
-		if n > maxLen {
-			return nil, ErrTooLong
+		if n < minLen || n > maxLen {
+			return nil, outOfRangeErr
 		}
 		b := make([]byte, n)
 		if _, err := io.ReadFull(r, b); err != nil {
@@ -202,31 +211,17 @@ func ReadRFC4571(r io.Reader, maxLen int) ([]byte, error) {
 	}
 }
 
+// ReadRFC4571 reads the next non-null RFC 4571 frame, enforcing maxLen before allocation.
+// It preserves underlying stream reset errors rather than masking them as ErrUnexpectedEOF.
+func ReadRFC4571(r io.Reader, maxLen int) ([]byte, error) {
+	return readRFC4571Range(r, 1, maxLen, ErrTooLong)
+}
+
 // ReadStreamRecord reads the next non-null RFC 4571 RTP record from a stream-v1
 // unidirectional stream, rejecting lengths below MinAudioRTP or above MaxAudioRTP
 // before allocation and preserving stream reset errors.
 func ReadStreamRecord(r io.Reader) ([]byte, error) {
-	for {
-		var l [2]byte
-		if _, err := io.ReadFull(r, l[:]); err != nil {
-			return nil, err
-		}
-		n := int(binary.BigEndian.Uint16(l[:]))
-		if n == 0 {
-			continue
-		}
-		if n < MinAudioRTP || n > MaxAudioRTP {
-			return nil, ErrInvalidRecord
-		}
-		b := make([]byte, n)
-		if _, err := io.ReadFull(r, b); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil, io.ErrUnexpectedEOF
-			}
-			return nil, err
-		}
-		return b, nil
-	}
+	return readRFC4571Range(r, MinAudioRTP, MaxAudioRTP, ErrInvalidRecord)
 }
 
 // Envelope is the JSON control envelope.

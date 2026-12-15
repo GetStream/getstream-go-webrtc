@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -172,10 +173,6 @@ func TestClientStreamDuplex(t *testing.T) {
 		pubSourceEpoch uint32 = 3
 		pubSSRC        uint32 = 0x11223344
 
-		extraTrackID     uint32 = 9
-		extraSourceEpoch uint32 = 1
-		extraSSRC        uint32 = 0x55667788
-
 		subTrackID     uint32 = 42
 		subSourceEpoch uint32 = 7
 		subSSRC        uint32 = 0xaabbccdd
@@ -185,7 +182,7 @@ func TestClientStreamDuplex(t *testing.T) {
 		preface quicaudio.StreamPreface
 		pkts    [][]byte
 	}
-	srvUniCh := make(chan receivedUni, 2)
+	srvUniCh := make(chan receivedUni, 1)
 	srvCloseCh := make(chan quicaudio.Close, 1)
 	srvPongCh := make(chan quicaudio.Nonce, 1)
 
@@ -259,28 +256,26 @@ func TestClientStreamDuplex(t *testing.T) {
 		// Exercise server->client PING and expect PONG.
 		sendServerControl(t, ctl, "PING", "ping-1", quicaudio.Nonce{Nonce: "n-42"})
 
-		// Accept two client uplink uni streams (primary + extra PublishTrack).
+		// Accept client uplink uni stream.
 		var uniWG sync.WaitGroup
-		for range 2 {
-			rs, err := conn.AcceptUniStream(ctx)
+		rs, err := conn.AcceptUniStream(ctx)
+		require.NoError(t, err)
+		uniWG.Add(1)
+		go func(rs *quic.ReceiveStream) {
+			defer uniWG.Done()
+			pref, err := quicaudio.ReadStreamPreface(rs)
 			require.NoError(t, err)
-			uniWG.Add(1)
-			go func(rs *quic.ReceiveStream) {
-				defer uniWG.Done()
-				pref, err := quicaudio.ReadStreamPreface(rs)
-				require.NoError(t, err)
-				var pkts [][]byte
-				for {
-					pkt, err := quicaudio.ReadStreamRecord(rs)
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					require.NoError(t, err)
-					pkts = append(pkts, pkt)
+			var pkts [][]byte
+			for {
+				pkt, err := quicaudio.ReadStreamRecord(rs)
+				if errors.Is(err, io.EOF) {
+					break
 				}
-				srvUniCh <- receivedUni{preface: pref, pkts: pkts}
-			}(rs)
-		}
+				require.NoError(t, err)
+				pkts = append(pkts, pkt)
+			}
+			srvUniCh <- receivedUni{preface: pref, pkts: pkts}
+		}(rs)
 
 		// Read control messages until CLOSE.
 		for {
@@ -308,12 +303,13 @@ func TestClientStreamDuplex(t *testing.T) {
 
 	trackCh := make(chan *quicaudio.RemoteTrack, 1)
 	client, err := quicaudio.Dial(ctx, quicaudio.Config{
-		Addr:      ln.Addr().String(),
-		Token:     "tok-1",
-		Room:      "room-1",
-		TLSConfig: tlsPair.client,
-		Publish:   true,
-		SSRC:      pubSSRC,
+		Addr:              ln.Addr().String(),
+		Token:             "tok-1",
+		Room:              "room-1",
+		TLSConfig:         tlsPair.client,
+		Publish:           true,
+		SSRC:              pubSSRC,
+		AllowPlaintextDev: true,
 		OnTrack: func(rt *quicaudio.RemoteTrack) {
 			trackCh <- rt
 		},
@@ -333,19 +329,18 @@ func TestClientStreamDuplex(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("down-2"), p2[12:])
 
-	// Publish on primary track via WriteOpus and on a second LocalTrack via PublishTrack.
+	// Publish on primary track via WriteOpus; second publication must be rejected.
 	require.NoError(t, client.WriteOpus([]byte("up-1"), 960, true))
 	require.NoError(t, client.WriteOpus([]byte("up-2"), 960, false))
 
-	extra := client.PublishTrack(quicaudio.TrackInfo{
-		TrackID:     extraTrackID,
-		SourceEpoch: extraSourceEpoch,
-		SSRC:        extraSSRC,
+	_, err = client.PublishTrack(quicaudio.TrackInfo{
+		TrackID:     9,
+		SourceEpoch: 1,
+		SSRC:        0x55667788,
 		PayloadType: quicaudio.DefaultPayloadType,
 		Codec:       "opus",
 	})
-	require.NoError(t, extra.WriteOpus([]byte("extra-1"), 960, true))
-	require.NoError(t, extra.Close())
+	require.ErrorIs(t, err, quicaudio.ErrMultiplePublications)
 
 	// Verify server received PONG.
 	select {
@@ -357,17 +352,11 @@ func TestClientStreamDuplex(t *testing.T) {
 
 	require.NoError(t, client.Close())
 
-	// Verify server received CLOSE ("leave") and both uplink streams with exact prefaces and payloads.
+	// Verify server received CLOSE ("leave") and uplink stream with exact preface and payloads.
 	cl := <-srvCloseCh
 	require.Equal(t, "leave", cl.Reason)
 
-	got := make(map[uint32]receivedUni, 2)
-	for range 2 {
-		u := <-srvUniCh
-		got[u.preface.TrackID] = u
-	}
-
-	primary := got[pubTrackID]
+	primary := <-srvUniCh
 	require.Equal(t, quicaudio.StreamPreface{TrackID: pubTrackID, SourceEpoch: pubSourceEpoch, SpeechEpoch: 0}, primary.preface)
 	require.Len(t, primary.pkts, 2)
 	require.Equal(t, []byte("up-1"), primary.pkts[0][12:])
@@ -375,11 +364,6 @@ func TestClientStreamDuplex(t *testing.T) {
 	require.Equal(t, pubSSRC, binary.BigEndian.Uint32(primary.pkts[0][8:12]))
 	require.Equal(t, uint8(0x80|quicaudio.DefaultPayloadType), primary.pkts[0][1])
 	require.Equal(t, uint8(quicaudio.DefaultPayloadType), primary.pkts[1][1])
-
-	secondary := got[extraTrackID]
-	require.Equal(t, quicaudio.StreamPreface{TrackID: extraTrackID, SourceEpoch: extraSourceEpoch, SpeechEpoch: 0}, secondary.preface)
-	require.Len(t, secondary.pkts, 1)
-	require.Equal(t, []byte("extra-1"), secondary.pkts[0][12:])
 
 	srvWG.Wait()
 }
@@ -455,20 +439,23 @@ func TestClientStreamDeclinedFallsBackToDatagram(t *testing.T) {
 
 		// Send downlink datagram to client.
 		dlPkt := makeRTP(quicaudio.DefaultPayloadType, 10, 4800, subSSRC, []byte("dg-down"))
-		require.NoError(t, conn.SendDatagram(quicaudio.AppendFlowDatagram(nil, quicaudio.FlowRTP, dlPkt)))
+		dgram, err := quicaudio.AppendFlowDatagram(nil, quicaudio.FlowRTP, dlPkt)
+		require.NoError(t, err)
+		require.NoError(t, conn.SendDatagram(dgram))
 
 		<-conn.Context().Done()
 	}()
 
 	trackCh := make(chan *quicaudio.RemoteTrack, 1)
 	client, err := quicaudio.Dial(ctx, quicaudio.Config{
-		Addr:      ln.Addr().String(),
-		Token:     "tok-dg",
-		Room:      "room-dg",
-		TLSConfig: tlsPair.client,
-		Publish:   true,
-		SSRC:      pubSSRC,
-		RTPMode:   quicaudio.RTPModeStream,
+		Addr:              ln.Addr().String(),
+		Token:             "tok-dg",
+		Room:              "room-dg",
+		TLSConfig:         tlsPair.client,
+		Publish:           true,
+		SSRC:              pubSSRC,
+		RTPMode:           quicaudio.RTPModeStream,
+		AllowPlaintextDev: true,
 		OnTrack: func(rt *quicaudio.RemoteTrack) {
 			trackCh <- rt
 		},
@@ -601,10 +588,11 @@ func TestClientMediaCancelAndEpochRotation(t *testing.T) {
 	trackCh := make(chan *quicaudio.RemoteTrack, 1)
 	cancelCbCh := make(chan quicaudio.MediaCancel, 2)
 	client, err := quicaudio.Dial(ctx, quicaudio.Config{
-		Addr:      ln.Addr().String(),
-		Token:     "tok-c",
-		Room:      "room-c",
-		TLSConfig: tlsPair.client,
+		Addr:              ln.Addr().String(),
+		Token:             "tok-c",
+		Room:              "room-c",
+		TLSConfig:         tlsPair.client,
+		AllowPlaintextDev: true,
 		OnTrack: func(rt *quicaudio.RemoteTrack) {
 			trackCh <- rt
 		},
@@ -779,12 +767,13 @@ func TestClientReconnectWithGrant(t *testing.T) {
 
 	trackCh := make(chan *quicaudio.RemoteTrack, 1)
 	client, err := quicaudio.Dial(ctx, quicaudio.Config{
-		Addr:      ln.Addr().String(),
-		Token:     "tok-r",
-		Room:      "room-r",
-		TLSConfig: tlsPair.client,
-		Publish:   true,
-		SSRC:      pubSSRC,
+		Addr:              ln.Addr().String(),
+		Token:             "tok-r",
+		Room:              "room-r",
+		TLSConfig:         tlsPair.client,
+		Publish:           true,
+		SSRC:              pubSSRC,
+		AllowPlaintextDev: true,
 		OnTrack: func(rt *quicaudio.RemoteTrack) {
 			trackCh <- rt
 		},
@@ -897,10 +886,11 @@ func TestClientRejectsBadPrefaceAndOversizeRecord(t *testing.T) {
 	}()
 
 	client, err := quicaudio.Dial(ctx, quicaudio.Config{
-		Addr:      ln.Addr().String(),
-		Token:     "tok-bad",
-		Room:      "room-bad",
-		TLSConfig: tlsPair.client,
+		Addr:              ln.Addr().String(),
+		Token:             "tok-bad",
+		Room:              "room-bad",
+		TLSConfig:         tlsPair.client,
+		AllowPlaintextDev: true,
 	})
 	require.NoError(t, err)
 
@@ -1099,21 +1089,24 @@ func TestClientHybridMode(t *testing.T) {
 
 		// Send downlink RTP over QUIC datagram.
 		dlPkt := makeRTP(quicaudio.DefaultPayloadType, 7, 6720, subSSRC, []byte("hybrid-down-dg"))
-		require.NoError(t, conn.SendDatagram(quicaudio.AppendFlowDatagram(nil, quicaudio.FlowRTP, dlPkt)))
+		dgram, err := quicaudio.AppendFlowDatagram(nil, quicaudio.FlowRTP, dlPkt)
+		require.NoError(t, err)
+		require.NoError(t, conn.SendDatagram(dgram))
 
 		<-conn.Context().Done()
 	}()
 
 	trackCh := make(chan *quicaudio.RemoteTrack, 1)
 	client, err := quicaudio.Dial(ctx, quicaudio.Config{
-		Addr:            ln.Addr().String(),
-		Token:           "tok-hyb",
-		Room:            "room-hyb",
-		TLSConfig:       tlsPair.client,
-		Publish:         true,
-		SSRC:            pubSSRC,
-		UplinkRTPMode:   quicaudio.RTPModeStream,
-		DownlinkRTPMode: quicaudio.RTPModeDatagram,
+		Addr:              ln.Addr().String(),
+		Token:             "tok-hyb",
+		Room:              "room-hyb",
+		TLSConfig:         tlsPair.client,
+		Publish:           true,
+		SSRC:              pubSSRC,
+		UplinkRTPMode:     quicaudio.RTPModeStream,
+		DownlinkRTPMode:   quicaudio.RTPModeDatagram,
+		AllowPlaintextDev: true,
 		OnTrack: func(rt *quicaudio.RemoteTrack) {
 			trackCh <- rt
 		},
@@ -1138,4 +1131,916 @@ func TestClientHybridMode(t *testing.T) {
 
 	require.NoError(t, client.Close())
 	srvWG.Wait()
+}
+
+// P0 #1: Profile negotiation & validation.
+func TestClientProfileNegotiationAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("default_does_not_offer_plaintext_and_rejects_unoffered_tracks", func(t *testing.T) {
+		t.Parallel()
+		tlsPair := newLoopbackTLS(t)
+		ln := listenLoopbackQUIC(t, tlsPair.server)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseWithError(0, "done") }()
+			ctl, err := conn.AcceptStream(ctx)
+			require.NoError(t, err)
+
+			env := readServerControl(t, ctl)
+			require.Equal(t, "MEDIA_JOIN", env.Type)
+			var join quicaudio.Join
+			require.NoError(t, json.Unmarshal(env.Body, &join))
+			require.Empty(t, join.Capabilities.E2EEProfiles)
+
+			sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+				SessionID:            "sess-p1",
+				MediaSessionID:       "msess-p1",
+				Grant:                "grant-p1",
+				EndpointGeneration:   "1",
+				AttachmentID:         "att-p1",
+				AttachmentGeneration: "1",
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+
+			// Send an unoffered plaintext track and an empty-profile track; both must be rejected.
+			sendServerControl(t, ctl, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     1,
+				SourceEpoch: 1,
+				SSRC:        0x1001,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+				E2EEProfile: quicaudio.PlainDevProfile,
+			})
+			sendServerControl(t, ctl, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     2,
+				SourceEpoch: 1,
+				SSRC:        0x1002,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+			})
+			// Send a PING so we can synchronize after both TRACK_CONFIGs are processed.
+			sendServerControl(t, ctl, "PING", "sync", quicaudio.Nonce{Nonce: "sync"})
+			<-conn.Context().Done()
+		}()
+
+		onTrackCalled := make(chan uint32, 4)
+		client, err := quicaudio.Dial(ctx, quicaudio.Config{
+			Addr:      ln.Addr().String(),
+			Token:     "tok-p1",
+			Room:      "room-p1",
+			TLSConfig: tlsPair.client,
+			OnTrack: func(rt *quicaudio.RemoteTrack) {
+				onTrackCalled <- rt.TrackConfig().TrackID
+			},
+		})
+		require.NoError(t, err)
+		defer func() { _ = client.Close() }()
+
+		// Wait briefly for control processing; neither track may be exposed.
+		select {
+		case tid := <-onTrackCalled:
+			t.Fatalf("unexpected OnTrack(%d) for unoffered plaintext profile", tid)
+		case <-time.After(150 * time.Millisecond):
+		}
+		_, ok1 := client.Track(1)
+		_, ok2 := client.Track(2)
+		require.False(t, ok1)
+		require.False(t, ok2)
+
+		require.NoError(t, client.Close())
+		srvWG.Wait()
+	})
+
+	t.Run("explicit_dev_plaintext_advertised_on_join_and_hello", func(t *testing.T) {
+		t.Parallel()
+		tlsPair := newLoopbackTLS(t)
+		ln := listenLoopbackQUIC(t, tlsPair.server)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			conn1, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			ctl1, err := conn1.AcceptStream(ctx)
+			require.NoError(t, err)
+			env1 := readServerControl(t, ctl1)
+			var join quicaudio.Join
+			require.NoError(t, json.Unmarshal(env1.Body, &join))
+			require.Equal(t, []string{quicaudio.PlainDevProfile}, join.Capabilities.E2EEProfiles)
+
+			sendServerControl(t, ctl1, "MEDIA_JOINED", env1.RequestID, quicaudio.Joined{
+				SessionID:            "sess-p2",
+				MediaSessionID:       "msess-p2",
+				Grant:                "grant-p2",
+				EndpointGeneration:   "1",
+				AttachmentID:         "att-1",
+				AttachmentGeneration: "1",
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+
+			// Unoffered E2EE profile must be rejected; PlainDevProfile must be accepted.
+			sendServerControl(t, ctl1, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     10,
+				SourceEpoch: 1,
+				SSRC:        0x2010,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+				E2EEProfile: "qa-sframe-mls/1",
+			})
+			sendServerControl(t, ctl1, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     11,
+				SourceEpoch: 1,
+				SSRC:        0x2011,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+				E2EEProfile: quicaudio.PlainDevProfile,
+			})
+
+			// Accept reconnect and assert HELLO also advertises PlainDevProfile.
+			conn2, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn2.CloseWithError(0, "done") }()
+			ctl2, err := conn2.AcceptStream(ctx)
+			require.NoError(t, err)
+			env2 := readServerControl(t, ctl2)
+			require.Equal(t, "MEDIA_HELLO", env2.Type)
+			var hello quicaudio.Hello
+			require.NoError(t, json.Unmarshal(env2.Body, &hello))
+			require.Equal(t, []string{quicaudio.PlainDevProfile}, hello.Capabilities.E2EEProfiles)
+
+			sendServerControl(t, ctl2, "MEDIA_READY", env2.RequestID, quicaudio.Ready{
+				AttachmentID:         "att-2",
+				AttachmentGeneration: hello.AttachmentGeneration,
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+			<-conn2.Context().Done()
+			_ = conn1.CloseWithError(0, "done")
+		}()
+
+		trackCh := make(chan uint32, 4)
+		client, err := quicaudio.Dial(ctx, quicaudio.Config{
+			Addr:              ln.Addr().String(),
+			Token:             "tok-p2",
+			Room:              "room-p2",
+			TLSConfig:         tlsPair.client,
+			AllowPlaintextDev: true,
+			OnTrack: func(rt *quicaudio.RemoteTrack) {
+				trackCh <- rt.TrackConfig().TrackID
+			},
+		})
+		require.NoError(t, err)
+		defer func() { _ = client.Close() }()
+
+		require.Equal(t, uint32(11), <-trackCh)
+		_, ok10 := client.Track(10)
+		require.False(t, ok10)
+
+		require.NoError(t, client.Reconnect(ctx))
+		require.NoError(t, client.Close())
+		srvWG.Wait()
+	})
+}
+
+// P0 #2: Reentrant Close() and Reconnect() from inside OnTrack must never deadlock.
+func TestClientReentrantCloseAndReconnectFromOnTrack(t *testing.T) {
+	t.Parallel()
+
+	t.Run("close_from_OnTrack", func(t *testing.T) {
+		t.Parallel()
+		tlsPair := newLoopbackTLS(t)
+		ln := listenLoopbackQUIC(t, tlsPair.server)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseWithError(0, "done") }()
+			ctl, err := conn.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			env := readServerControl(t, ctl)
+			sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+				SessionID:            "sess-re",
+				MediaSessionID:       "msess-re",
+				Grant:                "grant-re",
+				EndpointGeneration:   "1",
+				AttachmentID:         "att-re",
+				AttachmentGeneration: "1",
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+			sendServerControl(t, ctl, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     1,
+				SourceEpoch: 1,
+				SSRC:        0x3001,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+				E2EEProfile: quicaudio.PlainDevProfile,
+			})
+			<-conn.Context().Done()
+		}()
+
+		var clientMu sync.Mutex
+		var client *quicaudio.Client
+		closedDone := make(chan error, 1)
+
+		c, err := quicaudio.Dial(ctx, quicaudio.Config{
+			Addr:              ln.Addr().String(),
+			Token:             "tok-re",
+			Room:              "room-re",
+			TLSConfig:         tlsPair.client,
+			AllowPlaintextDev: true,
+			OnTrack: func(_ *quicaudio.RemoteTrack) {
+				clientMu.Lock()
+				cl := client
+				clientMu.Unlock()
+				closedDone <- cl.Close()
+			},
+		})
+		require.NoError(t, err)
+		clientMu.Lock()
+		client = c
+		clientMu.Unlock()
+
+		select {
+		case err := <-closedDone:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock: Close() from OnTrack did not return")
+		}
+		<-c.Done()
+		srvWG.Wait()
+	})
+
+	t.Run("reconnect_from_OnTrack", func(t *testing.T) {
+		t.Parallel()
+		tlsPair := newLoopbackTLS(t)
+		ln := listenLoopbackQUIC(t, tlsPair.server)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			conn1, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			ctl1, err := conn1.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			env1 := readServerControl(t, ctl1)
+			sendServerControl(t, ctl1, "MEDIA_JOINED", env1.RequestID, quicaudio.Joined{
+				SessionID:            "sess-re2",
+				MediaSessionID:       "msess-re2",
+				Grant:                "grant-re2",
+				EndpointGeneration:   "1",
+				AttachmentID:         "att-1",
+				AttachmentGeneration: "1",
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+			sendServerControl(t, ctl1, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     1,
+				SourceEpoch: 1,
+				SSRC:        0x3002,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+				E2EEProfile: quicaudio.PlainDevProfile,
+			})
+
+			conn2, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn2.CloseWithError(0, "done") }()
+			ctl2, err := conn2.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			env2 := readServerControl(t, ctl2)
+			var hello quicaudio.Hello
+			require.NoError(t, json.Unmarshal(env2.Body, &hello))
+			sendServerControl(t, ctl2, "MEDIA_READY", env2.RequestID, quicaudio.Ready{
+				AttachmentID:         "att-2",
+				AttachmentGeneration: hello.AttachmentGeneration,
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+			<-conn2.Context().Done()
+			_ = conn1.CloseWithError(0, "done")
+		}()
+
+		var clientMu sync.Mutex
+		var client *quicaudio.Client
+		reconnected := make(chan error, 1)
+
+		c, err := quicaudio.Dial(ctx, quicaudio.Config{
+			Addr:              ln.Addr().String(),
+			Token:             "tok-re2",
+			Room:              "room-re2",
+			TLSConfig:         tlsPair.client,
+			AllowPlaintextDev: true,
+			OnTrack: func(_ *quicaudio.RemoteTrack) {
+				clientMu.Lock()
+				cl := client
+				clientMu.Unlock()
+				reconnected <- cl.Reconnect(ctx)
+			},
+		})
+		require.NoError(t, err)
+		clientMu.Lock()
+		client = c
+		clientMu.Unlock()
+
+		select {
+		case err := <-reconnected:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("deadlock: Reconnect() from OnTrack did not return")
+		}
+		require.NoError(t, c.Close())
+		srvWG.Wait()
+	})
+}
+
+// P0 #3a: Close() racing with MEDIA_CANCEL must never double-close epochCh.
+func TestClientCloseRacingMediaCancelNoPanic(t *testing.T) {
+	t.Parallel()
+
+	tlsPair := newLoopbackTLS(t)
+
+	for i := range 10 {
+		ln := listenLoopbackQUIC(t, tlsPair.server)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			conn, err := ln.Accept(ctx)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.CloseWithError(0, "done") }()
+			ctl, err := conn.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			env := readServerControl(t, ctl)
+			sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+				SessionID:            "sess-rc",
+				MediaSessionID:       "msess-rc",
+				Grant:                "grant-rc",
+				EndpointGeneration:   "1",
+				AttachmentID:         "att-rc",
+				AttachmentGeneration: "1",
+				Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+				MaxAudioMessage:      quicaudio.MaxAudioRTP,
+				LivenessIntervalMs:   10000,
+				RTPMode:              quicaudio.RTPModeStream,
+			})
+			sendServerControl(t, ctl, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+				State:       "active",
+				TrackID:     1,
+				SourceEpoch: 1,
+				SSRC:        0x4001,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+				E2EEProfile: quicaudio.PlainDevProfile,
+			})
+			// Flood MEDIA_CANCEL messages while client closes concurrently.
+			for ep := uint32(1); ep <= 20; ep++ {
+				js, err := quicaudio.MarshalControl(quicaudio.TypeMediaCancel, "", quicaudio.MediaCancel{
+					TrackID:     1,
+					SourceEpoch: 1,
+					SpeechEpoch: ep,
+				})
+				if err != nil {
+					return
+				}
+				rec, err := quicaudio.AppendControlRecord(nil, js)
+				if err != nil {
+					return
+				}
+				if _, err := ctl.Write(rec); err != nil {
+					return
+				}
+			}
+			<-conn.Context().Done()
+		}()
+
+		trackReady := make(chan struct{}, 1)
+		client, err := quicaudio.Dial(ctx, quicaudio.Config{
+			Addr:              ln.Addr().String(),
+			Token:             "tok-rc",
+			Room:              "room-rc",
+			TLSConfig:         tlsPair.client,
+			AllowPlaintextDev: true,
+			OnTrack: func(_ *quicaudio.RemoteTrack) {
+				select {
+				case trackReady <- struct{}{}:
+				default:
+				}
+			},
+		})
+		require.NoError(t, err, "iter %d", i)
+		<-trackReady
+		require.NoError(t, client.Close())
+		srvWG.Wait()
+		_ = ln.Close()
+		cancel()
+	}
+}
+
+// P0 #3b: Invalid flow IDs (>= 1<<62 or equal) and bad media limits must fail cleanly without panic.
+func TestClientRejectsInvalidFlowIDAndVarintHelper(t *testing.T) {
+	t.Parallel()
+
+	_, err := quicaudio.AppendFlowDatagram(nil, 1<<62, []byte("abc"))
+	require.ErrorIs(t, err, quicaudio.ErrInvalidFlow)
+
+	cases := []struct {
+		name  string
+		flows *quicaudio.Flows
+		max   uint32
+	}{
+		{name: "rtp_flow_overflow", flows: &quicaudio.Flows{RTP: 1 << 62, RTCP: 1}, max: quicaudio.MaxAudioRTP},
+		{name: "rtcp_flow_overflow", flows: &quicaudio.Flows{RTP: 0, RTCP: 1 << 62}, max: quicaudio.MaxAudioRTP},
+		{name: "duplicate_flows", flows: &quicaudio.Flows{RTP: 5, RTCP: 5}, max: quicaudio.MaxAudioRTP},
+		{name: "max_audio_too_small", flows: &quicaudio.Flows{RTP: 0, RTCP: 1}, max: quicaudio.MinAudioRTP - 1},
+		{name: "max_audio_too_large", flows: &quicaudio.Flows{RTP: 0, RTCP: 1}, max: quicaudio.MaxAudioRTP + 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tlsPair := newLoopbackTLS(t)
+			ln := listenLoopbackQUIC(t, tlsPair.server)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var srvWG sync.WaitGroup
+			srvWG.Add(1)
+			go func() {
+				defer srvWG.Done()
+				conn, err := ln.Accept(ctx)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseWithError(0, "done") }()
+				ctl, err := conn.AcceptStream(ctx)
+				if err != nil {
+					return
+				}
+				env := readServerControl(t, ctl)
+				sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+					SessionID:            "sess-fl",
+					MediaSessionID:       "msess-fl",
+					Grant:                "grant-fl",
+					EndpointGeneration:   "1",
+					AttachmentID:         "att-fl",
+					AttachmentGeneration: "1",
+					Flows:                tc.flows,
+					MaxAudioMessage:      tc.max,
+					LivenessIntervalMs:   10000,
+					RTPMode:              quicaudio.RTPModeDatagram,
+				})
+				<-conn.Context().Done()
+			}()
+
+			client, err := quicaudio.Dial(ctx, quicaudio.Config{
+				Addr:      ln.Addr().String(),
+				Token:     "tok-fl",
+				Room:      "room-fl",
+				TLSConfig: tlsPair.client,
+				RTPMode:   quicaudio.RTPModeDatagram,
+			})
+			require.Error(t, err)
+			require.Nil(t, client)
+			srvWG.Wait()
+		})
+	}
+}
+
+// P0 #4 + P1: Reconnect fresh authorization boundary, track: null, Done() across reconnect,
+// decimal u64 attempt_id, and echoed attachment_generation validation.
+func TestClientReconnectFreshAuthorizationBoundary(t *testing.T) {
+	t.Parallel()
+
+	tlsPair := newLoopbackTLS(t)
+	ln := listenLoopbackQUIC(t, tlsPair.server)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const (
+		pubSSRC uint32 = 0x51525354
+		subSSRC uint32 = 0x61626364
+	)
+
+	sendFreshConfig := make(chan struct{})
+	dropConn1 := make(chan struct{})
+
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+
+		// Conn 1: authorize publication + track 5.
+		conn1, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		ctl1, err := conn1.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		env1 := readServerControl(t, ctl1)
+		sendServerControl(t, ctl1, "MEDIA_JOINED", env1.RequestID, quicaudio.Joined{
+			SessionID:            "sess-b",
+			MediaSessionID:       "msess-b",
+			Grant:                "grant-b",
+			EndpointGeneration:   "1",
+			AttachmentID:         "att-1",
+			AttachmentGeneration: "1",
+			Track: &quicaudio.TrackInfo{
+				TrackID:     0,
+				SourceEpoch: 1,
+				SSRC:        pubSSRC,
+				PayloadType: quicaudio.DefaultPayloadType,
+				Codec:       "opus",
+			},
+			Flows:              &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+			MaxAudioMessage:    quicaudio.MaxAudioRTP,
+			LivenessIntervalMs: 10000,
+			RTPMode:            quicaudio.RTPModeStream,
+		})
+		sendServerControl(t, ctl1, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+			State:       "active",
+			TrackID:     5,
+			SourceEpoch: 1,
+			SSRC:        subSSRC,
+			PayloadType: quicaudio.DefaultPayloadType,
+			Codec:       "opus",
+			E2EEProfile: quicaudio.PlainDevProfile,
+		})
+
+		<-dropConn1
+		_ = conn1.CloseWithError(0, "dropped")
+
+		// Conn 2: verify decimal u64 attempt_id, reply with Track: nil, send uni stream
+		// BEFORE fresh TRACK_CONFIG so client must park it until fresh TRACK_CONFIG arrives.
+		conn2, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn2.CloseWithError(0, "done") }()
+		ctl2, err := conn2.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		env2 := readServerControl(t, ctl2)
+		require.Equal(t, "MEDIA_HELLO", env2.Type)
+		var hello quicaudio.Hello
+		require.NoError(t, json.Unmarshal(env2.Body, &hello))
+		parsedAttempt, parseErr := strconv.ParseUint(hello.AttemptID, 10, 64)
+		require.NoError(t, parseErr, "attempt_id must be decimal u64, got %q", hello.AttemptID)
+		require.Greater(t, parsedAttempt, uint64(0))
+
+		sendServerControl(t, ctl2, "MEDIA_READY", env2.RequestID, quicaudio.Ready{
+			AttachmentID:         "att-2",
+			AttachmentGeneration: hello.AttachmentGeneration,
+			Track:                nil, // revoke publication
+			Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+			MaxAudioMessage:      quicaudio.MaxAudioRTP,
+			LivenessIntervalMs:   10000,
+			RTPMode:              quicaudio.RTPModeStream,
+		})
+
+		// Open uni stream for track 5 BEFORE sending fresh TRACK_CONFIG.
+		dl := openDownlinkStream(t, ctx, conn2, quicaudio.StreamPreface{
+			TrackID: 5, SourceEpoch: 1, SpeechEpoch: 0,
+		})
+		writeStreamRTP(t, dl, makeRTP(quicaudio.DefaultPayloadType, 1, 960, subSSRC, []byte("parked-until-config")))
+		require.NoError(t, dl.Close())
+
+		<-sendFreshConfig
+		sendServerControl(t, ctl2, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+			State:       "active",
+			TrackID:     5,
+			SourceEpoch: 1,
+			SSRC:        subSSRC,
+			PayloadType: quicaudio.DefaultPayloadType,
+			Codec:       "opus",
+			E2EEProfile: quicaudio.PlainDevProfile,
+		})
+		<-conn2.Context().Done()
+	}()
+
+	trackCh := make(chan *quicaudio.RemoteTrack, 2)
+	client, err := quicaudio.Dial(ctx, quicaudio.Config{
+		Addr:              ln.Addr().String(),
+		Token:             "tok-b",
+		Room:              "room-b",
+		TLSConfig:         tlsPair.client,
+		Publish:           true,
+		SSRC:              pubSSRC,
+		AllowPlaintextDev: true,
+		OnTrack: func(rt *quicaudio.RemoteTrack) {
+			trackCh <- rt
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+
+	rt1 := <-trackCh
+	require.NotNil(t, client.OwnTrack())
+	att1Done := client.AttachmentDone()
+
+	// Drop connection 1: AttachmentDone closes, old track unblocks with EOF,
+	// but Client.Done() must remain open!
+	close(dropConn1)
+	select {
+	case <-att1Done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("AttachmentDone() did not close after drop")
+	}
+	_, err = rt1.ReadRTP(ctx)
+	require.ErrorIs(t, err, io.EOF)
+	select {
+	case <-client.Done():
+		t.Fatal("Client.Done() must not close on transport drop before Close()")
+	default:
+	}
+
+	// Reconnect: server returns track: null.
+	require.NoError(t, client.Reconnect(ctx))
+	require.Nil(t, client.OwnTrack())
+	require.Nil(t, client.LocalTrack())
+	require.Error(t, client.WriteOpus([]byte("nope"), 960, false))
+
+	// Client.Done() and new AttachmentDone() must both be open.
+	select {
+	case <-client.Done():
+		t.Fatal("Client.Done() must remain open after Reconnect()")
+	case <-client.AttachmentDone():
+		t.Fatal("new AttachmentDone() must be open after Reconnect()")
+	default:
+	}
+
+	// Old track 5 authorization must be cleared: no track yet until fresh TRACK_CONFIG arrives.
+	_, ok := client.Track(5)
+	require.False(t, ok)
+
+	// Now allow server to send fresh TRACK_CONFIG; parked stream unparks and delivers media.
+	close(sendFreshConfig)
+	rt2 := <-trackCh
+	pkt, err := rt2.ReadRTP(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []byte("parked-until-config"), pkt[12:])
+
+	require.NoError(t, client.Close())
+	<-client.Done()
+	srvWG.Wait()
+}
+
+// P0 #5: Obsolete stream reset (0x5101) flushes queued speech immediately before delayed MEDIA_CANCEL
+// and prevents reopening the quarantined epoch.
+func TestClientObsoleteStreamResetFlushesBeforeControl(t *testing.T) {
+	t.Parallel()
+
+	tlsPair := newLoopbackTLS(t)
+	ln := listenLoopbackQUIC(t, tlsPair.server)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	const (
+		trackID     uint32 = 42
+		sourceEpoch uint32 = 7
+		subSSRC     uint32 = 0x99887766
+	)
+
+	firstRead := make(chan struct{})
+	resetSent := make(chan struct{})
+	reopenRejected := make(chan struct{})
+
+	var srvWG sync.WaitGroup
+	srvWG.Add(1)
+	go func() {
+		defer srvWG.Done()
+		conn, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseWithError(0, "done") }()
+		ctl, err := conn.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		env := readServerControl(t, ctl)
+		sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+			SessionID:            "sess-ob",
+			MediaSessionID:       "msess-ob",
+			Grant:                "grant-ob",
+			EndpointGeneration:   "1",
+			AttachmentID:         "att-ob",
+			AttachmentGeneration: "1",
+			Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+			MaxAudioMessage:      quicaudio.MaxAudioRTP,
+			LivenessIntervalMs:   10000,
+			RTPMode:              quicaudio.RTPModeStream,
+		})
+		sendServerControl(t, ctl, "TRACK_CONFIG", "", quicaudio.TrackConfig{
+			State:       "active",
+			TrackID:     trackID,
+			SourceEpoch: sourceEpoch,
+			SSRC:        subSSRC,
+			PayloadType: quicaudio.DefaultPayloadType,
+			Codec:       "opus",
+			E2EEProfile: quicaudio.PlainDevProfile,
+		})
+
+		st0 := openDownlinkStream(t, ctx, conn, quicaudio.StreamPreface{
+			TrackID: trackID, SourceEpoch: sourceEpoch, SpeechEpoch: 0,
+		})
+		writeStreamRTP(t, st0, makeRTP(quicaudio.DefaultPayloadType, 1, 960, subSSRC, []byte("pkt-0-1")))
+		writeStreamRTP(t, st0, makeRTP(quicaudio.DefaultPayloadType, 2, 1920, subSSRC, []byte("pkt-0-2-obsolete")))
+		writeStreamRTP(t, st0, makeRTP(quicaudio.DefaultPayloadType, 3, 2880, subSSRC, []byte("pkt-0-3-obsolete")))
+
+		// Wait until client has consumed pkt-0-1 (leaving 2 & 3 buffered), then reset with 0x5101
+		// BEFORE sending MEDIA_CANCEL.
+		<-firstRead
+		st0.CancelWrite(quic.StreamErrorCode(quicaudio.StreamObsolete))
+		close(resetSent)
+
+		// Attempt to reopen the same quarantined epoch 0 before MEDIA_CANCEL: must be rejected with 0x5101.
+		reopen := openDownlinkStream(t, ctx, conn, quicaudio.StreamPreface{
+			TrackID: trackID, SourceEpoch: sourceEpoch, SpeechEpoch: 0,
+		})
+		waitForStopSending(t, reopen, quic.StreamErrorCode(quicaudio.StreamObsolete))
+		close(reopenRejected)
+
+		// Delay MEDIA_CANCEL by 200ms, then authorize epoch 1 and send fresh audio.
+		time.Sleep(200 * time.Millisecond)
+		sendServerControl(t, ctl, quicaudio.TypeMediaCancel, "", quicaudio.MediaCancel{
+			TrackID: trackID, SourceEpoch: sourceEpoch, SpeechEpoch: 1,
+		})
+		st1 := openDownlinkStream(t, ctx, conn, quicaudio.StreamPreface{
+			TrackID: trackID, SourceEpoch: sourceEpoch, SpeechEpoch: 1,
+		})
+		writeStreamRTP(t, st1, makeRTP(quicaudio.DefaultPayloadType, 4, 3840, subSSRC, []byte("pkt-1-fresh")))
+		require.NoError(t, st1.Close())
+
+		<-conn.Context().Done()
+	}()
+
+	trackCh := make(chan *quicaudio.RemoteTrack, 1)
+	client, err := quicaudio.Dial(ctx, quicaudio.Config{
+		Addr:              ln.Addr().String(),
+		Token:             "tok-ob",
+		Room:              "room-ob",
+		TLSConfig:         tlsPair.client,
+		AllowPlaintextDev: true,
+		OnTrack: func(rt *quicaudio.RemoteTrack) {
+			trackCh <- rt
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+
+	rt := <-trackCh
+	p1, err := rt.ReadRTP(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []byte("pkt-0-1"), p1[12:])
+
+	close(firstRead)
+	<-resetSent
+	<-reopenRejected
+
+	// Next packet read MUST be pkt-1-fresh; obsolete packets 2 & 3 were flushed on 0x5101.
+	nextPkt, err := rt.ReadRTP(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []byte("pkt-1-fresh"), nextPkt[12:])
+
+	require.NoError(t, client.Close())
+	srvWG.Wait()
+}
+
+// P1: Reject unsolicited or malformed per-direction RTP mode replies.
+func TestClientRejectsUnsolicitedAndMalformedDirectionModes(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		reqUp   string
+		reqDown string
+		repMode string
+		repUp   string
+		repDown string
+	}{
+		{name: "unsolicited_downlink_stream", reqUp: quicaudio.RTPModeStream, reqDown: quicaudio.RTPModeDatagram, repUp: quicaudio.RTPModeStream, repDown: quicaudio.RTPModeStream},
+		{name: "unsolicited_uplink_stream", reqUp: quicaudio.RTPModeDatagram, reqDown: quicaudio.RTPModeStream, repUp: quicaudio.RTPModeStream, repDown: quicaudio.RTPModeStream},
+		{name: "unknown_uplink_mode", reqUp: quicaudio.RTPModeStream, reqDown: quicaudio.RTPModeStream, repUp: "bogus-v9", repDown: quicaudio.RTPModeStream},
+		{name: "unknown_downlink_mode", reqUp: quicaudio.RTPModeStream, reqDown: quicaudio.RTPModeStream, repUp: quicaudio.RTPModeStream, repDown: "bogus-v9"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tlsPair := newLoopbackTLS(t)
+			ln := listenLoopbackQUIC(t, tlsPair.server)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var srvWG sync.WaitGroup
+			srvWG.Add(1)
+			go func() {
+				defer srvWG.Done()
+				conn, err := ln.Accept(ctx)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.CloseWithError(0, "done") }()
+				ctl, err := conn.AcceptStream(ctx)
+				if err != nil {
+					return
+				}
+				env := readServerControl(t, ctl)
+				sendServerControl(t, ctl, "MEDIA_JOINED", env.RequestID, quicaudio.Joined{
+					SessionID:            "sess-m",
+					MediaSessionID:       "msess-m",
+					Grant:                "grant-m",
+					EndpointGeneration:   "1",
+					AttachmentID:         "att-m",
+					AttachmentGeneration: "1",
+					Flows:                &quicaudio.Flows{RTP: quicaudio.FlowRTP, RTCP: quicaudio.FlowRTCP},
+					MaxAudioMessage:      quicaudio.MaxAudioRTP,
+					LivenessIntervalMs:   10000,
+					RTPMode:              tc.repMode,
+					UplinkRTPMode:        tc.repUp,
+					DownlinkRTPMode:      tc.repDown,
+				})
+				<-conn.Context().Done()
+			}()
+
+			client, err := quicaudio.Dial(ctx, quicaudio.Config{
+				Addr:            ln.Addr().String(),
+				Token:           "tok-m",
+				Room:            "room-m",
+				TLSConfig:       tlsPair.client,
+				UplinkRTPMode:   tc.reqUp,
+				DownlinkRTPMode: tc.reqDown,
+			})
+			require.Error(t, err)
+			require.Nil(t, client)
+			srvWG.Wait()
+		})
+	}
 }

@@ -10,6 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -21,11 +24,22 @@ import (
 const (
 	maxConfigTracks       = 64
 	maxTrackQueuePackets  = 64
+	callbackQueueSize     = 256
 	streamPrefaceTimeout  = time.Second
 	streamProgressTimeout = time.Second
 	defaultHandshakeWait  = 10 * time.Second
 	defaultPingInterval   = 5 * time.Second
 	controlWriteTimeout   = 2 * time.Second
+)
+
+var (
+	// ErrMultiplePublications is returned when attempting to open a second local
+	// publication on a connection where the server authorizes at most one.
+	ErrMultiplePublications = errors.New("quicaudio: server authorizes at most one publication per attachment")
+	// ErrSpeechEpochExhausted is returned when a track's speech epoch reaches math.MaxUint32.
+	ErrSpeechEpochExhausted = errors.New("quicaudio: speech epoch exhausted; reconnect required")
+	// ErrAttachmentGenExhausted is returned when attachment_generation reaches math.MaxUint64.
+	ErrAttachmentGenExhausted = errors.New("quicaudio: attachment generation exhausted")
 )
 
 // Config configures a QuicAudio client connection.
@@ -55,6 +69,13 @@ type Config struct {
 	// subscription. When empty, falls back to RTPMode.
 	DownlinkRTPMode string
 
+	// E2EEProfiles lists the E2EE profiles to advertise in MEDIA_JOIN and MEDIA_HELLO.
+	// Incoming tracks whose e2ee_profile was not offered are rejected before exposure.
+	E2EEProfiles []string
+	// AllowPlaintextDev explicitly opts into development-only plaintext rooms
+	// (PlainDevProfile = "qa-plain-dev/0"). Never enable in production.
+	AllowPlaintextDev bool
+
 	// OnTrack is called when a remote audio track becomes active.
 	OnTrack func(*RemoteTrack)
 	// OnTrackRemoved is called when a remote audio track is removed.
@@ -74,21 +95,33 @@ func (e *ServerError) Error() string {
 	return fmt.Sprintf("quicaudio server error %s: %s", e.Code, e.Message)
 }
 
+type pushResult int
+
+const (
+	pushOK pushResult = iota
+	pushObsolete
+	pushOverload
+)
+
 // RemoteTrack receives ordered RTP packets for a single subscribed audio track.
 type RemoteTrack struct {
-	mu          sync.Mutex
-	cfg         TrackConfig
-	speechEpoch uint32
-	queue       [][]byte
-	notify      chan struct{}
-	space       chan struct{}
-	epochCh     chan struct{}
-	closedCh    chan struct{}
-	closed      bool
+	mu               sync.Mutex
+	attGen           uint64
+	cfg              TrackConfig
+	speechEpoch      uint32
+	quarantined      bool
+	quarantinedEpoch uint32
+	queue            [][]byte
+	notify           chan struct{}
+	space            chan struct{}
+	epochCh          chan struct{}
+	closedCh         chan struct{}
+	closed           bool
 }
 
-func newRemoteTrack(cfg TrackConfig) *RemoteTrack {
+func newRemoteTrack(attGen uint64, cfg TrackConfig) *RemoteTrack {
 	return &RemoteTrack{
+		attGen:   attGen,
 		cfg:      cfg,
 		notify:   make(chan struct{}, 1),
 		space:    make(chan struct{}, 1),
@@ -111,10 +144,33 @@ func (t *RemoteTrack) SpeechEpoch() uint32 {
 	return t.speechEpoch
 }
 
-func (t *RemoteTrack) state() (TrackConfig, uint32) {
+func (t *RemoteTrack) state() (uint64, TrackConfig, uint32, bool, uint32, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.cfg, t.speechEpoch
+	return t.attGen, t.cfg, t.speechEpoch, t.quarantined, t.quarantinedEpoch, t.closed
+}
+
+// clearQueueLocked empties the packet queue and wakes any blocked producer.
+// Caller must hold t.mu.
+func (t *RemoteTrack) clearQueueLocked() {
+	if len(t.queue) > 0 {
+		clear(t.queue)
+		t.queue = t.queue[:0]
+	}
+	select {
+	case t.space <- struct{}{}:
+	default:
+	}
+}
+
+// rotateEpochChLocked wakes any goroutines waiting on epochCh and installs a fresh
+// channel. No-op when closed, preventing any double-close panic. Caller must hold t.mu.
+func (t *RemoteTrack) rotateEpochChLocked() {
+	if t.closed {
+		return
+	}
+	close(t.epochCh)
+	t.epochCh = make(chan struct{})
 }
 
 // ReadRTP blocks until the next RTP packet is available for this track,
@@ -151,14 +207,23 @@ func (t *RemoteTrack) ReadRTP(ctx context.Context) ([]byte, error) {
 	}
 }
 
-// pushStream delivers an RTP packet from a reliable uni stream, backpressuring if the
-// bounded queue is full and aborting immediately if the track's epoch advances or closes.
-func (t *RemoteTrack) pushStream(ctx context.Context, sourceEpoch, speechEpoch uint32, pkt []byte) bool {
+// pushStream delivers an RTP packet from a reliable uni stream, backpressuring up to
+// streamProgressTimeout if the bounded queue is full and aborting immediately if the
+// track's epoch advances, is quarantined, or closes.
+func (t *RemoteTrack) pushStream(ctx context.Context, attGen uint64, sourceEpoch, speechEpoch uint32, pkt []byte) pushResult {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
 	for {
 		t.mu.Lock()
-		if t.closed || t.cfg.SourceEpoch != sourceEpoch || t.speechEpoch != speechEpoch {
+		if t.closed || t.attGen != attGen || t.cfg.SourceEpoch != sourceEpoch || t.speechEpoch != speechEpoch ||
+			(t.quarantined && speechEpoch <= t.quarantinedEpoch) {
 			t.mu.Unlock()
-			return false
+			return pushObsolete
 		}
 		if len(t.queue) < maxTrackQueuePackets {
 			t.queue = append(t.queue, pkt)
@@ -167,28 +232,34 @@ func (t *RemoteTrack) pushStream(ctx context.Context, sourceEpoch, speechEpoch u
 			case t.notify <- struct{}{}:
 			default:
 			}
-			return true
+			return pushOK
 		}
 		epochCh := t.epochCh
 		t.mu.Unlock()
 
+		if timer == nil {
+			timer = time.NewTimer(streamProgressTimeout)
+		}
+
 		select {
 		case <-t.space:
 		case <-epochCh:
-			return false
+			return pushObsolete
 		case <-t.closedCh:
-			return false
+			return pushObsolete
 		case <-ctx.Done():
-			return false
+			return pushObsolete
+		case <-timer.C:
+			return pushOverload
 		}
 	}
 }
 
 // pushDatagram delivers an RTP packet from a QUIC datagram without blocking; if the
 // bounded queue is full, the oldest packet is dropped.
-func (t *RemoteTrack) pushDatagram(pkt []byte) {
+func (t *RemoteTrack) pushDatagram(attGen uint64, pkt []byte) {
 	t.mu.Lock()
-	if t.closed {
+	if t.closed || t.attGen != attGen {
 		t.mu.Unlock()
 		return
 	}
@@ -204,87 +275,110 @@ func (t *RemoteTrack) pushDatagram(pkt []byte) {
 	}
 }
 
-func (t *RemoteTrack) updateConfig(cfg TrackConfig) {
+func (t *RemoteTrack) replaceConfig(attGen uint64, cfg TrackConfig) bool {
 	t.mu.Lock()
-	t.cfg = cfg
-	t.speechEpoch = 0
-	clear(t.queue)
-	t.queue = t.queue[:0]
-	close(t.epochCh)
-	t.epochCh = make(chan struct{})
-	t.mu.Unlock()
-}
-
-func (t *RemoteTrack) resetForReconnect() {
-	t.mu.Lock()
-	t.speechEpoch = 0
-	clear(t.queue)
-	t.queue = t.queue[:0]
-	close(t.epochCh)
-	t.epochCh = make(chan struct{})
-	t.mu.Unlock()
-}
-
-func (t *RemoteTrack) advanceSpeechEpoch(newEpoch uint32) bool {
-	t.mu.Lock()
-	if newEpoch <= t.speechEpoch {
-		t.mu.Unlock()
+	defer t.mu.Unlock()
+	if t.closed || t.attGen != attGen {
 		return false
 	}
-	t.speechEpoch = newEpoch
-	clear(t.queue)
-	t.queue = t.queue[:0]
-	close(t.epochCh)
-	t.epochCh = make(chan struct{})
-	t.mu.Unlock()
+	t.cfg = cfg
+	t.speechEpoch = 0
+	t.quarantined = false
+	t.quarantinedEpoch = 0
+	t.clearQueueLocked()
+	t.rotateEpochChLocked()
 	return true
 }
 
-func (t *RemoteTrack) bumpSpeechEpoch() (sourceEpoch, nextEpoch uint32, ok bool) {
+func (t *RemoteTrack) advanceSpeechEpoch(attGen uint64, sourceEpoch, newEpoch uint32) bool {
 	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return 0, 0, false
+	defer t.mu.Unlock()
+	if t.closed || t.attGen != attGen || t.cfg.SourceEpoch != sourceEpoch || newEpoch <= t.speechEpoch {
+		return false
+	}
+	t.speechEpoch = newEpoch
+	if t.quarantined && newEpoch > t.quarantinedEpoch {
+		t.quarantined = false
+	}
+	t.clearQueueLocked()
+	t.rotateEpochChLocked()
+	return true
+}
+
+func (t *RemoteTrack) quarantineSpeechEpoch(attGen uint64, sourceEpoch, speechEpoch uint32) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.attGen != attGen || t.cfg.SourceEpoch != sourceEpoch || speechEpoch != t.speechEpoch {
+		return false
+	}
+	t.quarantined = true
+	if speechEpoch >= t.quarantinedEpoch {
+		t.quarantinedEpoch = speechEpoch
+	}
+	t.clearQueueLocked()
+	t.rotateEpochChLocked()
+	return true
+}
+
+func (t *RemoteTrack) isStillQuarantined(attGen uint64, sourceEpoch, speechEpoch uint32) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.closed && t.attGen == attGen && t.cfg.SourceEpoch == sourceEpoch &&
+		t.quarantined && t.speechEpoch == speechEpoch
+}
+
+func (t *RemoteTrack) bumpSpeechEpoch(attGen uint64) (sourceEpoch, nextEpoch uint32, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.attGen != attGen {
+		return 0, 0, errors.New("quicaudio: track closed")
+	}
+	if t.speechEpoch == math.MaxUint32 {
+		return 0, 0, ErrSpeechEpochExhausted
 	}
 	t.speechEpoch++
+	if t.quarantined && t.speechEpoch > t.quarantinedEpoch {
+		t.quarantined = false
+	}
 	sourceEpoch = t.cfg.SourceEpoch
 	nextEpoch = t.speechEpoch
-	clear(t.queue)
-	t.queue = t.queue[:0]
-	close(t.epochCh)
-	t.epochCh = make(chan struct{})
-	t.mu.Unlock()
-	return sourceEpoch, nextEpoch, true
+	t.clearQueueLocked()
+	t.rotateEpochChLocked()
+	return sourceEpoch, nextEpoch, nil
 }
 
 func (t *RemoteTrack) close() {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.closed {
-		t.mu.Unlock()
 		return
 	}
 	t.closed = true
-	clear(t.queue)
+	t.clearQueueLocked()
 	t.queue = nil
 	close(t.closedCh)
 	close(t.epochCh)
-	t.mu.Unlock()
 }
 
 type attachment struct {
+	gen          uint64
 	conn         *quic.Conn
 	ctl          *quic.Stream
 	uplinkMode   string
 	downlinkMode string
 
-	flowRTP  uint64
-	flowRTCP uint64
+	flowRTP     uint64
+	flowRTCP    uint64
+	maxAudioRTP int
 
 	livenessInterval time.Duration
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	doneOnce sync.Once
+	doneCh   chan struct{}
+	failOnce sync.Once
 
 	ctlMu sync.Mutex
 
@@ -298,14 +392,8 @@ type attachment struct {
 	closed   atomic.Bool
 }
 
-func newAttachment(conn *quic.Conn, ctl *quic.Stream, uplinkMode, downlinkMode string, flows *Flows, livenessMs uint32) *attachment {
+func newAttachment(gen uint64, conn *quic.Conn, ctl *quic.Stream, uplinkMode, downlinkMode string, flowRTP, flowRTCP uint64, maxAudioRTP int, livenessMs uint32) *attachment {
 	ctx, cancel := context.WithCancel(conn.Context())
-	flowRTP := uint64(FlowRTP)
-	flowRTCP := uint64(FlowRTCP)
-	if flows != nil {
-		flowRTP = flows.RTP
-		flowRTCP = flows.RTCP
-	}
 	pingEvery := defaultPingInterval
 	if livenessMs > 0 {
 		pingEvery = time.Duration(livenessMs) * time.Millisecond / 2
@@ -317,20 +405,29 @@ func newAttachment(conn *quic.Conn, ctl *quic.Stream, uplinkMode, downlinkMode s
 		}
 	}
 	return &attachment{
+		gen:              gen,
 		conn:             conn,
 		ctl:              ctl,
 		uplinkMode:       uplinkMode,
 		downlinkMode:     downlinkMode,
 		flowRTP:          flowRTP,
 		flowRTCP:         flowRTCP,
+		maxAudioRTP:      maxAudioRTP,
 		livenessInterval: pingEvery,
 		ctx:              ctx,
 		cancel:           cancel,
+		doneCh:           make(chan struct{}),
 		pubStreams:       make(map[StreamPreface]*quic.SendStream),
 		inUni:            make(map[StreamPreface]*quic.ReceiveStream),
 		parked:           make(map[StreamPreface]*quic.ReceiveStream),
 		ctrlWake:         make(chan struct{}),
 	}
+}
+
+func (a *attachment) markDone() {
+	a.doneOnce.Do(func() {
+		close(a.doneCh)
+	})
 }
 
 func (a *attachment) sendControl(typ, reqID string, body any) error {
@@ -345,8 +442,7 @@ func (a *attachment) sendControl(typ, reqID string, body any) error {
 	a.ctlMu.Lock()
 	defer a.ctlMu.Unlock()
 	_ = a.ctl.SetWriteDeadline(time.Now().Add(controlWriteTimeout))
-	_, err = a.ctl.Write(rec)
-	return err
+	return writeFull(a.ctl, rec)
 }
 
 func (a *attachment) wakeParked() {
@@ -356,14 +452,14 @@ func (a *attachment) wakeParked() {
 	a.streamMu.Unlock()
 }
 
-func (a *attachment) cancelStreamsForTrack(trackID, sourceEpoch uint32, belowSpeechEpoch uint32, code quic.StreamErrorCode, matchAllEpochs bool) {
+func (a *attachment) cancelStreamsForTrack(trackID, sourceEpoch uint32, belowSpeechEpoch uint32, code quic.StreamErrorCode, matchAllSpeechEpochs bool) {
 	a.streamMu.Lock()
 	var toCancel []*quic.ReceiveStream
 	for p, rs := range a.inUni {
-		if p.TrackID != trackID {
+		if p.TrackID != trackID || p.SourceEpoch != sourceEpoch {
 			continue
 		}
-		if matchAllEpochs || (p.SourceEpoch == sourceEpoch && p.SpeechEpoch < belowSpeechEpoch) {
+		if matchAllSpeechEpochs || p.SpeechEpoch < belowSpeechEpoch {
 			delete(a.inUni, p)
 			toCancel = append(toCancel, rs)
 		}
@@ -372,6 +468,23 @@ func (a *attachment) cancelStreamsForTrack(trackID, sourceEpoch uint32, belowSpe
 	for _, rs := range toCancel {
 		rs.CancelRead(code)
 	}
+}
+
+func (a *attachment) writeRTP(p StreamPreface, pkt []byte) error {
+	if len(pkt) < MinAudioRTP || len(pkt) > a.maxAudioRTP {
+		return fmt.Errorf("quicaudio: RTP packet length %d out of range [%d, %d]", len(pkt), MinAudioRTP, a.maxAudioRTP)
+	}
+	if a.closed.Load() {
+		return errors.New("quicaudio: attachment closed")
+	}
+	if a.uplinkMode == RTPModeDatagram {
+		dgram, err := AppendFlowDatagram(make([]byte, 0, len(pkt)+8), a.flowRTP, pkt)
+		if err != nil {
+			return err
+		}
+		return a.conn.SendDatagram(dgram)
+	}
+	return a.writeStreamRTP(p, pkt)
 }
 
 func (a *attachment) writeStreamRTP(p StreamPreface, pkt []byte) error {
@@ -425,6 +538,39 @@ func (a *attachment) closePubStream(p StreamPreface) {
 	}
 }
 
+func (a *attachment) stopTransport(reason string) {
+	a.closed.Store(true)
+
+	a.pubMu.Lock()
+	pubStreams := a.pubStreams
+	a.pubStreams = make(map[StreamPreface]*quic.SendStream)
+	a.pubMu.Unlock()
+	for _, st := range pubStreams {
+		_ = st.Close()
+	}
+
+	a.cancel()
+
+	a.streamMu.Lock()
+	inUni := a.inUni
+	parked := a.parked
+	a.inUni = make(map[StreamPreface]*quic.ReceiveStream)
+	a.parked = make(map[StreamPreface]*quic.ReceiveStream)
+	close(a.ctrlWake)
+	a.ctrlWake = make(chan struct{})
+	a.streamMu.Unlock()
+
+	for _, rs := range inUni {
+		rs.CancelRead(quic.StreamErrorCode(StreamRetired))
+	}
+	for _, rs := range parked {
+		rs.CancelRead(quic.StreamErrorCode(StreamRetired))
+	}
+
+	_ = a.conn.CloseWithError(0, reason)
+	a.markDone()
+}
+
 func (a *attachment) shutdown(sendClose bool, reason string) {
 	a.closed.Store(true)
 
@@ -449,47 +595,29 @@ func (a *attachment) shutdown(sendClose bool, reason string) {
 		}
 	}
 
-	a.cancel()
-
-	a.streamMu.Lock()
-	inUni := a.inUni
-	parked := a.parked
-	a.inUni = make(map[StreamPreface]*quic.ReceiveStream)
-	a.parked = make(map[StreamPreface]*quic.ReceiveStream)
-	close(a.ctrlWake)
-	a.ctrlWake = make(chan struct{})
-	a.streamMu.Unlock()
-
-	for _, rs := range inUni {
-		rs.CancelRead(quic.StreamErrorCode(StreamRetired))
-	}
-	for _, rs := range parked {
-		rs.CancelRead(quic.StreamErrorCode(StreamRetired))
-	}
-
-	_ = a.conn.CloseWithError(0, reason)
+	a.stopTransport(reason)
 	a.wg.Wait()
 }
 
-// LocalTrack publishes ordered RTP packets for a single local audio track over a Client.
-// Multiple LocalTracks can publish concurrently on the same QUIC connection; each track
-// lazily opens its own unidirectional QUIC stream keyed by (track_id, source_epoch, speech_epoch).
+// LocalTrack publishes ordered RTP packets for a single server-authorized local audio
+// track over a Client. Operations are serialized per track against an immutable
+// attachment snapshot so sequence numbers cannot reorder and handovers cannot mix
+// prefaces/SSRCs across connections.
 type LocalTrack struct {
-	client *Client
-
 	mu     sync.Mutex
+	att    *attachment
 	info   TrackInfo
 	seq    uint16
 	ts     uint32
 	closed bool
 }
 
-func newLocalTrack(c *Client, info TrackInfo) *LocalTrack {
+func newLocalTrack(att *attachment, info TrackInfo) *LocalTrack {
 	return &LocalTrack{
-		client: c,
-		info:   *cloneTrackInfo(&info),
-		seq:    uint16(randomNonZeroUint32()),
-		ts:     randomNonZeroUint32(),
+		att:  att,
+		info: *cloneTrackInfo(&info),
+		seq:  uint16(randomNonZeroUint32()),
+		ts:   randomNonZeroUint32(),
 	}
 }
 
@@ -500,48 +628,55 @@ func (t *LocalTrack) TrackInfo() TrackInfo {
 	return *cloneTrackInfo(&t.info)
 }
 
-func (t *LocalTrack) setTrackInfo(info TrackInfo) {
+func (t *LocalTrack) rebind(att *attachment, info TrackInfo) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return
+	}
+	t.att = att
 	t.info = *cloneTrackInfo(&info)
-	t.mu.Unlock()
 }
 
 // WriteRTP sends a complete RTP packet on this local track.
 func (t *LocalTrack) WriteRTP(pkt []byte) error {
-	if len(pkt) < MinAudioRTP || len(pkt) > MaxAudioRTP {
-		return fmt.Errorf("quicaudio: RTP packet length %d out of range [%d, %d]", len(pkt), MinAudioRTP, MaxAudioRTP)
-	}
-
 	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if t.closed {
-		t.mu.Unlock()
 		return errors.New("quicaudio: local track closed")
+	}
+	if t.att == nil {
+		return errors.New("quicaudio: no active attachment")
 	}
 	preface := StreamPreface{
 		TrackID:     t.info.TrackID,
 		SourceEpoch: t.info.SourceEpoch,
 		SpeechEpoch: 0,
 	}
-	t.mu.Unlock()
-
-	return t.client.writeTrackRTP(preface, pkt)
+	return t.att.writeRTP(preface, pkt)
 }
 
 // WriteOpus wraps an Opus payload in an RTP v2 packet using this track's SSRC and
-// payload type, advancing its sequence number and timestamp.
+// payload type, advancing its sequence number and timestamp atomically with transmission.
 func (t *LocalTrack) WriteOpus(payload []byte, samples uint32, marker bool) error {
 	if len(payload) == 0 {
 		return errors.New("quicaudio: empty Opus payload")
 	}
-	if 12+len(payload) > MaxAudioRTP {
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.closed {
+		return errors.New("quicaudio: local track closed")
+	}
+	if t.att == nil {
+		return errors.New("quicaudio: no active attachment")
+	}
+	if 12+len(payload) > t.att.maxAudioRTP {
 		return fmt.Errorf("quicaudio: Opus payload too large (%d bytes)", len(payload))
 	}
 
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return errors.New("quicaudio: local track closed")
-	}
 	pt := t.info.PayloadType
 	if pt == 0 {
 		pt = DefaultPayloadType
@@ -556,16 +691,15 @@ func (t *LocalTrack) WriteOpus(payload []byte, samples uint32, marker bool) erro
 	binary.BigEndian.PutUint32(pkt[4:8], t.ts)
 	binary.BigEndian.PutUint32(pkt[8:12], t.info.SSRC)
 	copy(pkt[12:], payload)
-	t.seq++
-	t.ts += samples
+
 	preface := StreamPreface{
 		TrackID:     t.info.TrackID,
 		SourceEpoch: t.info.SourceEpoch,
 		SpeechEpoch: 0,
 	}
-	t.mu.Unlock()
-
-	return t.client.writeTrackRTP(preface, pkt)
+	t.seq++
+	t.ts += samples
+	return t.att.writeRTP(preface, pkt)
 }
 
 // Close retires this local track and closes its active outbound unidirectional stream (FIN).
@@ -576,6 +710,8 @@ func (t *LocalTrack) Close() error {
 		return nil
 	}
 	t.closed = true
+	att := t.att
+	t.att = nil
 	preface := StreamPreface{
 		TrackID:     t.info.TrackID,
 		SourceEpoch: t.info.SourceEpoch,
@@ -583,27 +719,32 @@ func (t *LocalTrack) Close() error {
 	}
 	t.mu.Unlock()
 
-	t.client.mu.Lock()
-	att := t.client.att
-	t.client.mu.Unlock()
 	if att != nil {
 		att.closePubStream(preface)
 	}
 	return nil
 }
 
-// Client is a QuicAudio QUIC media client supporting both stream-v1 and datagram-v1 modes.
+// Client is a QuicAudio QUIC media client supporting stream-v1, datagram-v1, and hybrid modes.
 type Client struct {
-	cfg         Config
-	tlsCfg      *tls.Config
-	reqUplink   string
-	reqDownlink string
-	propSSRC    uint32
+	cfg               Config
+	tlsCfg            *tls.Config
+	reqUplink         string
+	reqDownlink       string
+	e2eeProfiles      []string
+	allowPlaintextDev bool
+	propSSRC          uint32
 
 	reconnectMu sync.Mutex
+	cancelMu    sync.Mutex
+	attemptSeq  atomic.Uint64
 
 	doneOnce sync.Once
 	doneCh   chan struct{}
+
+	cbCh       chan func()
+	cbStopOnce sync.Once
+	cbStop     chan struct{}
 
 	mu                 sync.Mutex
 	closed             bool
@@ -633,6 +774,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	e2eeProfiles := resolveE2EEProfiles(cfg)
 
 	ssrc := cfg.SSRC
 	if cfg.Publish && ssrc == 0 {
@@ -652,7 +794,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		Room:         cfg.Room,
 		Nonce:        randomHex(16),
 		Transport:    "quic",
-		Capabilities: clientCapabilities(),
+		Capabilities: clientCapabilities(e2eeProfiles),
 		Publish:      cfg.Publish,
 		SSRC:         ssrc,
 	}
@@ -695,26 +837,39 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	flowRTP, flowRTCP, maxAudioRTP, err := validateAttachmentParams(joined.Flows, joined.MaxAudioMessage)
+	if err != nil {
+		_ = conn.CloseWithError(1, "invalid attachment params")
+		return nil, err
+	}
+
 	attGen := uint64(1)
 	if joined.AttachmentGeneration != "" {
-		if parsed, parseErr := strconv.ParseUint(joined.AttachmentGeneration, 10, 64); parseErr == nil && parsed > 0 {
-			attGen = parsed
+		parsed, parseErr := strconv.ParseUint(joined.AttachmentGeneration, 10, 64)
+		if parseErr != nil || parsed == 0 {
+			_ = conn.CloseWithError(1, "invalid attachment_generation")
+			return nil, fmt.Errorf("quicaudio: invalid attachment_generation %q", joined.AttachmentGeneration)
 		}
+		attGen = parsed
 	}
 	endpointGen := joined.EndpointGeneration
 	if endpointGen == "" {
 		endpointGen = "1"
 	}
 
-	att := newAttachment(conn, ctl, effUp, effDown, joined.Flows, joined.LivenessIntervalMs)
+	att := newAttachment(attGen, conn, ctl, effUp, effDown, flowRTP, flowRTCP, maxAudioRTP, joined.LivenessIntervalMs)
 
 	c := &Client{
 		cfg:                cfg,
 		tlsCfg:             tlsCfg,
 		reqUplink:          reqUp,
 		reqDownlink:        reqDown,
+		e2eeProfiles:       e2eeProfiles,
+		allowPlaintextDev:  cfg.AllowPlaintextDev,
 		propSSRC:           ssrc,
 		doneCh:             make(chan struct{}),
+		cbCh:               make(chan func(), callbackQueueSize),
+		cbStop:             make(chan struct{}),
 		att:                att,
 		grant:              joined.Grant,
 		mediaSessionID:     joined.MediaSessionID,
@@ -727,23 +882,78 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		bySSRC:             make(map[uint32]*RemoteTrack),
 	}
 	if c.own != nil {
-		c.primaryLocal = newLocalTrack(c, *c.own)
+		c.primaryLocal = newLocalTrack(att, *c.own)
 	}
 
+	go c.callbackLoop()
 	c.startAttachmentLoops(att)
 	return c, nil
 }
 
-// Done returns a channel that is closed when Close() finishes or when the
-// active connection terminates without being replaced by Reconnect().
+// Done returns a channel that is closed when Client.Close() completes.
+// It remains open across transport drops and Reconnect() handovers.
 func (c *Client) Done() <-chan struct{} {
 	return c.doneCh
+}
+
+// AttachmentDone returns a channel that is closed when the current attachment terminates
+// (or an already-closed channel if no attachment is active). A subsequent Reconnect()
+// installs a fresh attachment with a new channel.
+func (c *Client) AttachmentDone() <-chan struct{} {
+	c.mu.Lock()
+	att := c.att
+	c.mu.Unlock()
+	if att == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return att.doneCh
 }
 
 func (c *Client) markDone() {
 	c.doneOnce.Do(func() {
 		close(c.doneCh)
 	})
+}
+
+func (c *Client) stopCallbacks() {
+	c.cbStopOnce.Do(func() {
+		close(c.cbStop)
+	})
+}
+
+func (c *Client) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *Client) callbackLoop() {
+	for {
+		select {
+		case <-c.cbStop:
+			return
+		case fn := <-c.cbCh:
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+}
+
+func (c *Client) enqueueCallback(att *attachment, fn func()) {
+	wrapped := func() {
+		if att.closed.Load() || c.isClosed() {
+			return
+		}
+		fn()
+	}
+	select {
+	case c.cbCh <- wrapped:
+	case <-att.ctx.Done():
+	case <-c.cbStop:
+	}
 }
 
 // EffectiveMode returns the negotiated RTP transport mode ("stream-v1" or "datagram-v1")
@@ -793,7 +1003,7 @@ func (c *Client) Track(trackID uint32) (*RemoteTrack, bool) {
 	return rt, ok
 }
 
-// LocalTrack returns the primary published LocalTrack assigned by MEDIA_JOINED,
+// LocalTrack returns the primary published LocalTrack assigned by MEDIA_JOINED/MEDIA_READY,
 // or nil if the client is not publishing.
 func (c *Client) LocalTrack() *LocalTrack {
 	c.mu.Lock()
@@ -801,10 +1011,16 @@ func (c *Client) LocalTrack() *LocalTrack {
 	return c.primaryLocal
 }
 
-// PublishTrack creates a LocalTrack for publishing RTP on this QUIC connection
-// with the given TrackInfo (track_id, source_epoch, ssrc, payload_type).
-func (c *Client) PublishTrack(info TrackInfo) *LocalTrack {
-	return newLocalTrack(c, info)
+// PublishTrack returns an error when a second local publication is requested:
+// QuicAudio SFUs authorize at most one server-assigned publication per attachment.
+// Use LocalTrack() for the server-assigned publication handle.
+func (c *Client) PublishTrack(_ TrackInfo) (*LocalTrack, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errors.New("quicaudio: client closed")
+	}
+	return nil, ErrMultiplePublications
 }
 
 // WriteRTP sends a complete RTP packet on the client's primary published track.
@@ -829,32 +1045,16 @@ func (c *Client) WriteOpus(payload []byte, samples uint32, marker bool) error {
 	return lt.WriteOpus(payload, samples, marker)
 }
 
-func (c *Client) writeTrackRTP(preface StreamPreface, pkt []byte) error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return errors.New("quicaudio: client closed")
-	}
-	att := c.att
-	c.mu.Unlock()
-
-	if att == nil {
-		return errors.New("quicaudio: no active attachment")
-	}
-	if att.uplinkMode == RTPModeDatagram {
-		dgram := AppendFlowDatagram(make([]byte, 0, len(pkt)+2), att.flowRTP, pkt)
-		return att.conn.SendDatagram(dgram)
-	}
-	return att.writeStreamRTP(preface, pkt)
-}
-
 // CancelSpeech invalidates obsolete downlink speech on a subscribed remote track.
-// It immediately flushes the local track queue, sends STOP_SENDING(0x5101) on the old
-// unidirectional stream, and sends MEDIA_CANCEL on the control stream.
+// It serializes epoch advancement with MEDIA_CANCEL transmission, flushes the local
+// track queue, and sends STOP_SENDING(0x5101) on the old unidirectional stream.
 func (c *Client) CancelSpeech(ctx context.Context, trackID uint32) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
 
 	c.mu.Lock()
 	if c.closed {
@@ -868,30 +1068,36 @@ func (c *Client) CancelSpeech(ctx context.Context, trackID uint32) error {
 	if !ok {
 		return fmt.Errorf("quicaudio: unknown track %d", trackID)
 	}
-	if att == nil {
+	if att == nil || att.closed.Load() {
 		return errors.New("quicaudio: no active attachment")
 	}
 	if att.downlinkMode != RTPModeStream {
 		return errors.New("quicaudio: CancelSpeech requires stream-v1 downlink")
 	}
 
-	sourceEpoch, nextEpoch, ok := rt.bumpSpeechEpoch()
-	if !ok {
-		return fmt.Errorf("quicaudio: track %d closed", trackID)
+	sourceEpoch, nextEpoch, err := rt.bumpSpeechEpoch(att.gen)
+	if err != nil {
+		return err
 	}
 
 	att.cancelStreamsForTrack(trackID, sourceEpoch, nextEpoch, quic.StreamErrorCode(StreamObsolete), false)
 	att.wakeParked()
 
-	return att.sendControl(TypeMediaCancel, "", MediaCancel{
+	if err := att.sendControl(TypeMediaCancel, "", MediaCancel{
 		TrackID:     trackID,
 		SourceEpoch: sourceEpoch,
 		SpeechEpoch: nextEpoch,
-	})
+	}); err != nil {
+		c.failAttachment(att, "cancel control write failed")
+		return fmt.Errorf("quicaudio: send MEDIA_CANCEL: %w", err)
+	}
+	return nil
 }
 
 // Reconnect establishes a new QUIC connection and performs a one-step MEDIA_HELLO
 // re-attachment using the saved grant and an incremented attachment_generation.
+// It atomically invalidates previous track routing authorizations so new media must
+// be authorized by fresh TRACK_CONFIG messages on the new attachment.
 func (c *Client) Reconnect(ctx context.Context) error {
 	c.reconnectMu.Lock()
 	defer c.reconnectMu.Unlock()
@@ -900,6 +1106,10 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	if c.closed {
 		c.mu.Unlock()
 		return errors.New("quicaudio: client closed")
+	}
+	if c.attachmentGen == math.MaxUint64 {
+		c.mu.Unlock()
+		return ErrAttachmentGenExhausted
 	}
 	grant := c.grant
 	mediaSessionID := c.mediaSessionID
@@ -921,16 +1131,18 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		return err
 	}
 
+	nextGenStr := strconv.FormatUint(nextGen, 10)
+	attemptID := strconv.FormatUint(c.attemptSeq.Add(1), 10)
 	reqID := randomHex(8)
 	helloBody := Hello{
 		MediaSessionID:       mediaSessionID,
 		Grant:                grant,
-		AttemptID:            randomHex(16),
+		AttemptID:            attemptID,
 		EndpointGeneration:   endpointGen,
 		Transport:            "quic",
-		Capabilities:         clientCapabilities(),
+		Capabilities:         clientCapabilities(c.e2eeProfiles),
 		Publish:              c.cfg.Publish,
-		AttachmentGeneration: strconv.FormatUint(nextGen, 10),
+		AttachmentGeneration: nextGenStr,
 		SSRC:                 ssrc,
 	}
 	if c.reqUplink == c.reqDownlink {
@@ -965,6 +1177,10 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		_ = conn.CloseWithError(1, "malformed MEDIA_READY")
 		return fmt.Errorf("quicaudio: decode MEDIA_READY: %w", err)
 	}
+	if ready.AttachmentGeneration != nextGenStr {
+		_ = conn.CloseWithError(1, "mismatched attachment_generation")
+		return fmt.Errorf("quicaudio: MEDIA_READY attachment_generation %q != expected %q", ready.AttachmentGeneration, nextGenStr)
+	}
 
 	effUp, effDown, err := negotiateDirections(c.reqUplink, c.reqDownlink, ready.RTPMode, ready.UplinkRTPMode, ready.DownlinkRTPMode)
 	if err != nil {
@@ -972,7 +1188,13 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		return err
 	}
 
-	newAtt := newAttachment(conn, ctl, effUp, effDown, ready.Flows, ready.LivenessIntervalMs)
+	flowRTP, flowRTCP, maxAudioRTP, err := validateAttachmentParams(ready.Flows, ready.MaxAudioMessage)
+	if err != nil {
+		_ = conn.CloseWithError(1, "invalid attachment params")
+		return err
+	}
+
+	newAtt := newAttachment(nextGen, conn, ctl, effUp, effDown, flowRTP, flowRTCP, maxAudioRTP, ready.LivenessIntervalMs)
 
 	c.mu.Lock()
 	if c.closed {
@@ -981,24 +1203,43 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		return errors.New("quicaudio: client closed")
 	}
 	oldAtt := c.att
-	c.att = newAtt
-	c.attachmentGen = nextGen
-	c.effUplink = effUp
-	c.effDownlink = effDown
+	oldTracks := make([]*RemoteTrack, 0, len(c.tracks))
+	for _, rt := range c.tracks {
+		oldTracks = append(oldTracks, rt)
+	}
+	// Atomically clear prior track authorizations: the new attachment must authorize
+	// tracks via fresh TRACK_CONFIG messages before delivering media.
+	c.tracks = make(map[uint32]*RemoteTrack)
+	c.bySSRC = make(map[uint32]*RemoteTrack)
+
+	var retiredPrimary *LocalTrack
 	if ready.Track != nil {
 		c.own = cloneTrackInfo(ready.Track)
 		if c.primaryLocal != nil {
-			c.primaryLocal.setTrackInfo(*c.own)
+			c.primaryLocal.rebind(newAtt, *c.own)
 		} else {
-			c.primaryLocal = newLocalTrack(c, *c.own)
+			c.primaryLocal = newLocalTrack(newAtt, *c.own)
 		}
+	} else {
+		// Server returned track: null; clear prior local publication.
+		c.own = nil
+		retiredPrimary = c.primaryLocal
+		c.primaryLocal = nil
 	}
-	// A fresh attachment restarts at speech_epoch 0.
-	for _, rt := range c.tracks {
-		rt.resetForReconnect()
-	}
+
+	c.att = newAtt
+	c.effUplink = effUp
+	c.effDownlink = effDown
 	c.mu.Unlock()
 
+	if retiredPrimary != nil {
+		_ = retiredPrimary.Close()
+	}
+	for _, rt := range oldTracks {
+		rt.close()
+	}
+	// Shut down the old attachment completely before starting the new attachment loops
+	// so old readers can never commit media after handover begins.
 	if oldAtt != nil {
 		oldAtt.shutdown(false, "reattached")
 	}
@@ -1008,7 +1249,7 @@ func (c *Client) Reconnect(ctx context.Context) error {
 }
 
 // Close sends CLOSE ("leave"), shuts down the active attachment and all background
-// goroutines, and closes all RemoteTrack queues.
+// transport goroutines, closes all RemoteTrack queues, and closes Done().
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -1018,6 +1259,9 @@ func (c *Client) Close() error {
 	c.closed = true
 	att := c.att
 	c.att = nil
+	primary := c.primaryLocal
+	c.primaryLocal = nil
+	c.own = nil
 	tracks := make([]*RemoteTrack, 0, len(c.tracks))
 	for _, rt := range c.tracks {
 		tracks = append(tracks, rt)
@@ -1026,14 +1270,42 @@ func (c *Client) Close() error {
 	c.bySSRC = make(map[uint32]*RemoteTrack)
 	c.mu.Unlock()
 
+	if primary != nil {
+		_ = primary.Close()
+	}
 	for _, rt := range tracks {
 		rt.close()
 	}
 	if att != nil {
 		att.shutdown(true, "leave")
 	}
+	c.stopCallbacks()
 	c.markDone()
 	return nil
+}
+
+// failAttachment routes every terminal transport failure for att through one
+// idempotent transition that stops sibling readers and unblocks active tracks
+// belonging to att without closing Client.Done().
+func (c *Client) failAttachment(att *attachment, reason string) {
+	att.failOnce.Do(func() {
+		att.stopTransport(reason)
+
+		c.mu.Lock()
+		var tracksToClose []*RemoteTrack
+		if c.att == att && !c.closed {
+			for _, rt := range c.tracks {
+				tracksToClose = append(tracksToClose, rt)
+			}
+			c.tracks = make(map[uint32]*RemoteTrack)
+			c.bySSRC = make(map[uint32]*RemoteTrack)
+		}
+		c.mu.Unlock()
+
+		for _, rt := range tracksToClose {
+			rt.close()
+		}
+	})
 }
 
 func (c *Client) startAttachmentLoops(att *attachment) {
@@ -1053,12 +1325,7 @@ func (c *Client) controlReadLoop(att *attachment) {
 	for {
 		raw, err := ReadControlRecord(att.ctl)
 		if err != nil {
-			c.mu.Lock()
-			active := c.att == att && !c.closed
-			c.mu.Unlock()
-			if active {
-				c.markDone()
-			}
+			c.failAttachment(att, "control stream ended")
 			return
 		}
 		env, err := ParseControl(raw)
@@ -1074,7 +1341,9 @@ func (c *Client) handleControl(att *attachment, env Envelope) {
 	case "PING":
 		var n Nonce
 		_ = json.Unmarshal(env.Body, &n)
-		_ = att.sendControl("PONG", env.RequestID, n)
+		if err := att.sendControl("PONG", env.RequestID, n); err != nil {
+			c.failAttachment(att, "pong write failed")
+		}
 
 	case "PONG":
 		// Liveness acknowledged.
@@ -1094,21 +1363,37 @@ func (c *Client) handleControl(att *attachment, env Envelope) {
 		c.onMediaCancel(att, mc)
 
 	case "CLOSE", "REPLACED":
-		att.cancel()
-		_ = att.conn.CloseWithError(0, env.Type)
+		c.failAttachment(att, env.Type)
 	}
+}
+
+func (c *Client) profileAccepted(profile string) bool {
+	if profile == "" {
+		return c.allowPlaintextDev
+	}
+	return slices.Contains(c.e2eeProfiles, profile)
 }
 
 func (c *Client) onTrackConfig(att *attachment, tc TrackConfig) {
 	if tc.State == "removed" {
+		var prevEpoch uint32
+		var removed *RemoteTrack
+
 		c.mu.Lock()
-		if c.att != att || c.closed {
+		if c.att != att || c.closed || att.closed.Load() {
 			c.mu.Unlock()
 			return
 		}
 		rt, ok := c.tracks[tc.TrackID]
 		if ok {
 			prevCfg := rt.TrackConfig()
+			// Ignore stale removal for an older source_epoch.
+			if tc.SourceEpoch != 0 && tc.SourceEpoch < prevCfg.SourceEpoch {
+				c.mu.Unlock()
+				return
+			}
+			prevEpoch = prevCfg.SourceEpoch
+			removed = rt
 			delete(c.tracks, tc.TrackID)
 			if c.bySSRC[prevCfg.SSRC] == rt {
 				delete(c.bySSRC, prevCfg.SSRC)
@@ -1116,22 +1401,41 @@ func (c *Client) onTrackConfig(att *attachment, tc TrackConfig) {
 		}
 		c.mu.Unlock()
 
-		if ok {
-			att.cancelStreamsForTrack(tc.TrackID, 0, 0, quic.StreamErrorCode(StreamRetired), true)
-			rt.close()
+		if removed != nil {
+			att.cancelStreamsForTrack(tc.TrackID, prevEpoch, 0, quic.StreamErrorCode(StreamRetired), true)
+			removed.close()
 			att.wakeParked()
 			if c.cfg.OnTrackRemoved != nil {
-				c.cfg.OnTrackRemoved(tc.TrackID)
+				trackID := tc.TrackID
+				c.enqueueCallback(att, func() {
+					c.cfg.OnTrackRemoved(trackID)
+				})
 			}
 		}
 		return
 	}
 
+	if tc.State != "active" {
+		return
+	}
+
+	// Reject unoffered E2EE profiles, non-Opus codecs, and RED on stream-v1 before exposing.
+	if !c.profileAccepted(tc.E2EEProfile) {
+		return
+	}
+	if tc.Codec != "" && tc.Codec != "opus" {
+		return
+	}
+	if tc.PayloadType == 0 || (att.downlinkMode == RTPModeStream && tc.PayloadType == REDPayloadType) {
+		return
+	}
+
 	var notifyNew *RemoteTrack
-	var retireOld bool
+	var retireOldEpoch uint32
+	var shouldRetireOld bool
 
 	c.mu.Lock()
-	if c.att != att || c.closed {
+	if c.att != att || c.closed || att.closed.Load() {
 		c.mu.Unlock()
 		return
 	}
@@ -1141,36 +1445,74 @@ func (c *Client) onTrackConfig(att *attachment, tc TrackConfig) {
 			c.mu.Unlock()
 			return
 		}
-		rt = newRemoteTrack(tc)
+		// Reject SSRC collision with another active track.
+		if existing, dup := c.bySSRC[tc.SSRC]; dup && existing != nil {
+			c.mu.Unlock()
+			return
+		}
+		rt = newRemoteTrack(att.gen, tc)
 		c.tracks[tc.TrackID] = rt
 		c.bySSRC[tc.SSRC] = rt
 		notifyNew = rt
 	} else {
 		prevCfg := rt.TrackConfig()
-		if prevCfg.SourceEpoch != tc.SourceEpoch || prevCfg.SSRC != tc.SSRC {
-			if c.bySSRC[prevCfg.SSRC] == rt {
-				delete(c.bySSRC, prevCfg.SSRC)
-			}
-			rt.updateConfig(tc)
-			c.bySSRC[tc.SSRC] = rt
-			retireOld = true
+		// Enforce monotonic source_epoch: reject older configs replacing newer ones.
+		if tc.SourceEpoch < prevCfg.SourceEpoch {
+			c.mu.Unlock()
+			return
 		}
+		if prevCfg.SourceEpoch == tc.SourceEpoch && prevCfg.SSRC == tc.SSRC && prevCfg.PayloadType == tc.PayloadType {
+			c.mu.Unlock()
+			att.wakeParked()
+			return
+		}
+		// Reject SSRC collision with a different active track.
+		if existing, dup := c.bySSRC[tc.SSRC]; dup && existing != rt {
+			c.mu.Unlock()
+			return
+		}
+		// Retire precisely the old (track_id, prevSourceEpoch) before installing the replacement.
+		retireOldEpoch = prevCfg.SourceEpoch
+		shouldRetireOld = true
+		c.mu.Unlock()
+
+		att.cancelStreamsForTrack(tc.TrackID, retireOldEpoch, 0, quic.StreamErrorCode(StreamRetired), true)
+
+		c.mu.Lock()
+		if c.att != att || c.closed || att.closed.Load() || c.tracks[tc.TrackID] != rt {
+			c.mu.Unlock()
+			return
+		}
+		// Re-check monotonicity after reacquiring lock.
+		if tc.SourceEpoch < rt.TrackConfig().SourceEpoch {
+			c.mu.Unlock()
+			return
+		}
+		if c.bySSRC[prevCfg.SSRC] == rt {
+			delete(c.bySSRC, prevCfg.SSRC)
+		}
+		if !rt.replaceConfig(att.gen, tc) {
+			c.mu.Unlock()
+			return
+		}
+		c.bySSRC[tc.SSRC] = rt
 	}
 	c.mu.Unlock()
 
-	if retireOld {
-		att.cancelStreamsForTrack(tc.TrackID, 0, 0, quic.StreamErrorCode(StreamRetired), true)
-	}
+	_ = shouldRetireOld
 	att.wakeParked()
 
 	if notifyNew != nil && c.cfg.OnTrack != nil {
-		c.cfg.OnTrack(notifyNew)
+		track := notifyNew
+		c.enqueueCallback(att, func() {
+			c.cfg.OnTrack(track)
+		})
 	}
 }
 
 func (c *Client) onMediaCancel(att *attachment, mc MediaCancel) {
 	c.mu.Lock()
-	if c.att != att || c.closed {
+	if c.att != att || c.closed || att.closed.Load() {
 		c.mu.Unlock()
 		return
 	}
@@ -1180,19 +1522,16 @@ func (c *Client) onMediaCancel(att *attachment, mc MediaCancel) {
 	if !ok {
 		return
 	}
-	cfg := rt.TrackConfig()
-	if cfg.SourceEpoch != mc.SourceEpoch {
-		return
-	}
-	advanced := rt.advanceSpeechEpoch(mc.SpeechEpoch)
-	if !advanced {
+	if !rt.advanceSpeechEpoch(att.gen, mc.SourceEpoch, mc.SpeechEpoch) {
 		return
 	}
 	att.cancelStreamsForTrack(mc.TrackID, mc.SourceEpoch, mc.SpeechEpoch, quic.StreamErrorCode(StreamObsolete), false)
 	att.wakeParked()
 
 	if c.cfg.OnSpeechCancelled != nil {
-		c.cfg.OnSpeechCancelled(mc.TrackID, mc.SourceEpoch, mc.SpeechEpoch)
+		c.enqueueCallback(att, func() {
+			c.cfg.OnSpeechCancelled(mc.TrackID, mc.SourceEpoch, mc.SpeechEpoch)
+		})
 	}
 }
 
@@ -1206,6 +1545,7 @@ func (c *Client) pingLoop(att *attachment) {
 			return
 		case <-ticker.C:
 			if err := att.sendControl("PING", "", Nonce{Nonce: randomHex(8)}); err != nil {
+				c.failAttachment(att, "ping write failed")
 				return
 			}
 		}
@@ -1231,19 +1571,30 @@ func (c *Client) datagramReadLoop(att *attachment) {
 		if att.downlinkMode == RTPModeStream {
 			continue
 		}
-		if len(pkt) < MinAudioRTP || len(pkt) > MaxAudioRTP || IsRTCP(pkt) || pkt[0]>>6 != 2 {
+		if !ValidAudioRTP(pkt, att.maxAudioRTP) {
+			continue
+		}
+		pt := pkt[1] & 0x7f
+		if pt == REDPayloadType {
 			continue
 		}
 		ssrc := binary.BigEndian.Uint32(pkt[8:12])
 		c.mu.Lock()
-		rt := c.bySSRC[ssrc]
+		var rt *RemoteTrack
+		if c.att == att && !c.closed {
+			rt = c.bySSRC[ssrc]
+		}
 		c.mu.Unlock()
 		if rt == nil {
 			continue
 		}
+		attGen, cfg, _, _, _, closed := rt.state()
+		if closed || attGen != att.gen || cfg.SSRC != ssrc || cfg.PayloadType != pt {
+			continue
+		}
 		owned := make([]byte, len(pkt))
 		copy(owned, pkt)
-		rt.pushDatagram(owned)
+		rt.pushDatagram(att.gen, owned)
 	}
 }
 
@@ -1296,26 +1647,63 @@ func (c *Client) serveUniStream(att *attachment, rs *quic.ReceiveStream) {
 	}()
 
 	for {
-		pkt, err := ReadStreamRecord(rs)
+		pkt, err := readRFC4571Range(rs, MinAudioRTP, att.maxAudioRTP, ErrInvalidRecord)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return
 			}
 			var se *quic.StreamError
 			if errors.As(err, &se) {
+				c.handleStreamReset(att, rt, preface, se.ErrorCode)
 				return
 			}
 			rs.CancelRead(quic.StreamErrorCode(StreamInvalid))
 			return
 		}
-		if !ValidStreamRTP(pkt) || binary.BigEndian.Uint32(pkt[8:12]) != cfg.SSRC || (pkt[1]&0x7f) != cfg.PayloadType {
+		pt := pkt[1] & 0x7f
+		if !ValidAudioRTP(pkt, att.maxAudioRTP) || pt == REDPayloadType ||
+			binary.BigEndian.Uint32(pkt[8:12]) != cfg.SSRC || pt != cfg.PayloadType {
 			rs.CancelRead(quic.StreamErrorCode(StreamInvalid))
 			return
 		}
-		if !rt.pushStream(att.ctx, preface.SourceEpoch, preface.SpeechEpoch, pkt) {
+		switch rt.pushStream(att.ctx, att.gen, preface.SourceEpoch, preface.SpeechEpoch, pkt) {
+		case pushOK:
+		case pushObsolete:
 			rs.CancelRead(quic.StreamErrorCode(StreamObsolete))
 			return
+		case pushOverload:
+			rs.CancelRead(quic.StreamErrorCode(StreamOverload))
+			c.failAttachment(att, "downlink queue overload")
+			return
 		}
+	}
+}
+
+func (c *Client) handleStreamReset(att *attachment, rt *RemoteTrack, p StreamPreface, code quic.StreamErrorCode) {
+	switch code {
+	case quic.StreamErrorCode(StreamObsolete):
+		// Immediately flush queued speech and quarantine this epoch so it cannot be reopened
+		// while waiting for authoritative MEDIA_CANCEL control.
+		if rt.quarantineSpeechEpoch(att.gen, p.SourceEpoch, p.SpeechEpoch) {
+			att.wg.Add(1)
+			go func() {
+				defer att.wg.Done()
+				timer := time.NewTimer(streamPrefaceTimeout)
+				defer timer.Stop()
+				select {
+				case <-att.ctx.Done():
+					return
+				case <-timer.C:
+					if rt.isStillQuarantined(att.gen, p.SourceEpoch, p.SpeechEpoch) {
+						c.failAttachment(att, "missing MEDIA_CANCEL after obsolete stream reset")
+					}
+				}
+			}()
+		}
+	case quic.StreamErrorCode(StreamRetired):
+		// Track retired or stale binding; no attachment failure.
+	case quic.StreamErrorCode(StreamInvalid), quic.StreamErrorCode(StreamOverload):
+		c.failAttachment(att, fmt.Sprintf("peer stream error 0x%x", uint64(code)))
 	}
 }
 
@@ -1359,26 +1747,30 @@ func (c *Client) matchOrParkUniStream(att *attachment, p StreamPreface, rs *quic
 
 		rt, ok := c.tracks[p.TrackID]
 		if ok {
-			cfg, curEpoch := rt.state()
-			if p.SourceEpoch < cfg.SourceEpoch {
-				att.streamMu.Unlock()
-				c.mu.Unlock()
-				return nil, TrackConfig{}, quic.StreamErrorCode(StreamRetired)
-			}
-			if p.SourceEpoch == cfg.SourceEpoch && p.SpeechEpoch < curEpoch {
-				att.streamMu.Unlock()
-				c.mu.Unlock()
-				return nil, TrackConfig{}, quic.StreamErrorCode(StreamObsolete)
-			}
-			if p.SourceEpoch == cfg.SourceEpoch && p.SpeechEpoch == curEpoch {
-				if parked {
-					delete(att.parked, p)
-					parked = false
+			attGen, cfg, curEpoch, quarantined, quarantinedEpoch, rtClosed := rt.state()
+			if !rtClosed && attGen == att.gen {
+				if p.SourceEpoch < cfg.SourceEpoch {
+					att.streamMu.Unlock()
+					c.mu.Unlock()
+					return nil, TrackConfig{}, quic.StreamErrorCode(StreamRetired)
 				}
-				att.inUni[p] = rs
-				att.streamMu.Unlock()
-				c.mu.Unlock()
-				return rt, cfg, 0
+				if p.SourceEpoch == cfg.SourceEpoch {
+					if p.SpeechEpoch < curEpoch || (quarantined && p.SpeechEpoch <= quarantinedEpoch) {
+						att.streamMu.Unlock()
+						c.mu.Unlock()
+						return nil, TrackConfig{}, quic.StreamErrorCode(StreamObsolete)
+					}
+					if p.SpeechEpoch == curEpoch {
+						if parked {
+							delete(att.parked, p)
+							parked = false
+						}
+						att.inUni[p] = rs
+						att.streamMu.Unlock()
+						c.mu.Unlock()
+						return rt, cfg, 0
+					}
+				}
 			}
 		}
 
@@ -1443,12 +1835,58 @@ func cloneTLSConfig(in *tls.Config) *tls.Config {
 	return out
 }
 
-func clientCapabilities() Capabilities {
+func resolveE2EEProfiles(cfg Config) []string {
+	out := make([]string, 0, len(cfg.E2EEProfiles)+1)
+	for _, p := range cfg.E2EEProfiles {
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if cfg.AllowPlaintextDev {
+		log.Printf("quicaudio: WARNING: AllowPlaintextDev enabled (%s); do not use in production", PlainDevProfile)
+		if !slices.Contains(out, PlainDevProfile) {
+			out = append(out, PlainDevProfile)
+		}
+	}
+	return out
+}
+
+func clientCapabilities(e2eeProfiles []string) Capabilities {
+	profiles := e2eeProfiles
+	if profiles == nil {
+		profiles = []string{}
+	}
 	return Capabilities{
 		Codecs:       []string{"opus"},
 		DredProfiles: []string{},
-		E2EEProfiles: []string{},
+		E2EEProfiles: profiles,
 	}
+}
+
+func validateAttachmentParams(flows *Flows, maxAudioMsg uint32) (flowRTP, flowRTCP uint64, maxAudioRTP int, err error) {
+	flowRTP = FlowRTP
+	flowRTCP = FlowRTCP
+	if flows != nil {
+		if flows.RTP > MaxQUICVarint {
+			return 0, 0, 0, fmt.Errorf("quicaudio: RTP flow ID %d exceeds QUIC varint maximum", flows.RTP)
+		}
+		if flows.RTCP > MaxQUICVarint {
+			return 0, 0, 0, fmt.Errorf("quicaudio: RTCP flow ID %d exceeds QUIC varint maximum", flows.RTCP)
+		}
+		if flows.RTP == flows.RTCP {
+			return 0, 0, 0, fmt.Errorf("quicaudio: RTP and RTCP flow IDs must be distinct (%d)", flows.RTP)
+		}
+		flowRTP = flows.RTP
+		flowRTCP = flows.RTCP
+	}
+	maxAudioRTP = MaxAudioRTP
+	if maxAudioMsg != 0 {
+		if maxAudioMsg < MinAudioRTP || maxAudioMsg > MaxAudioRTP {
+			return 0, 0, 0, fmt.Errorf("quicaudio: negotiated max_audio_message %d out of range [%d, %d]", maxAudioMsg, MinAudioRTP, MaxAudioRTP)
+		}
+		maxAudioRTP = int(maxAudioMsg)
+	}
+	return flowRTP, flowRTCP, maxAudioRTP, nil
 }
 
 func resolveRequestedModes(cfg Config) (uplink, downlink string, err error) {
@@ -1479,6 +1917,12 @@ func resolveRequestedModes(cfg Config) (uplink, downlink string, err error) {
 func negotiateDirections(reqUp, reqDown, repMode, repUp, repDown string) (effUp, effDown string, err error) {
 	if repMode != "" && repMode != RTPModeStream && repMode != RTPModeDatagram {
 		return "", "", fmt.Errorf("quicaudio: unknown rtp_mode %q", repMode)
+	}
+	if repUp != "" && repUp != RTPModeStream && repUp != RTPModeDatagram {
+		return "", "", fmt.Errorf("quicaudio: unknown uplink_rtp_mode %q", repUp)
+	}
+	if repDown != "" && repDown != RTPModeStream && repDown != RTPModeDatagram {
+		return "", "", fmt.Errorf("quicaudio: unknown downlink_rtp_mode %q", repDown)
 	}
 	up := repUp
 	if up == "" {
