@@ -161,7 +161,7 @@ func TestFastJoinCallRequestPath(t *testing.T) {
 
 	client := newTestClient(t, coordinator.ApiURL(srv.URL),
 		coordinator.WithJoinQuery(map[string][]string{"sfu_id": {"sfu-2"}}))
-	resp, err := client.FastJoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{Location: "auto"})
+	resp, err := client.FastJoinCall(context.Background(), "default", "the-call", models.FastJoinCallRequest{JoinCallRequest: models.JoinCallRequest{Location: "auto"}})
 	require.NoError(t, err)
 
 	require.Equal(t, "/api/v2/video/call/default/the-call/fast_join", path)
@@ -189,7 +189,7 @@ func TestFastJoinCallNotFound(t *testing.T) {
 	defer srv.Close()
 
 	client := newTestClient(t, coordinator.ApiURL(srv.URL))
-	_, err := client.FastJoinCall(context.Background(), "default", "the-call", models.JoinCallRequest{})
+	_, err := client.FastJoinCall(context.Background(), "default", "the-call", models.FastJoinCallRequest{})
 	require.Error(t, err)
 	require.True(t, coordinator.IsNotFound(err))
 	require.False(t, coordinator.IsUnknownUser(err))

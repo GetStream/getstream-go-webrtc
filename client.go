@@ -714,12 +714,13 @@ func newClient(apiKey string, user User, token TokenProvider, o options) (*Clien
 	}
 	c.wsReady = make(chan struct{})
 	if o.withCoordinatorWS {
+		var details models.ConnectUserDetailsRequest
+		if d := c.connectUserDetails(); d != nil {
+			details = *d
+		}
 		auth := models.WSAuthMessage{
-			UserDetails: models.ConnectUserDetailsRequest{
-				ID:   userID,
-				Name: nonEmpty(user.Name),
-			},
-			Token: tok,
+			UserDetails: details,
+			Token:       tok,
 		}
 		c.wsCtx, c.wsCancel = context.WithCancel(context.Background())
 		c.wsDone = make(chan struct{})
@@ -918,6 +919,18 @@ func extractUserID(token string) string {
 		return id
 	}
 	return ""
+}
+
+// connectUserDetails are the user details of the websocket connect, which creates the user
+// if the coordinator has never seen it. fast_join sends them too, since it can get there first.
+func (c *Client) connectUserDetails() *models.ConnectUserDetailsRequest {
+	if c.UserID == "" {
+		return nil
+	}
+	return &models.ConnectUserDetailsRequest{
+		ID:   c.UserID,
+		Name: nonEmpty(c.User.Name),
+	}
 }
 
 func nonEmpty(s string) *string {
@@ -1164,8 +1177,12 @@ func (c *Client) fastJoinCoordinator(
 	c.Tracing.Load().Emit(rtcstats.CoordinatorConnectEvent, joinCallRequest)
 	start := time.Now()
 	joinCtx := jointrace.WithStep(ctx, rec, jointrace.CoordFastJoin, jointrace.PeerCoordinator)
+	req := models.FastJoinCallRequest{
+		JoinCallRequest: joinCallRequest,
+		UserDetails:     c.connectUserDetails(),
+	}
 	result, err := retryJoin(joinCtx, c, joinCallRequest, func(ctx context.Context) (models.FastJoinCallResponse, error) {
-		return c.CoordinatorClientInterface.FastJoinCall(ctx, callType, id, joinCallRequest)
+		return c.CoordinatorClientInterface.FastJoinCall(ctx, callType, id, req)
 	})
 	if err != nil {
 		return nil, err
