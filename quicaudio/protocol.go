@@ -1,6 +1,6 @@
 // Package quicaudio implements a Go client for the QuicAudio media transport
 // (ALPN "quic-audio/1"), supporting reliable unidirectional QUIC RTP streams
-// ("stream-v1") with automatic fallback to QUIC DATAGRAM framing ("datagram-v1").
+// ("stream-v1"), QUIC DATAGRAM framing ("datagram-v1"), and per-direction hybrid mode.
 package quicaudio
 
 import (
@@ -13,7 +13,6 @@ import (
 	"github.com/quic-go/quic-go/quicvarint"
 )
 
-// Wire constants matching the QuicAudio protocol specification and SFU implementations.
 const (
 	ALPN               = "quic-audio/1"
 	PlainDevProfile    = "qa-plain-dev/0"
@@ -58,12 +57,11 @@ func AppendStreamPreface(dst []byte, p StreamPreface) []byte {
 	dst = append(dst, StreamMagic...)
 	dst = binary.BigEndian.AppendUint32(dst, p.TrackID)
 	dst = binary.BigEndian.AppendUint32(dst, p.SourceEpoch)
-	dst = binary.BigEndian.AppendUint32(dst, p.SpeechEpoch)
-	return dst
+	return binary.BigEndian.AppendUint32(dst, p.SpeechEpoch)
 }
 
-// ReadStreamPreface reads and validates the 16-byte stream preface from r.
-// It preserves underlying stream reset errors rather than masking them as ErrUnexpectedEOF.
+// ReadStreamPreface reads and validates the 16-byte stream preface from r,
+// preserving underlying QUIC stream reset errors.
 func ReadStreamPreface(r io.Reader) (StreamPreface, error) {
 	var buf [StreamPrefaceLen]byte
 	if _, err := io.ReadFull(r, buf[:]); err != nil {
@@ -79,21 +77,18 @@ func ReadStreamPreface(r io.Reader) (StreamPreface, error) {
 	}, nil
 }
 
-// IsRTCP reports whether p is an RTCP packet per RFC 5761 demultiplexing.
+// IsRTCP reports whether p is an RTCP packet per RFC 5761.
 func IsRTCP(p []byte) bool {
 	return len(p) >= 2 && p[1] >= 192 && p[1] <= 223
 }
 
-// ValidAudioRTP checks RTP v2 header, CSRC list, extension, padding, non-RTCP,
-// non-empty payload, and bounds [MinAudioRTP, maxLen].
+// ValidAudioRTP validates RTP v2 header, CSRC list, extension, padding, non-RTCP,
+// non-empty payload, and length in [MinAudioRTP, maxLen].
 func ValidAudioRTP(pkt []byte, maxLen int) bool {
 	if maxLen <= 0 || maxLen > MaxAudioRTP {
 		maxLen = MaxAudioRTP
 	}
-	if len(pkt) < MinAudioRTP || len(pkt) > maxLen {
-		return false
-	}
-	if IsRTCP(pkt) || pkt[0]>>6 != 2 {
+	if len(pkt) < MinAudioRTP || len(pkt) > maxLen || IsRTCP(pkt) || pkt[0]>>6 != 2 {
 		return false
 	}
 	off := 12 + 4*int(pkt[0]&0x0f)
@@ -120,14 +115,10 @@ func ValidAudioRTP(pkt []byte, maxLen int) bool {
 	return off < end
 }
 
-// ValidStreamRTP checks RTP v2 structure and bounds [MinAudioRTP, MaxAudioRTP]
-// for a stream-v1 RTP record.
-func ValidStreamRTP(pkt []byte) bool {
-	return ValidAudioRTP(pkt, MaxAudioRTP)
-}
+// ValidStreamRTP validates an RTP packet for stream-v1 framing.
+func ValidStreamRTP(pkt []byte) bool { return ValidAudioRTP(pkt, MaxAudioRTP) }
 
-// AppendFlowDatagram builds `varint flow_id | packet`, returning ErrInvalidFlow if
-// flow exceeds MaxQUICVarint (2^62 - 1).
+// AppendFlowDatagram builds `varint flow_id | packet`, returning ErrInvalidFlow if flow > MaxQUICVarint.
 func AppendFlowDatagram(dst []byte, flow uint64, pkt []byte) ([]byte, error) {
 	if flow > MaxQUICVarint {
 		return dst, ErrInvalidFlow
@@ -138,10 +129,7 @@ func AppendFlowDatagram(dst []byte, flow uint64, pkt []byte) ([]byte, error) {
 // ParseFlowDatagram splits a QUIC DATAGRAM into flow ID and packet.
 func ParseFlowDatagram(d []byte) (uint64, []byte, error) {
 	v, n, err := quicvarint.Parse(d)
-	if err != nil {
-		return 0, nil, ErrTruncated
-	}
-	if n == len(d) {
+	if err != nil || n == len(d) {
 		return 0, nil, ErrTruncated
 	}
 	return v, d[n:], nil
@@ -185,8 +173,6 @@ func AppendRFC4571(dst, pkt []byte) ([]byte, error) {
 	return append(dst, pkt...), nil
 }
 
-// readRFC4571Range reads the next non-null RFC 4571 frame with length in [minLen, maxLen],
-// enforcing bounds before allocation and preserving underlying stream reset errors.
 func readRFC4571Range(r io.Reader, minLen, maxLen int, outOfRangeErr error) ([]byte, error) {
 	for {
 		var l [2]byte
@@ -212,14 +198,11 @@ func readRFC4571Range(r io.Reader, minLen, maxLen int, outOfRangeErr error) ([]b
 }
 
 // ReadRFC4571 reads the next non-null RFC 4571 frame, enforcing maxLen before allocation.
-// It preserves underlying stream reset errors rather than masking them as ErrUnexpectedEOF.
 func ReadRFC4571(r io.Reader, maxLen int) ([]byte, error) {
 	return readRFC4571Range(r, 1, maxLen, ErrTooLong)
 }
 
-// ReadStreamRecord reads the next non-null RFC 4571 RTP record from a stream-v1
-// unidirectional stream, rejecting lengths below MinAudioRTP or above MaxAudioRTP
-// before allocation and preserving stream reset errors.
+// ReadStreamRecord reads the next non-null stream-v1 RTP record in [MinAudioRTP, MaxAudioRTP].
 func ReadStreamRecord(r io.Reader) ([]byte, error) {
 	return readRFC4571Range(r, MinAudioRTP, MaxAudioRTP, ErrInvalidRecord)
 }
@@ -256,7 +239,6 @@ func MarshalControl(typ, requestID string, body any) ([]byte, error) {
 	return json.Marshal(Envelope{V: 1, Type: typ, RequestID: requestID, Body: b})
 }
 
-// Capabilities describes codecs and features offered by a client.
 type Capabilities struct {
 	Codecs       []string `json:"codecs"`
 	DredProfiles []string `json:"dred_profiles"`
@@ -264,7 +246,6 @@ type Capabilities struct {
 	RTCPFB       []string `json:"rtcp_fb,omitempty"`
 }
 
-// TrackInfo describes a published audio track.
 type TrackInfo struct {
 	TrackID       uint32  `json:"track_id"`
 	ParticipantID string  `json:"participant_id"`
@@ -276,20 +257,17 @@ type TrackInfo struct {
 	DredProfile   *string `json:"dred_profile"`
 }
 
-// RTPExtensionMap maps an RTP header extension ID to its URI.
 type RTPExtensionMap struct {
 	ID      uint8  `json:"id"`
 	URI     string `json:"uri"`
 	Mutable bool   `json:"mutable"`
 }
 
-// Flows carries QUIC datagram flow IDs for RTP and RTCP.
 type Flows struct {
 	RTP  uint64 `json:"rtp"`
 	RTCP uint64 `json:"rtcp"`
 }
 
-// Join is the body of MEDIA_JOIN.
 type Join struct {
 	Token           string       `json:"token"`
 	Room            string       `json:"room"`
@@ -303,7 +281,6 @@ type Join struct {
 	DownlinkRTPMode string       `json:"downlink_rtp_mode,omitempty"`
 }
 
-// Joined is the body of MEDIA_JOINED.
 type Joined struct {
 	SessionID            string     `json:"session_id"`
 	MediaSessionID       string     `json:"media_session_id"`
@@ -327,7 +304,6 @@ type Joined struct {
 	DownlinkRTPMode      string     `json:"downlink_rtp_mode,omitempty"`
 }
 
-// Hello is the body of MEDIA_HELLO (one-step re-attachment using a saved grant).
 type Hello struct {
 	MediaSessionID       string       `json:"media_session_id"`
 	Grant                string       `json:"grant"`
@@ -343,7 +319,6 @@ type Hello struct {
 	DownlinkRTPMode      string       `json:"downlink_rtp_mode,omitempty"`
 }
 
-// Ready is the body of MEDIA_READY.
 type Ready struct {
 	AttachmentID         string     `json:"attachment_id"`
 	AttachmentGeneration string     `json:"attachment_generation"`
@@ -359,7 +334,6 @@ type Ready struct {
 	DownlinkRTPMode      string     `json:"downlink_rtp_mode,omitempty"`
 }
 
-// TrackConfig is the body of TRACK_CONFIG.
 type TrackConfig struct {
 	State         string            `json:"state"`
 	TrackID       uint32            `json:"track_id"`
@@ -379,52 +353,41 @@ type TrackConfig struct {
 	E2EEProfile   string            `json:"e2ee_profile"`
 }
 
-// MediaCancel is the body of MEDIA_CANCEL.
 type MediaCancel struct {
 	TrackID     uint32 `json:"track_id"`
 	SourceEpoch uint32 `json:"source_epoch"`
 	SpeechEpoch uint32 `json:"speech_epoch"`
 }
 
-// parseMediaCancel decodes MediaCancel and checks presence of all three required fields,
-// since 0 is a legal value for each field.
 func parseMediaCancel(raw json.RawMessage) (MediaCancel, error) {
-	var fields struct {
+	var f struct {
 		TrackID     *uint32 `json:"track_id"`
 		SourceEpoch *uint32 `json:"source_epoch"`
 		SpeechEpoch *uint32 `json:"speech_epoch"`
 	}
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if err := json.Unmarshal(raw, &f); err != nil {
 		return MediaCancel{}, err
 	}
-	if fields.TrackID == nil || fields.SourceEpoch == nil || fields.SpeechEpoch == nil {
+	if f.TrackID == nil || f.SourceEpoch == nil || f.SpeechEpoch == nil {
 		return MediaCancel{}, errors.New("MEDIA_CANCEL missing required field")
 	}
-	return MediaCancel{
-		TrackID:     *fields.TrackID,
-		SourceEpoch: *fields.SourceEpoch,
-		SpeechEpoch: *fields.SpeechEpoch,
-	}, nil
+	return MediaCancel{TrackID: *f.TrackID, SourceEpoch: *f.SourceEpoch, SpeechEpoch: *f.SpeechEpoch}, nil
 }
 
-// Nonce is the body of PING and PONG.
 type Nonce struct {
 	Nonce string `json:"nonce"`
 }
 
-// Error is the body of ERROR.
 type Error struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
 }
 
-// Close is the body of CLOSE.
 type Close struct {
 	Reason string `json:"reason"`
 }
 
-// Replaced is the body of REPLACED.
 type Replaced struct {
 	AttachmentGeneration string `json:"attachment_generation"`
 }
