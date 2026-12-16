@@ -76,7 +76,7 @@ type Client struct {
 	propSSRC          uint32
 
 	reconnectMu sync.Mutex
-	cancelMu    sync.Mutex
+	cancelSlot  chan struct{}
 	attemptSeq  atomic.Uint64
 
 	doneOnce   sync.Once
@@ -130,6 +130,10 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 
+	if joined.AttachmentID == "" || joined.MediaSessionID == "" || joined.SessionID == "" {
+		_ = conn.CloseWithError(1, "missing session identity")
+		return nil, errors.New("quicaudio: incomplete MEDIA_JOINED")
+	}
 	attGen := uint64(1)
 	if joined.AttachmentGeneration != "" {
 		parsed, parseErr := strconv.ParseUint(joined.AttachmentGeneration, 10, 64)
@@ -151,7 +155,8 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	c := &Client{
 		cfg: cfg, tlsCfg: tlsCfg, reqUplink: reqUp, reqDownlink: reqDown,
 		e2eeProfiles: e2eeProfiles, allowPlaintextDev: cfg.AllowPlaintextDev, propSSRC: ssrc,
-		doneCh: make(chan struct{}), cbCh: make(chan func(), callbackQueueSize), cbStop: make(chan struct{}),
+		cancelSlot: make(chan struct{}, 1),
+		doneCh:     make(chan struct{}), cbCh: make(chan func(), callbackQueueSize), cbStop: make(chan struct{}),
 		att: att, grant: joined.Grant, mediaSessionID: joined.MediaSessionID,
 		endpointGeneration: endpointGen, attachmentGen: attGen,
 		effUplink: att.uplinkMode, effDownlink: att.downlinkMode,
@@ -255,13 +260,17 @@ func (c *Client) WriteOpus(payload []byte, samples uint32, marker bool) error {
 // CancelSpeech serializes speech-epoch advancement with MEDIA_CANCEL transmission,
 // flushes the local track queue, and sends STOP_SENDING(0x5101) on the old uni stream.
 func (c *Client) CancelSpeech(ctx context.Context, trackID uint32) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case c.cancelSlot <- struct{}{}:
+		defer func() { <-c.cancelSlot }()
+	}
+	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
 		return err
 	}
-	c.cancelMu.Lock()
-	defer c.cancelMu.Unlock()
-
-	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return errors.New("quicaudio: client closed")
@@ -367,6 +376,8 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		retiredPrimary, c.primaryLocal = c.primaryLocal, nil
 	}
 	c.att, c.effUplink, c.effDownlink = newAtt, newAtt.uplinkMode, newAtt.downlinkMode
+	// Register all readers before Close can observe the replacement and wait on it.
+	c.startAttachmentLoops(newAtt)
 	c.mu.Unlock()
 
 	if retiredPrimary != nil {
@@ -379,7 +390,6 @@ func (c *Client) Reconnect(ctx context.Context) error {
 		oldAtt.shutdown(false, "reattached")
 	}
 
-	c.startAttachmentLoops(newAtt)
 	return nil
 }
 
@@ -422,7 +432,7 @@ func (c *Client) drainTracksLocked() []*RemoteTrack {
 
 func (c *Client) failAttachment(att *attachment, reason string) {
 	att.failOnce.Do(func() {
-		att.stopTransport(reason)
+		att.closed.Store(true)
 		c.mu.Lock()
 		var tracks []*RemoteTrack
 		if c.att == att && !c.closed {
@@ -432,6 +442,8 @@ func (c *Client) failAttachment(att *attachment, reason string) {
 		for _, rt := range tracks {
 			rt.close()
 		}
+		// AttachmentDone must not wake readers with stale speech still queued.
+		att.stopTransport(reason)
 	})
 }
 
@@ -456,7 +468,10 @@ func (c *Client) callbackLoop() {
 
 func (c *Client) enqueueCallback(att *attachment, fn func()) {
 	wrapped := func() {
-		if !att.closed.Load() && !c.isClosed() {
+		c.mu.Lock()
+		current := c.att == att && !c.closed && !att.closed.Load()
+		c.mu.Unlock()
+		if current {
 			fn()
 		}
 	}
@@ -469,13 +484,13 @@ func (c *Client) enqueueCallback(att *attachment, fn func()) {
 
 func (c *Client) startAttachmentLoops(att *attachment) {
 	att.wg.Add(3)
-	go c.controlReadLoop(att)
-	go c.pingLoop(att)
-	go c.datagramReadLoop(att)
 	if att.downlinkMode == RTPModeStream {
 		att.wg.Add(1)
 		go c.acceptUniLoop(att)
 	}
+	go c.pingLoop(att)
+	go c.datagramReadLoop(att)
+	go c.controlReadLoop(att)
 }
 
 func (c *Client) controlReadLoop(att *attachment) {
@@ -661,13 +676,7 @@ func (c *Client) datagramReadLoop(att *attachment) {
 		if rt == nil {
 			continue
 		}
-		attGen, cfg, _, _, _, closed := rt.state()
-		if closed || attGen != att.gen || cfg.SSRC != ssrc || cfg.PayloadType != pt {
-			continue
-		}
-		owned := make([]byte, len(pkt))
-		copy(owned, pkt)
-		rt.pushDatagram(att.gen, owned)
+		rt.pushDatagram(att.gen, ssrc, pt, pkt)
 	}
 }
 
@@ -737,7 +746,7 @@ func (c *Client) serveUniStream(att *attachment, rs *quic.ReceiveStream) {
 			rs.CancelRead(quic.StreamErrorCode(StreamInvalid))
 			return
 		}
-		switch rt.pushStream(att.ctx, att.gen, preface.SourceEpoch, preface.SpeechEpoch, pkt) {
+		switch rt.pushStream(att.ctx, att.gen, cfg, preface.SpeechEpoch, pkt) {
 		case pushOK:
 		case pushObsolete:
 			rs.CancelRead(quic.StreamErrorCode(StreamObsolete))
@@ -785,7 +794,7 @@ func (c *Client) classifyUniStream(att *attachment, p StreamPreface, rs *quic.Re
 	if att.closed.Load() || c.closed || c.att != att {
 		return nil, TrackConfig{}, quic.StreamErrorCode(StreamRetired), nil
 	}
-	if att.inUni[p] != nil || (!*parked && att.parked[p] != nil) {
+	if !*parked && att.parked[p] != nil {
 		return nil, TrackConfig{}, quic.StreamErrorCode(StreamInvalid), nil
 	}
 	if track, ok := c.tracks[p.TrackID]; ok {
@@ -799,6 +808,10 @@ func (c *Client) classifyUniStream(att *attachment, p StreamPreface, rs *quic.Re
 					return nil, TrackConfig{}, quic.StreamErrorCode(StreamObsolete), nil
 				}
 				if p.SpeechEpoch == curEpoch {
+					// A reset quarantines the epoch before its reader unregisters.
+					if att.inUni[p] != nil {
+						return nil, TrackConfig{}, quic.StreamErrorCode(StreamInvalid), nil
+					}
 					if *parked {
 						delete(att.parked, p)
 						*parked = false

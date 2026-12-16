@@ -411,11 +411,12 @@ func readControlWithContext(ctx context.Context, ctl *quic.Stream) (Envelope, er
 	}
 	_ = ctl.SetReadDeadline(dl)
 	stop := context.AfterFunc(ctx, func() { _ = ctl.SetReadDeadline(time.Now()) })
-	defer func() {
-		stop()
-		_ = ctl.SetReadDeadline(time.Time{})
-	}()
 	raw, err := ReadControlRecord(ctl)
+	// Once cancellation has started, its deadline could land on the live reader.
+	if !stop() {
+		return Envelope{}, ctx.Err()
+	}
+	_ = ctl.SetReadDeadline(time.Time{})
 	if err != nil {
 		if ctx.Err() != nil {
 			return Envelope{}, ctx.Err()

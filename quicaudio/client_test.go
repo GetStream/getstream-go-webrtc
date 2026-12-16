@@ -933,6 +933,8 @@ func TestClientReconnectFreshAuthorizationBoundary(t *testing.T) {
 
 	close(drop1)
 	<-att1Done
+	_, stillAuthorized := client.Track(5)
+	require.False(t, stillAuthorized)
 	_, err = rt1.ReadRTP(ctx)
 	require.ErrorIs(t, err, io.EOF)
 	select {
@@ -972,7 +974,7 @@ func TestClientObsoleteStreamResetFlushesBeforeControl(t *testing.T) {
 	defer cancel()
 
 	const trackID, sourceEpoch, subSSRC uint32 = 42, 7, 0x99887766
-	firstRead, resetSent, reopenRejected := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	firstRead, quarantined, reopenRejected := make(chan struct{}), make(chan struct{}), make(chan struct{})
 
 	srv.serveJoin(ctx, func(conn *quic.Conn, ctl *quic.Stream, env quicaudio.Envelope) {
 		sendCtl(t, ctl, "MEDIA_JOINED", env.RequestID, defaultJoined(quicaudio.RTPModeStream, nil))
@@ -985,8 +987,12 @@ func TestClientObsoleteStreamResetFlushesBeforeControl(t *testing.T) {
 
 		<-firstRead
 		st0.CancelWrite(quic.StreamErrorCode(quicaudio.StreamObsolete))
-		close(resetSent)
-
+		// Different QUIC streams can overtake RESET_STREAM on the wire.
+		select {
+		case <-quarantined:
+		case <-ctx.Done():
+			return
+		}
 		reopen := openDownlink(t, ctx, conn, quicaudio.StreamPreface{TrackID: trackID, SourceEpoch: sourceEpoch})
 		waitStopSending(t, reopen, quic.StreamErrorCode(quicaudio.StreamObsolete))
 		close(reopenRejected)
@@ -1012,8 +1018,13 @@ func TestClientObsoleteStreamResetFlushesBeforeControl(t *testing.T) {
 	require.Equal(t, []byte("pkt-0-1"), p1[12:])
 
 	close(firstRead)
-	<-resetSent
-	<-reopenRejected
+	require.Eventually(t, rt.QuarantinedForTest, time.Second, time.Millisecond)
+	close(quarantined)
+	select {
+	case <-reopenRejected:
+	case <-ctx.Done():
+		t.Fatal("obsolete stream was not rejected")
+	}
 
 	next, err := rt.ReadRTP(ctx)
 	require.NoError(t, err)
@@ -1055,4 +1066,69 @@ func TestClientRejectsUnsolicitedAndMalformedDirectionModes(t *testing.T) {
 			srv.wg.Wait()
 		})
 	}
+}
+
+func TestDialRejectsMissingSessionIdentity(t *testing.T) {
+	srv := newTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	srv.serveJoin(ctx, func(conn *quic.Conn, ctl *quic.Stream, env quicaudio.Envelope) {
+		sendCtl(t, ctl, "MEDIA_JOINED", env.RequestID, nil)
+		<-conn.Context().Done()
+	})
+	client, err := quicaudio.Dial(ctx, srv.dialCfg("missing"))
+	if client != nil {
+		_ = client.Close()
+	}
+	require.Error(t, err)
+	srv.wg.Wait()
+}
+
+func TestCloseDuringReplacement(t *testing.T) {
+	srv := newTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	srv.serveJoin(ctx, func(_ *quic.Conn, ctl *quic.Stream, env quicaudio.Envelope) {
+		sendCtl(t, ctl, "MEDIA_JOINED", env.RequestID, defaultJoined(quicaudio.RTPModeStream, nil))
+		conn, ctl2, ok := srv.acceptControl(ctx)
+		if !ok {
+			return
+		}
+		hello := readCtl(t, ctl2)
+		sendCtl(t, ctl2, "MEDIA_READY", hello.RequestID, defaultReady("2", quicaudio.RTPModeStream, nil))
+		<-conn.Context().Done()
+	})
+	c, err := quicaudio.Dial(ctx, srv.dialCfg("replace"))
+	require.NoError(t, err)
+	first := c.AttachmentDone()
+	reconnected := make(chan error, 1)
+	go func() { reconnected <- c.Reconnect(ctx) }()
+	select {
+	case <-first:
+	case <-ctx.Done():
+		t.Fatal("first attachment still live")
+	}
+	second := c.AttachmentDone()
+	require.NoError(t, c.Close())
+	require.NoError(t, <-reconnected)
+	select {
+	case <-second:
+	default:
+		t.Fatal("replacement survived Close")
+	}
+	srv.wg.Wait()
+}
+
+func TestCancelHandshakeWhileWaitingForJoined(t *testing.T) {
+	srv := newTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	srv.serveJoin(ctx, func(conn *quic.Conn, _ *quic.Stream, _ quicaudio.Envelope) {
+		cancel()
+		<-conn.Context().Done()
+	})
+	client, err := quicaudio.Dial(ctx, srv.dialCfg("cancel"))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, client)
+	srv.wg.Wait()
 }

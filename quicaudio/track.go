@@ -113,7 +113,7 @@ func (t *RemoteTrack) ReadRTP(ctx context.Context) ([]byte, error) {
 	}
 }
 
-func (t *RemoteTrack) pushStream(ctx context.Context, attGen uint64, sourceEpoch, speechEpoch uint32, pkt []byte) pushResult {
+func (t *RemoteTrack) pushStream(ctx context.Context, attGen uint64, cfg TrackConfig, speechEpoch uint32, pkt []byte) pushResult {
 	var timer *time.Timer
 	defer func() {
 		if timer != nil {
@@ -123,7 +123,8 @@ func (t *RemoteTrack) pushStream(ctx context.Context, attGen uint64, sourceEpoch
 
 	for {
 		t.mu.Lock()
-		if t.closed || t.attGen != attGen || t.cfg.SourceEpoch != sourceEpoch || t.speechEpoch != speechEpoch ||
+		if t.closed || t.attGen != attGen || t.cfg.SourceEpoch != cfg.SourceEpoch || t.cfg.SSRC != cfg.SSRC ||
+			t.cfg.PayloadType != cfg.PayloadType || t.speechEpoch != speechEpoch ||
 			(t.quarantined && speechEpoch <= t.quarantinedEpoch) {
 			t.mu.Unlock()
 			return pushObsolete
@@ -157,9 +158,9 @@ func (t *RemoteTrack) pushStream(ctx context.Context, attGen uint64, sourceEpoch
 	}
 }
 
-func (t *RemoteTrack) pushDatagram(attGen uint64, pkt []byte) {
+func (t *RemoteTrack) pushDatagram(attGen uint64, ssrc uint32, pt uint8, pkt []byte) {
 	t.mu.Lock()
-	if t.closed || t.attGen != attGen {
+	if t.closed || t.attGen != attGen || t.cfg.SSRC != ssrc || t.cfg.PayloadType != pt {
 		t.mu.Unlock()
 		return
 	}
@@ -167,7 +168,7 @@ func (t *RemoteTrack) pushDatagram(attGen uint64, pkt []byte) {
 		t.queue[0] = nil
 		t.queue = t.queue[1:]
 	}
-	t.queue = append(t.queue, pkt)
+	t.queue = append(t.queue, append([]byte(nil), pkt...))
 	t.mu.Unlock()
 	select {
 	case t.notify <- struct{}{}:
