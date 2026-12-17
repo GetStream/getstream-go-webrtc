@@ -1119,6 +1119,54 @@ func TestCloseDuringReplacement(t *testing.T) {
 	srv.wg.Wait()
 }
 
+func TestCloseDuringReconnectHandshakeLeavesOnReplacement(t *testing.T) {
+	srv := newTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	helloSeen, clientClosed := make(chan struct{}), make(chan struct{})
+	gotClose := make(chan quicaudio.Close, 1)
+	srv.serveJoin(ctx, func(_ *quic.Conn, ctl *quic.Stream, env quicaudio.Envelope) {
+		sendCtl(t, ctl, "MEDIA_JOINED", env.RequestID, defaultJoined(quicaudio.RTPModeStream, nil))
+		conn, ctl2, ok := srv.acceptControl(ctx)
+		if !ok {
+			return
+		}
+		defer func() { _ = conn.CloseWithError(0, "done") }()
+		hello := readCtl(t, ctl2)
+		close(helloSeen)
+		<-clientClosed
+		// The server has made generation 2 current; the CLOSE sent on generation 1 is moot.
+		sendCtl(t, ctl2, "MEDIA_READY", hello.RequestID, defaultReady("2", quicaudio.RTPModeStream, nil))
+		for {
+			raw, err := quicaudio.ReadControlRecord(ctl2)
+			if err != nil {
+				return
+			}
+			if e, err := quicaudio.ParseControl(raw); err == nil && e.Type == "CLOSE" {
+				var body quicaudio.Close
+				_ = json.Unmarshal(e.Body, &body)
+				gotClose <- body
+				return
+			}
+		}
+	})
+	c, err := quicaudio.Dial(ctx, srv.dialCfg("close-mid-reconnect"))
+	require.NoError(t, err)
+	reconnected := make(chan error, 1)
+	go func() { reconnected <- c.Reconnect(ctx) }()
+	<-helloSeen
+	require.NoError(t, c.Close())
+	close(clientClosed)
+	require.Error(t, <-reconnected)
+	select {
+	case body := <-gotClose:
+		require.Equal(t, "leave", body.Reason)
+	case <-ctx.Done():
+		t.Fatal("replacement attachment closed without CLOSE leave")
+	}
+	srv.wg.Wait()
+}
+
 func TestCancelHandshakeWhileWaitingForJoined(t *testing.T) {
 	srv := newTestServer(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

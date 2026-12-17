@@ -358,7 +358,9 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		newAtt.shutdown(false, "client closed")
+		// The server already made this attachment current, so Close's CLOSE on the old one
+		// was ignored; leave here or the session lingers for the reattach grace.
+		newAtt.shutdown(true, "leave")
 		return errors.New("quicaudio: client closed")
 	}
 	oldAtt, oldTracks := c.att, c.drainTracksLocked()
