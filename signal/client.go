@@ -274,12 +274,22 @@ func (c *Client) getFastJoinRPCClient(cred models.Credentials) sfu_signal_rpc.Fa
 	if c.format == websocket.FormatText {
 		clientCreator = sfu_signal_rpc.NewFastJoinServerJSONClient
 	}
-	return clientCreator(cred.Server.URL, c.rpcHTTPClient(), c.rpcClientOptions(cred)...)
+	// FastJoin gets longer than the other RPCs: it is the whole join (a ~7 KB request, the SFU
+	// creating the participant and both answers) and, on a lossy link, a new TCP connection
+	// whose SYN retransmits alone take 1 s, then 3 s.
+	httpClient := c.rpcHTTPClient()
+	httpClient.Timeout = FastJoinRPCTimeout
+	return clientCreator(cred.Server.URL, httpClient, c.rpcClientOptions(cred)...)
 }
+
+// FastJoinRPCTimeout bounds the FastJoin request; other signalling RPCs get rpcTimeout.
+const FastJoinRPCTimeout = 10 * time.Second
+
+const rpcTimeout = 5 * time.Second
 
 func (c *Client) rpcHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout:   5 * time.Second,
+		Timeout:   rpcTimeout,
 		Transport: rtretry.NewRoundTripperRetryer(c.transport),
 	}
 }

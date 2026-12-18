@@ -44,6 +44,7 @@ type JoinOption func(*joinOptions)
 
 type joinOptions struct {
 	externalRTCP          bool
+	externalAudioNACK     bool
 	sessionID             string
 	subscriber            Subscriber
 	reconnectDetails      *sfu_events.ReconnectDetails
@@ -107,6 +108,15 @@ func WithOnTrack(onTrack Subscriber) JoinOption {
 func WithExternalRTCP() JoinOption {
 	return func(o *joinOptions) {
 		o.externalRTCP = true
+	}
+}
+
+// WithExternalAudioNACK keeps audio NACK negotiated on the subscriber but leaves out the
+// SDK's audio NACK generator: the caller sends NACKs itself (OnTrackReceived.WriteRTCP),
+// for example from its own jitter buffer. Video NACK, reports and TWCC are unchanged.
+func WithExternalAudioNACK() JoinOption {
+	return func(o *joinOptions) {
+		o.externalAudioNACK = true
 	}
 }
 
@@ -319,7 +329,8 @@ type Call struct {
 	Id     string
 	UserID string
 
-	externalRTCP bool
+	externalRTCP      bool
+	externalAudioNACK bool
 
 	mu                       sync.Mutex
 	nextReconnectStrategy    sfu_models.WebsocketReconnectStrategy
@@ -343,6 +354,8 @@ type Call struct {
 
 	GetCred GetCredentialsFunc
 	cred    atomic.Pointer[models.Credentials]
+	// directFastJoin, set by UseSFUFastJoin, is the one SFU a fast join goes to without the coordinator.
+	directFastJoin atomic.Pointer[models.Credentials]
 	// coordinator client
 	cc *Client
 	// signal client
@@ -879,6 +892,15 @@ func (c *Call) UseSFU(cred models.Credentials) {
 	c.SetCredentials(cred)
 }
 
+// UseSFUFastJoin is UseSFU for the fast join: Join sends one FastJoin request straight to
+// this SFU, with these credentials, in place of the coordinator's fast_join and its
+// candidates. As with UseSFU it is for development and tests against a locally running
+// SFU; call it before Join. A join it cannot complete fails rather than trying the
+// coordinator or the legacy join.
+func (c *Call) UseSFUFastJoin(cred models.Credentials) {
+	c.directFastJoin.Store(&cred)
+}
+
 func (c *Call) SetCredentials(cred models.Credentials) {
 	// The token and the TURN passwords are credentials: never log them.
 	c.logger.Debugf("setting credentials for %s (%s)", cred.Server.EdgeName, cred.Server.URL)
@@ -991,7 +1013,7 @@ func (c *Call) Join(ctx context.Context, opts ...JoinOption) (*sfu_events.JoinRe
 	if !reconnecting && c.GetCred == nil && options.flow == JoinFlowFast {
 		start := time.Now()
 		resp, err := c.fastJoin(ctx, opts, options, rec)
-		if err == nil || !fallsBackToLegacy(ctx, err) {
+		if err == nil || !fallsBackToLegacy(ctx, err) || c.directFastJoin.Load() != nil {
 			return resp, err
 		}
 		c.logger.WithField("err", err).Warn("fast join did not work out, joining the legacy way")
@@ -1093,6 +1115,7 @@ func (c *Call) legacyJoin(
 	c.setSessionID(options)
 	c.rememberJoinOptions(opts)
 	c.externalRTCP = options.externalRTCP
+	c.externalAudioNACK = options.externalAudioNACK
 
 	publisherSDP := ""
 	subscriberSDP := ""
@@ -1359,8 +1382,13 @@ func (c *Call) restoreICE(ctx context.Context) error {
 	if pub == nil {
 		return xerr.Wrap(fmt.Errorf("restore ice: publisher: %w", errNoPeerConnection))
 	}
-	if err := pub.ICERestart(); err != nil {
-		return xerr.Wrap(err)
+	// A FAST reconnect replaces the signalling websocket; it says nothing about the media
+	// path. A publisher still connected keeps its ICE session (an ICE restart in pion is
+	// break-before-make: media stops until the new pair works).
+	if pub.PC.ConnectionState() != webrtc.PeerConnectionStateConnected {
+		if err := pub.ICERestart(); err != nil {
+			return xerr.Wrap(err)
+		}
 	}
 	// The SFU's FinishFastReconnect already initiates a subscriber ICE restart
 	// on FAST reconnect. When the subscriber peer connection is still connected

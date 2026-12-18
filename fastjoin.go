@@ -128,6 +128,7 @@ func (c *Call) fastJoin(ctx context.Context, opts []JoinOption, options joinOpti
 	c.setSessionID(options)
 	c.rememberJoinOptions(opts)
 	c.externalRTCP = options.externalRTCP
+	c.externalAudioNACK = options.externalAudioNACK
 	c.trace.setFast(true, options.publishAfterFastJoin())
 
 	type coordResult struct {
@@ -136,6 +137,13 @@ func (c *Call) fastJoin(ctx context.Context, opts []JoinOption, options joinOpti
 	}
 	coordDone := make(chan coordResult, 1)
 	go func() {
+		if direct := c.directFastJoin.Load(); direct != nil {
+			// UseSFUFastJoin: the one SFU the caller named stands in for fast_join's candidates.
+			coordDone <- coordResult{resp: &models.FastJoinCallResponse{Candidates: []models.SFUCandidate{{
+				Server: direct.Server, Token: direct.Token, IceServers: direct.IceServers,
+			}}}}
+			return
+		}
 		resp, err := c.cc.fastJoinCoordinator(ctx, c.Type, c.Id, options.coordinatorRequest(), rec)
 		coordDone <- coordResult{resp, err}
 	}()
@@ -244,6 +252,9 @@ func (c *Call) fastJoinSFU(
 	var failed []string
 	start := time.Now()
 	for round := range fastJoinRounds {
+		if round > 0 && c.directFastJoin.Load() != nil {
+			break // no coordinator to ask for other candidates
+		}
 		if round > 0 {
 			req := options.coordinatorRequest()
 			req.MigratingFromList = &failed
@@ -543,6 +554,22 @@ func (c *Call) fastJoined(
 	go func() {
 		defer close(attached)
 		err := attach.join(c.joinRequestAttach(options), rec)
+		// The media connections do not depend on the websocket: when attaching it only
+		// timed out in transit (a lossy link), dial it again and keep them, rather than
+		// leaving the call without a websocket for the health monitor to repair with a
+		// rejoin that tears down working media. The SFU keeps a participant whose media is
+		// connected waiting for its websocket.
+		for backoff := 250 * time.Millisecond; err != nil && isTransient(err) && c.callCtx.Err() == nil; backoff = min(2*backoff, 2*time.Second) {
+			c.logger.WithField("err", err).WithField("retry_in", backoff).Warn("fast join websocket attach failed, dialling again")
+			select {
+			case <-c.callCtx.Done():
+			case <-time.After(backoff):
+			}
+			if c.callCtx.Err() != nil {
+				break
+			}
+			err = c.dialAttach(attach.client, nil).join(c.joinRequestAttach(options), nil)
+		}
 		if err != nil {
 			c.logger.WithField("err", err).Warn("fast join websocket attach failed")
 		}

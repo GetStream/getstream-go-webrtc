@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -113,14 +114,29 @@ func newSubscriber(c *Call, s Subscriber, peerConfig pc.PeerConfig, beforeSendAn
 	})
 	peerConfig.Registry.Add(statsInterceptor)
 	if !c.externalRTCP {
-		// For sub, only setup nack generator, set max nacks per packet to 3
-		generator, err := nack.NewGeneratorInterceptor(nack.GeneratorMaxNacksPerPacket(3))
+		// For sub, only setup nack generators. Video: every 100 ms, up to 3 NACKs per packet.
+		generator, err := nack.NewGeneratorInterceptor(nack.GeneratorMaxNacksPerPacket(3),
+			nack.GeneratorStreamsFilter(isVideoStream))
+		if err != nil {
+			return nil, xerr.Wrap(err)
+		}
+		// Audio: NACK a gap within 20 ms of seeing it, as browsers do (libwebrtc asks on
+		// detection), and keep asking for ~300 ms; the SFU resends a packet at most once per
+		// min(100 ms, 2 RTT), so the repeats do not multiply retransmissions.
+		audioGenerator, err := nack.NewGeneratorInterceptor(nack.GeneratorInterval(audioNACKInterval),
+			nack.GeneratorMaxNacksPerPacket(audioNACKMaxPerPacket),
+			nack.GeneratorStreamsFilter(func(info *interceptor.StreamInfo) bool { return !isVideoStream(info) }))
 		if err != nil {
 			return nil, xerr.Wrap(err)
 		}
 		peerConfig.MediaEngine.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack"}, webrtc.RTPCodecTypeVideo)
 		peerConfig.MediaEngine.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack", Parameter: "pli"}, webrtc.RTPCodecTypeVideo)
+		// Audio NACK is negotiated only when the SFU offers it for Opus.
+		peerConfig.MediaEngine.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack"}, webrtc.RTPCodecTypeAudio)
 		peerConfig.Registry.Add(generator)
+		if !c.externalAudioNACK {
+			peerConfig.Registry.Add(audioGenerator)
+		}
 		if err := webrtc.ConfigureRTCPReports(peerConfig.Registry); err != nil {
 			return nil, xerr.Wrap(err)
 		}
@@ -363,7 +379,29 @@ func (s *subscriber) OnAnswer(sd webrtc.SessionDescription, negotiationId uint32
 		s.sendAnswerAsync(req)
 		return nil
 	}
-	return s.sendAnswer(req)
+	return s.sendAnswerRetrying(req, func() bool { return false })
+}
+
+// answerRetryBudget bounds how long an answer that did not reach the SFU is sent again.
+const answerRetryBudget = 15 * time.Second
+
+// sendAnswerRetrying sends req again while it fails in transit (isTransient), for up to
+// answerRetryBudget, until a newer answer replaces it (superseded) or the subscriber goes.
+// A lost answer is a signalling problem, not a transport one: it is resent, never turned into
+// an ICE restart of a working connection. Errors from the SFU are returned at once.
+func (s *subscriber) sendAnswerRetrying(req *signal_rpc.SendAnswerRequest, superseded func() bool) error {
+	start := time.Now()
+	backoff := 250 * time.Millisecond
+	for {
+		err := s.sendAnswer(req)
+		if err == nil || !isTransient(err) || time.Since(start) > answerRetryBudget || superseded() ||
+			s.c.subscriberPeer() != s || (s.c.callCtx != nil && s.c.callCtx.Err() != nil) {
+			return err
+		}
+		s.logger.WithField("err", err).WithField("retry_in", backoff).Warn("send answer failed in transit, sending again")
+		time.Sleep(backoff)
+		backoff = min(2*backoff, 2*time.Second)
+	}
 }
 
 // sendAnswerAsync sends req without waiting for the SFU, so ICE can start on the
@@ -383,7 +421,12 @@ func (s *subscriber) sendAnswerAsync(req *signal_rpc.SendAnswerRequest) {
 		if s.c.subscriberPeer() != s || (s.c.callCtx != nil && s.c.callCtx.Err() != nil) {
 			return
 		}
-		if err := s.sendAnswer(req); err != nil {
+		superseded := func() bool {
+			s.answerMu.Lock()
+			defer s.answerMu.Unlock()
+			return s.lastAnswer != done
+		}
+		if err := s.sendAnswerRetrying(req, superseded); err != nil {
 			if s.c.subscriberPeer() != s || (s.c.callCtx != nil && s.c.callCtx.Err() != nil) {
 				return
 			}
@@ -734,4 +777,13 @@ func (s *subscriber) buildInboundRTPStreamStats(ste subscribedTrackEntry, tm web
 		TrackID:                     ste.TrackID,
 		LastPacketReceivedTimestamp: toStatsTimestamp(collectedStats.LastPacketReceivedTimestamp),
 	}
+}
+
+const (
+	audioNACKInterval     = 20 * time.Millisecond
+	audioNACKMaxPerPacket = 15
+)
+
+func isVideoStream(info *interceptor.StreamInfo) bool {
+	return strings.HasPrefix(strings.ToLower(info.MimeType), "video/")
 }

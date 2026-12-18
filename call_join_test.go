@@ -227,11 +227,10 @@ func TestJoinFastReconnectFailsWhenTheSfuRejectsTheIceRestart(t *testing.T) {
 	require.ErrorContains(t, err, "error sending ice restart")
 }
 
-// TestJoinFastReconnectSkipsSubscriberIceRestartWhenConnected verifies that
-// restoreICE does not send a duplicate subscriber IceRestart RPC when the
-// subscriber peer connection is still connected (e.g. a TCP-only signaling
-// split where the SFU's FinishFastReconnect already restarts subscriber ICE).
-func TestJoinFastReconnectSkipsSubscriberIceRestartWhenConnected(t *testing.T) {
+// TestJoinFastReconnectKeepsConnectedICE: a FAST reconnect replaces the signalling
+// websocket only. Peer connections still connected keep their ICE sessions: no publisher
+// ICE restart (SetPublisher with a new offer) and no subscriber IceRestart RPC.
+func TestJoinFastReconnectKeepsConnectedICE(t *testing.T) {
 	t.Parallel()
 
 	m := newMediaSFU(t)
@@ -251,15 +250,15 @@ func TestJoinFastReconnectSkipsSubscriberIceRestartWhenConnected(t *testing.T) {
 	}))
 	require.NoError(t, err)
 
-	// Publisher still restarts ICE via SetPublisher, but no subscriber IceRestart RPC is sent.
-	setPub, err := testutil.NextRPCRequest[*signal_rpc.SetPublisherRequest](m.fake, 5*time.Second)
-	require.NoError(t, err)
-	require.NotEmpty(t, setPub.GetSdp())
-
+	require.Equal(t, webrtc.PeerConnectionStateConnected, call.PublisherPC().ConnectionState())
+	// Give a restart that should not happen time to show up.
+	time.Sleep(500 * time.Millisecond)
 	for len(m.fake.RPCRequests) > 0 {
 		req := <-m.fake.RPCRequests
 		_, isIceRestart := req.(*signal_rpc.ICERestartRequest)
-		require.False(t, isIceRestart, "unexpected duplicate subscriber IceRestart RPC while subscriber PC is connected")
+		require.False(t, isIceRestart, "subscriber IceRestart RPC while the subscriber PC is connected")
+		_, isSetPub := req.(*signal_rpc.SetPublisherRequest)
+		require.False(t, isSetPub, "publisher ICE restart (SetPublisher) while the publisher PC is connected")
 	}
 }
 
