@@ -398,6 +398,14 @@ func (c *Client) Snapshot() CallSnapshot { return c.store.Snapshot() }
 // ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
 func (c *Client) ResolveSSRC(ssrc uint32) (TrackRoute, bool) { return c.store.ResolveSSRC(ssrc) }
 
+// InboundTrack looks up a downlink receiver slot binding by receiver_id.
+func (c *Client) InboundTrack(receiverID uint32) (InboundTrackView, bool) {
+	return c.store.InboundTrack(receiverID)
+}
+
+// InboundTracks returns all active downlink receiver bindings sorted by receiver_id.
+func (c *Client) InboundTracks() []InboundTrackView { return c.store.InboundTracks() }
+
 // SetMediaSink attaches or replaces the consumer for inbound RTP/RTCP datagrams.
 func (c *Client) SetMediaSink(s quicmedia.Sink) {
 	c.mu.Lock()
@@ -634,6 +642,7 @@ func (c *Client) installLink(lnk *clientLink, att *signalv2pb.Attached) (*client
 	c.wg.Add(1)
 	c.mu.Unlock()
 
+	c.store.ApplyInboundTracks(att.Epoch, att.Directives.GetInboundTracks())
 	c.listener.OnAttached(AttachedInfo{
 		SessionID:         att.SessionId,
 		SelfParticipantID: att.SelfParticipantId,
@@ -733,6 +742,9 @@ func (c *Client) readLoop(lnk *clientLink) {
 					c.mu.Lock()
 					c.resume = append([]byte(nil), p.Directives.ResumeToken...)
 					c.mu.Unlock()
+				}
+				if p.Directives.InboundTracks != nil {
+					c.store.ApplyInboundTracks(0, p.Directives.InboundTracks)
 				}
 				c.listener.OnDirectives(p.Directives)
 			}

@@ -924,3 +924,110 @@ func BenchmarkResolveSSRC(b *testing.B) {
 		}
 	}
 }
+
+func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
+	s := NewCallStateStore()
+	// Seed CallState publisher SSRC 1001 -> participant 1, track 10.
+	s.Apply(&signalv2pb.CallState{
+		Epoch:      1,
+		Version:    1,
+		IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{{
+			ParticipantId: 1,
+			UserId:        "alice",
+			Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{
+				TrackId: 10,
+				Layers:  []*signalv2pb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
+			}}},
+		}},
+	})
+
+	// Initial snapshot overrides SSRC 1001 with receiver slot 1.
+	if !s.ApplyInboundTracks(1, &signalv2pb.InboundTracks{
+		IsSnapshot: true,
+		Tracks: []*signalv2pb.InboundTrack{
+			{ReceiverId: 1, ParticipantId: 1, TrackId: 10, Ssrc: 1001, RtxSsrc: 2001},
+			{ReceiverId: 2, ParticipantId: 3, TrackId: 30, Ssrc: 3001},
+		},
+	}) {
+		t.Fatal("expected ApplyInboundTracks to report change")
+	}
+	if r, ok := s.ResolveSSRC(1001); !ok || r != (TrackRoute{ParticipantID: 1, TrackID: 10, ReceiverID: 1}) {
+		t.Fatalf("unexpected route for 1001: %+v ok=%v", r, ok)
+	}
+	if r, ok := s.ResolveSSRC(2001); !ok || r != (TrackRoute{ParticipantID: 1, TrackID: 10, ReceiverID: 1, IsRTX: true}) {
+		t.Fatalf("unexpected rtx route for 2001: %+v ok=%v", r, ok)
+	}
+
+	// Incremental remap: receiver 1 switches from Alice (1/10) to Bob (2/20) on same SSRC 1001.
+	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
+		Tracks: []*signalv2pb.InboundTrack{
+			{ReceiverId: 1, ParticipantId: 2, TrackId: 20, Paused: true, Ssrc: 1001, RtxSsrc: 2001},
+		},
+	})
+	if r, ok := s.ResolveSSRC(1001); !ok || r != (TrackRoute{ParticipantID: 2, TrackID: 20, ReceiverID: 1}) {
+		t.Fatalf("expected remapped route to Bob, got %+v ok=%v", r, ok)
+	}
+	if tr, ok := s.InboundTrack(1); !ok || !tr.Paused || tr.ParticipantID != 2 || tr.TrackID != 20 {
+		t.Fatalf("unexpected inbound track 1: %+v ok=%v", tr, ok)
+	}
+
+	// Changing SSRC on receiver 1 evicts old SSRC override (falling back to CallState for 1001).
+	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
+		Tracks: []*signalv2pb.InboundTrack{
+			{ReceiverId: 1, ParticipantId: 2, TrackId: 20, Ssrc: 4001},
+		},
+	})
+	if r, ok := s.ResolveSSRC(4001); !ok || r != (TrackRoute{ParticipantID: 2, TrackID: 20, ReceiverID: 1}) {
+		t.Fatalf("expected new SSRC 4001 bound to Bob, got %+v ok=%v", r, ok)
+	}
+	if r, ok := s.ResolveSSRC(1001); !ok || r.ReceiverID != 0 || r.ParticipantID != 1 {
+		t.Fatalf("expected 1001 to fall back to CallState, got %+v ok=%v", r, ok)
+	}
+
+	// Remove receiver 2 via removed_receiver_ids; list stays sorted.
+	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{RemovedReceiverIds: []uint32{2}})
+	if _, ok := s.ResolveSSRC(3001); ok {
+		t.Fatal("expected removed receiver 2 SSRC evicted")
+	}
+	if got := s.InboundTracks(); len(got) != 1 || got[0].ReceiverID != 1 {
+		t.Fatalf("unexpected inbound tracks: %+v", got)
+	}
+
+	// Unbind via zero participant_id/track_id deletes the slot.
+	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
+		Tracks: []*signalv2pb.InboundTrack{{ReceiverId: 1}},
+	})
+	if len(s.InboundTracks()) != 0 {
+		t.Fatalf("expected empty inbound tracks after unbind, got %+v", s.InboundTracks())
+	}
+
+	// Attached(epoch: 2, directives) followed by CallState(epoch: 2) preserves bindings.
+	s.ApplyInboundTracks(2, &signalv2pb.InboundTracks{
+		IsSnapshot: true,
+		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 5, ParticipantId: 9, TrackId: 1, Ssrc: 9001}},
+	})
+	s.Apply(&signalv2pb.CallState{Epoch: 2, Version: 1, IsSnapshot: true})
+	if r, ok := s.ResolveSSRC(9001); !ok || r.ReceiverID != 5 {
+		t.Fatalf("expected same-epoch CallState to preserve inbound binding, got %+v ok=%v", r, ok)
+	}
+
+	// Epoch jump in CallState clears inbound bindings from old epoch.
+	s.Apply(&signalv2pb.CallState{Epoch: 3, Version: 1, IsSnapshot: true})
+	if len(s.InboundTracks()) != 0 {
+		t.Fatalf("expected epoch jump to clear inbound bindings, got %+v", s.InboundTracks())
+	}
+	if _, ok := s.ResolveSSRC(9001); ok {
+		t.Fatal("expected 9001 cleared on epoch jump")
+	}
+
+	// Empty snapshot clears all.
+	s.ApplyInboundTracks(3, &signalv2pb.InboundTracks{
+		IsSnapshot: true,
+		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 1, ParticipantId: 2, TrackId: 3, Ssrc: 5555}},
+	})
+	s.ApplyInboundTracks(3, &signalv2pb.InboundTracks{IsSnapshot: true})
+	if len(s.InboundTracks()) != 0 {
+		t.Fatalf("expected empty snapshot to clear all bindings, got %+v", s.InboundTracks())
+	}
+}

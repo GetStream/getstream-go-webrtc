@@ -1,6 +1,8 @@
 package signalv2
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 
 	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
@@ -10,6 +12,7 @@ import (
 const (
 	maxPendingChunks       = 256
 	maxTrackedParticipants = 10000
+	maxTrackedReceivers    = 1024
 )
 
 func cloneParticipantView(p ParticipantView) ParticipantView {
@@ -28,12 +31,24 @@ func cloneParticipantView(p ParticipantView) ParticipantView {
 	return p
 }
 
-// TrackRoute identifies the participant, track, and layer bound to an RTP or RTX SSRC.
+// TrackRoute identifies the participant, track, and optional receiver slot or
+// simulcast layer bound to an inbound RTP or RTX SSRC.
 type TrackRoute struct {
 	ParticipantID uint32
 	TrackID       uint32
+	ReceiverID    uint32
 	LayerIndex    uint32
 	IsRTX         bool
+}
+
+// InboundTrackView is a materialized subscriber downlink receiver binding.
+type InboundTrackView struct {
+	ReceiverID    uint32
+	ParticipantID uint32
+	TrackID       uint32
+	Paused        bool
+	SSRC          uint32
+	RTXSSRC       uint32
 }
 
 // ParticipantView is an immutable materialized participant entry in CallSnapshot.
@@ -61,14 +76,16 @@ type CallSnapshot struct {
 type CallStateStore struct {
 	mu sync.RWMutex
 
-	epoch     uint32
-	ver       uint32
-	truncated bool
-	total     uint32
-	anonymous uint32
-	pins      []uint32
-	byID      map[uint32]ParticipantView
-	bySSRC    map[uint32]TrackRoute
+	epoch        uint32
+	ver          uint32
+	truncated    bool
+	total        uint32
+	anonymous    uint32
+	pins         []uint32
+	byID         map[uint32]ParticipantView
+	inboundEpoch uint32
+	inbound      map[uint32]InboundTrackView
+	bySSRC       map[uint32]TrackRoute
 
 	// Partial multi-chunk accumulation buffer.
 	hasPending  bool
@@ -82,8 +99,9 @@ type CallStateStore struct {
 // NewCallStateStore creates an empty CallStateStore.
 func NewCallStateStore() *CallStateStore {
 	return &CallStateStore{
-		byID:   make(map[uint32]ParticipantView),
-		bySSRC: make(map[uint32]TrackRoute),
+		byID:    make(map[uint32]ParticipantView),
+		inbound: make(map[uint32]InboundTrackView),
+		bySSRC:  make(map[uint32]TrackRoute),
 	}
 }
 
@@ -102,6 +120,8 @@ func (s *CallStateStore) Version() uint32 {
 }
 
 // ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
+// Per-subscriber InboundTracks bindings take precedence over CallState
+// publisher SSRCs.
 func (s *CallStateStore) ResolveSSRC(ssrc uint32) (TrackRoute, bool) {
 	if ssrc == 0 {
 		return TrackRoute{}, false
@@ -110,6 +130,85 @@ func (s *CallStateStore) ResolveSSRC(ssrc uint32) (TrackRoute, bool) {
 	r, ok := s.bySSRC[ssrc]
 	s.mu.RUnlock()
 	return r, ok
+}
+
+// InboundTrack looks up a downlink receiver slot binding by receiver_id.
+func (s *CallStateStore) InboundTrack(receiverID uint32) (InboundTrackView, bool) {
+	if receiverID == 0 {
+		return InboundTrackView{}, false
+	}
+	s.mu.RLock()
+	tr, ok := s.inbound[receiverID]
+	s.mu.RUnlock()
+	return tr, ok
+}
+
+// InboundTracks returns all active downlink receiver bindings sorted by receiver_id.
+func (s *CallStateStore) InboundTracks() []InboundTrackView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.inbound) == 0 {
+		return nil
+	}
+	out := make([]InboundTrackView, 0, len(s.inbound))
+	for _, tr := range s.inbound {
+		out = append(out, tr)
+	}
+	slices.SortFunc(out, func(a, b InboundTrackView) int {
+		return cmp.Compare(a.ReceiverID, b.ReceiverID)
+	})
+	return out
+}
+
+// ApplyInboundTracks applies a snapshot or incremental delta of downlink
+// receiver bindings. If epoch is non-zero and differs from the previous inbound
+// epoch, existing bindings are cleared before applying upd.
+func (s *CallStateStore) ApplyInboundTracks(epoch uint32, upd *signalv2pb.InboundTracks) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	if epoch != 0 && s.inboundEpoch != 0 && epoch != s.inboundEpoch {
+		if len(s.inbound) > 0 {
+			clear(s.inbound)
+			changed = true
+		}
+	}
+	if epoch != 0 {
+		s.inboundEpoch = epoch
+	}
+	if upd != nil {
+		changed = true
+		if upd.IsSnapshot {
+			clear(s.inbound)
+		}
+		for _, id := range upd.RemovedReceiverIds {
+			delete(s.inbound, id)
+		}
+		for _, tr := range upd.Tracks {
+			if tr == nil || tr.ReceiverId == 0 {
+				continue
+			}
+			if tr.ParticipantId == 0 || tr.TrackId == 0 {
+				delete(s.inbound, tr.ReceiverId)
+				continue
+			}
+			if _, exists := s.inbound[tr.ReceiverId]; !exists && len(s.inbound) >= maxTrackedReceivers {
+				continue
+			}
+			s.inbound[tr.ReceiverId] = InboundTrackView{
+				ReceiverID:    tr.ReceiverId,
+				ParticipantID: tr.ParticipantId,
+				TrackID:       tr.TrackId,
+				Paused:        tr.Paused,
+				SSRC:          tr.Ssrc,
+				RTXSSRC:       tr.RtxSsrc,
+			}
+		}
+	}
+	if changed {
+		s.rebuildSSRCIndexLocked()
+	}
+	return changed
 }
 
 // Participant looks up a participant by compact participant_id.
@@ -216,6 +315,13 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 	s.epoch = cs.Epoch
 	s.ver = cs.Version
 	routesDirty := cs.IsSnapshot
+	if s.inboundEpoch != 0 && cs.Epoch != s.inboundEpoch {
+		if len(s.inbound) > 0 {
+			clear(s.inbound)
+		}
+		s.inboundEpoch = cs.Epoch
+		routesDirty = true
+	}
 	for _, ch := range chunks {
 		if ch.Truncated {
 			s.truncated = true
@@ -317,6 +423,32 @@ func (s *CallStateStore) rebuildSSRCIndexLocked() {
 						IsRTX:         true,
 					}
 				}
+			}
+		}
+	}
+	if len(s.inbound) == 0 {
+		return
+	}
+	ids := make([]uint32, 0, len(s.inbound))
+	for id := range s.inbound {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		tr := s.inbound[id]
+		if tr.SSRC != 0 {
+			s.bySSRC[tr.SSRC] = TrackRoute{
+				ParticipantID: tr.ParticipantID,
+				TrackID:       tr.TrackID,
+				ReceiverID:    tr.ReceiverID,
+			}
+		}
+		if tr.RTXSSRC != 0 {
+			s.bySSRC[tr.RTXSSRC] = TrackRoute{
+				ParticipantID: tr.ParticipantID,
+				TrackID:       tr.TrackID,
+				ReceiverID:    tr.ReceiverID,
+				IsRTX:         true,
 			}
 		}
 	}
