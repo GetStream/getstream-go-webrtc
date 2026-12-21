@@ -322,7 +322,7 @@ func (b clientMediaBridge) OnStats(snap quicmedia.StatsSnapshot) {
 	}
 }
 
-func (b clientMediaBridge) OnActivity(frame []byte) {
+func (b clientMediaBridge) OnSignaling(frame []byte) {
 	ev, err := UnmarshalEvent(frame)
 	if err != nil {
 		return

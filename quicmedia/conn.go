@@ -53,14 +53,14 @@ type Sink interface {
 	OnStats(snap StatsSnapshot)
 }
 
-// ActivitySink is an optional Sink capability for clients receiving ephemeral
-// FlowActivity (flow 3) datagrams.
-type ActivitySink interface {
-	OnActivity(frame []byte)
+// SignalingSink is an optional Sink capability for receiving unreliable
+// FlowSignaling (flow 3) datagrams carrying raw proto3 signaling frames.
+type SignalingSink interface {
+	OnSignaling(frame []byte)
 }
 
 // FlowDatagramSender sends raw payloads prefixed with a fixed flow ID on a QUIC
-// connection (used to carry QCS1 Activity on FlowActivity without import coupling).
+// connection (used to carry unreliable QCS1 signaling on FlowSignaling without import coupling).
 type FlowDatagramSender struct {
 	conn *quic.Conn
 	flow uint64
@@ -132,7 +132,7 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 }
 
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
-// FlowActivity (3) over one shared *quic.Conn without touching signaling stream 0.
+// FlowSignaling (3) over one shared *quic.Conn without touching signaling stream 0.
 type Conn struct {
 	qc     *quic.Conn
 	ctx    context.Context
@@ -166,10 +166,10 @@ func NewConn(qc *quic.Conn) *Conn {
 	return c
 }
 
-// ActivitySender returns a FlowActivity (flow 3) datagram sender suitable for
+// SignalingSender returns a FlowSignaling (flow 3) datagram sender suitable for
 // passing to qcs1.NewQUICStreamConn.
-func (c *Conn) ActivitySender() *FlowDatagramSender {
-	return &FlowDatagramSender{conn: c.qc, flow: FlowActivity}
+func (c *Conn) SignalingSender() *FlowDatagramSender {
+	return &FlowDatagramSender{conn: c.qc, flow: FlowSignaling}
 }
 
 // Stats returns the underlying QUIC connection stats.
@@ -285,8 +285,8 @@ func (c *Conn) readLoop() {
 			c.handleRTCP(pkt)
 		case FlowStats:
 			c.handleStats(pkt, statsScratch[:0])
-		case FlowActivity:
-			c.handleActivity(pkt)
+		case FlowSignaling:
+			c.handleSignaling(pkt)
 		}
 	}
 }
@@ -319,12 +319,12 @@ func (c *Conn) handleRTCP(pkt []byte) {
 	}
 }
 
-func (c *Conn) handleActivity(pkt []byte) {
+func (c *Conn) handleSignaling(pkt []byte) {
 	c.mu.Lock()
 	sink := c.sink
 	c.mu.Unlock()
-	if as, ok := sink.(ActivitySink); ok {
-		as.OnActivity(pkt)
+	if ss, ok := sink.(SignalingSink); ok {
+		ss.OnSignaling(pkt)
 	}
 }
 
