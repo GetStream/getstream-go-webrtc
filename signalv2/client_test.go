@@ -188,12 +188,14 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	require.Equal(t, StateAttached, cli.State())
 
 	// Chunked CallState snapshot commits atomically.
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
 		ParticipantCount: &signalv2pb.ParticipantCount{Total: 2},
 		Participants:     []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
 	}}})
 	require.Equal(t, uint32(0), cli.Snapshot().Ver)
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
 		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
 	}}})
 	require.Eventually(t, func() bool { return len(cli.Snapshot().Participants) == 2 }, 2*time.Second, 5*time.Millisecond)
@@ -347,12 +349,14 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 
 	// Exceeding maxPendingChunks discards the pending buffer cleanly.
 	for i := uint32(0); i < maxPendingChunks; i++ {
-		committed, _ := s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true,
+		committed, _ := s.Apply(&signalv2pb.CallState{
+			Epoch: 1, Version: 1, IsSnapshot: true,
 			ChunkIndex: i, MoreChunks: true,
 		})
 		require.False(t, committed)
 	}
-	committed, _ := s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true,
+	committed, _ := s.Apply(&signalv2pb.CallState{
+		Epoch: 1, Version: 1, IsSnapshot: true,
 		ChunkIndex: maxPendingChunks, MoreChunks: false,
 	})
 	require.False(t, committed)
@@ -361,7 +365,8 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	// Next chunk-0 snapshot commits normally after discard.
 	inMeta := &signalv2pb.ParticipantMetadata{Name: "alice", Roles: []string{"user"}}
 	inTrack := &signalv2pb.Track{TrackId: 1, Muted: false}
-	committed, _ = s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 2, IsSnapshot: true,
+	committed, _ = s.Apply(&signalv2pb.CallState{
+		Epoch: 1, Version: 2, IsSnapshot: true,
 		Participants: []*signalv2pb.Participant{{
 			ParticipantId: 1,
 			UserId:        "u1",
@@ -404,7 +409,8 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 			}
 			ps = append(ps, &signalv2pb.Participant{ParticipantId: id, UserId: "u"})
 		}
-		committed, _ = s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 3 + base,
+		committed, _ = s.Apply(&signalv2pb.CallState{
+			Epoch: 1, Version: 3 + base,
 			Participants: ps,
 		})
 		require.True(t, committed)
@@ -414,7 +420,8 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.Len(t, snap.Participants, maxTrackedParticipants)
 	_, exists := s.Participant(maxTrackedParticipants + 1)
 	require.False(t, exists)
-	committed, _ = s.Apply(&signalv2pb.CallState{Epoch: 1, Version: maxTrackedParticipants + 100,
+	committed, _ = s.Apply(&signalv2pb.CallState{
+		Epoch: 1, Version: maxTrackedParticipants + 100,
 		Participants: []*signalv2pb.Participant{{ParticipantId: 1, Backstage: true}},
 	})
 	require.True(t, committed)

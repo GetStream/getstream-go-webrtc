@@ -38,7 +38,8 @@ func FuzzCallStateStore(f *testing.F) {
 			case 0: // single-chunk snapshot
 				lastEpoch = uint32(arg%4) + 1
 				lastVer = uint32(i) + 1
-				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
+				s.Apply(&signalv2pb.CallState{
+					Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot:       true,
 					ChunkIndex:       0,
 					MoreChunks:       false,
@@ -48,7 +49,8 @@ func FuzzCallStateStore(f *testing.F) {
 			case 1: // chunk 0 start
 				lastEpoch = uint32(arg%4) + 1
 				lastVer++
-				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
+				s.Apply(&signalv2pb.CallState{
+					Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot: arg&1 != 0,
 					ChunkIndex: 0,
 					MoreChunks: true,
@@ -59,23 +61,27 @@ func FuzzCallStateStore(f *testing.F) {
 					}},
 				})
 			case 2: // chunk 1 finish
-				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
+				s.Apply(&signalv2pb.CallState{
+					Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot: arg&1 != 0,
 					ChunkIndex: 1,
 					MoreChunks: false,
 				})
 			case 3: // delta update with PinList
-				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer + 1,
+				s.Apply(&signalv2pb.CallState{
+					Epoch: lastEpoch, Version: lastVer + 1,
 					Pins:                  &signalv2pb.PinList{ParticipantIds: []uint32{uint32(arg%5) + 1}},
 					RemovedParticipantIds: []uint32{uint32((arg + 1) % 5)},
 				})
 				lastVer++
 			case 4: // malformed out-of-order chunk
-				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
+				s.Apply(&signalv2pb.CallState{
+					Epoch: lastEpoch, Version: lastVer,
 					ChunkIndex: uint32(arg%4) + 2,
 				})
 			case 5: // clear pins
-				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer + 1,
+				s.Apply(&signalv2pb.CallState{
+					Epoch: lastEpoch, Version: lastVer + 1,
 					Pins: &signalv2pb.PinList{},
 				})
 				lastVer++
