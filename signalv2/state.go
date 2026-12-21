@@ -28,6 +28,14 @@ func cloneParticipantView(p ParticipantView) ParticipantView {
 	return p
 }
 
+// TrackRoute identifies the participant, track, and layer bound to an RTP or RTX SSRC.
+type TrackRoute struct {
+	ParticipantID uint32
+	TrackID       uint32
+	LayerIndex    uint32
+	IsRTX         bool
+}
+
 // ParticipantView is an immutable materialized participant entry in CallSnapshot.
 type ParticipantView struct {
 	ParticipantID uint32
@@ -60,6 +68,7 @@ type CallStateStore struct {
 	anonymous uint32
 	pins      []uint32
 	byID      map[uint32]ParticipantView
+	bySSRC    map[uint32]TrackRoute
 
 	// Partial multi-chunk accumulation buffer.
 	hasPending  bool
@@ -72,7 +81,10 @@ type CallStateStore struct {
 
 // NewCallStateStore creates an empty CallStateStore.
 func NewCallStateStore() *CallStateStore {
-	return &CallStateStore{byID: make(map[uint32]ParticipantView)}
+	return &CallStateStore{
+		byID:   make(map[uint32]ParticipantView),
+		bySSRC: make(map[uint32]TrackRoute),
+	}
 }
 
 // Epoch returns the committed state_epoch.
@@ -87,6 +99,17 @@ func (s *CallStateStore) Version() uint32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.ver
+}
+
+// ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
+func (s *CallStateStore) ResolveSSRC(ssrc uint32) (TrackRoute, bool) {
+	if ssrc == 0 {
+		return TrackRoute{}, false
+	}
+	s.mu.RLock()
+	r, ok := s.bySSRC[ssrc]
+	s.mu.RUnlock()
+	return r, ok
 }
 
 // Participant looks up a participant by compact participant_id.
@@ -192,6 +215,7 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 
 	s.epoch = cs.Epoch
 	s.ver = cs.Version
+	routesDirty := cs.IsSnapshot
 	for _, ch := range chunks {
 		if ch.Truncated {
 			s.truncated = true
@@ -208,6 +232,9 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 			}
 		}
 		for _, id := range ch.RemovedParticipantIds {
+			if prev, ok := s.byID[id]; ok && len(prev.Tracks) > 0 {
+				routesDirty = true
+			}
 			delete(s.byID, id)
 		}
 		for _, p := range ch.Participants {
@@ -220,6 +247,9 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 				continue
 			}
 			if p.UserId != "" || !exists {
+				if exists && len(cur.Tracks) > 0 {
+					routesDirty = true
+				}
 				cur = ParticipantView{
 					ParticipantID: p.ParticipantId,
 					Backstage:     p.Backstage,
@@ -230,6 +260,7 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 				cur.Backstage = p.Backstage
 			}
 			if p.Tracks != nil {
+				routesDirty = true
 				if len(p.Tracks.Tracks) == 0 {
 					cur.Tracks = nil
 				} else {
@@ -252,9 +283,43 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 			s.byID[p.ParticipantId] = cur
 		}
 	}
+	if routesDirty {
+		s.rebuildSSRCIndexLocked()
+	}
 	clear(chunks)
 	s.pendChunks = chunks[:0]
 	return true, epochChanged
+}
+
+func (s *CallStateStore) rebuildSSRCIndexLocked() {
+	clear(s.bySSRC)
+	for _, p := range s.byID {
+		for _, tr := range p.Tracks {
+			if tr == nil || tr.TrackId == 0 {
+				continue
+			}
+			for li, layer := range tr.Layers {
+				if layer == nil {
+					continue
+				}
+				if layer.Ssrc != 0 {
+					s.bySSRC[layer.Ssrc] = TrackRoute{
+						ParticipantID: p.ParticipantID,
+						TrackID:       tr.TrackId,
+						LayerIndex:    uint32(li),
+					}
+				}
+				if layer.RtxSsrc != 0 {
+					s.bySSRC[layer.RtxSsrc] = TrackRoute{
+						ParticipantID: p.ParticipantID,
+						TrackID:       tr.TrackId,
+						LayerIndex:    uint32(li),
+						IsRTX:         true,
+					}
+				}
+			}
+		}
+	}
 }
 
 func isEmptyMetadata(m *signalv2pb.ParticipantMetadata) bool {

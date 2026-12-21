@@ -395,6 +395,9 @@ func (c *Client) State() ClientState {
 // Snapshot returns the latest committed materialized CallSnapshot.
 func (c *Client) Snapshot() CallSnapshot { return c.store.Snapshot() }
 
+// ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
+func (c *Client) ResolveSSRC(ssrc uint32) (TrackRoute, bool) { return c.store.ResolveSSRC(ssrc) }
+
 // SetMediaSink attaches or replaces the consumer for inbound RTP/RTCP datagrams.
 func (c *Client) SetMediaSink(s quicmedia.Sink) {
 	c.mu.Lock()

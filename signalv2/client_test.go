@@ -774,3 +774,153 @@ func BenchmarkMarshalFrameInto(b *testing.B) {
 		}
 	}
 }
+
+func TestCallStateStoreResolveSSRC(t *testing.T) {
+	s := NewCallStateStore()
+	if _, ok := s.ResolveSSRC(0); ok {
+		t.Fatal("expected ssrc 0 to miss")
+	}
+	if _, ok := s.ResolveSSRC(1001); ok {
+		t.Fatal("expected empty store to miss")
+	}
+
+	snap := &signalv2pb.CallState{
+		Epoch:      1,
+		Version:    1,
+		IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{
+			{
+				ParticipantId: 1,
+				UserId:        "u1",
+				SessionId:     "s1",
+				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+					{
+						TrackId:   10,
+						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*signalv2pb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
+					},
+					{
+						TrackId:   20,
+						TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO,
+						Layers: []*signalv2pb.Layer{
+							{Ssrc: 3001, RtxSsrc: 4001},
+							{Ssrc: 3002},
+						},
+					},
+				}},
+			},
+		},
+	}
+	if committed, _ := s.Apply(snap); !committed {
+		t.Fatal("snapshot did not commit")
+	}
+	if _, ok := s.ResolveSSRC(0); ok {
+		t.Fatal("expected ssrc 0 to miss after snapshot")
+	}
+	if r, ok := s.ResolveSSRC(1001); !ok || r != (TrackRoute{ParticipantID: 1, TrackID: 10, LayerIndex: 0, IsRTX: false}) {
+		t.Fatalf("unexpected route for 1001: %+v ok=%v", r, ok)
+	}
+	if r, ok := s.ResolveSSRC(2001); !ok || r != (TrackRoute{ParticipantID: 1, TrackID: 10, LayerIndex: 0, IsRTX: true}) {
+		t.Fatalf("unexpected route for 2001: %+v ok=%v", r, ok)
+	}
+	if r, ok := s.ResolveSSRC(3002); !ok || r != (TrackRoute{ParticipantID: 1, TrackID: 20, LayerIndex: 1, IsRTX: false}) {
+		t.Fatalf("unexpected route for 3002: %+v ok=%v", r, ok)
+	}
+	if r, ok := s.ResolveSSRC(4001); !ok || !r.IsRTX {
+		t.Fatalf("unexpected route for 4001: %+v ok=%v", r, ok)
+	}
+
+	// Metadata-only delta preserves SSRC routes.
+	if committed, _ := s.Apply(&signalv2pb.CallState{
+		Epoch:   1,
+		Version: 2,
+		Participants: []*signalv2pb.Participant{
+			{ParticipantId: 1, Backstage: true},
+		},
+	}); !committed {
+		t.Fatal("metadata delta did not commit")
+	}
+	if _, ok := s.ResolveSSRC(1001); !ok {
+		t.Fatal("metadata delta dropped route")
+	}
+
+	// Empty TrackList clears routes.
+	if committed, _ := s.Apply(&signalv2pb.CallState{
+		Epoch:   1,
+		Version: 3,
+		Participants: []*signalv2pb.Participant{
+			{ParticipantId: 1, Tracks: &signalv2pb.TrackList{}},
+		},
+	}); !committed {
+		t.Fatal("clear tracks delta did not commit")
+	}
+	if _, ok := s.ResolveSSRC(1001); ok {
+		t.Fatal("expected route cleared on empty TrackList")
+	}
+	if _, ok := s.ResolveSSRC(3002); ok {
+		t.Fatal("expected video route cleared on empty TrackList")
+	}
+
+	// New-epoch snapshot repopulates, then removal clears.
+	if committed, epochChanged := s.Apply(&signalv2pb.CallState{
+		Epoch:      2,
+		Version:    1,
+		IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{
+			{
+				ParticipantId: 2,
+				UserId:        "u2",
+				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+					{
+						TrackId:   5,
+						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*signalv2pb.Layer{{Ssrc: 5005}},
+					},
+				}},
+			},
+		},
+	}); !committed || !epochChanged {
+		t.Fatalf("expected committed epoch change: committed=%v epochChanged=%v", committed, epochChanged)
+	}
+	if r, ok := s.ResolveSSRC(5005); !ok || r.ParticipantID != 2 {
+		t.Fatalf("unexpected route for 5005: %+v ok=%v", r, ok)
+	}
+	if committed, _ := s.Apply(&signalv2pb.CallState{
+		Epoch:                 2,
+		Version:               2,
+		RemovedParticipantIds: []uint32{2},
+	}); !committed {
+		t.Fatal("remove delta did not commit")
+	}
+	if _, ok := s.ResolveSSRC(5005); ok {
+		t.Fatal("expected removed participant route cleared")
+	}
+}
+
+func BenchmarkResolveSSRC(b *testing.B) {
+	s := NewCallStateStore()
+	s.Apply(&signalv2pb.CallState{
+		Epoch:      1,
+		Version:    1,
+		IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{
+			{
+				ParticipantId: 1,
+				UserId:        "u1",
+				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+					{
+						TrackId:   10,
+						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*signalv2pb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
+					},
+				}},
+			},
+		},
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok := s.ResolveSSRC(1001); !ok {
+			b.Fatal("missing route")
+		}
+	}
+}
