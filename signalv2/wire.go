@@ -5,6 +5,7 @@ package signalv2
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -12,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +23,8 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/quic-go/quic-go"
+
+	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 )
 
 const (
@@ -34,6 +39,8 @@ const (
 
 	maxParticipantID            = (1 << 24) - 1 // LiveState entries pack participant_id in 24 bits.
 	maxConsecutiveControlFrames = 16
+	maxWSControlPayloadBytes    = 125 // RFC 6455 §5.5 control frame payload limit.
+	maxWSHandshakeBytes         = 16 * 1024
 	writeTimeout                = 2 * time.Second
 )
 
@@ -290,6 +297,7 @@ type quicStreamConn struct {
 	stream     *quic.Stream
 	r          *bufio.Reader
 	writeMu    sync.Mutex
+	closed     bool
 	remoteAddr net.Addr
 	onClose    func() error
 	closeOnce  sync.Once
@@ -340,6 +348,9 @@ func (c *quicStreamConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, err
 func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
@@ -351,7 +362,12 @@ func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
 func (c *quicStreamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.stream.CancelRead(0)
+		// CancelWrite unblocks any concurrent Write without racing Close.
+		c.stream.CancelWrite(0)
+		c.writeMu.Lock()
+		c.closed = true
 		_ = c.stream.Close()
+		c.writeMu.Unlock()
 		if c.onClose != nil {
 			c.closeErr = c.onClose()
 		}
@@ -429,10 +445,22 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				if ctrlCount > maxConsecutiveControlFrames {
 					return fmt.Errorf("signalv2: too many consecutive ws control frames")
 				}
+				if h.Length < 0 || h.Length > maxWSControlPayloadBytes {
+					return fmt.Errorf("signalv2: invalid ws control frame length %d", h.Length)
+				}
+				// Read the bounded control payload completely before acquiring writeMu
+				// so a stalled Ping payload cannot block Leave or other writers.
+				var payloadBuf [maxWSControlPayloadBytes]byte
+				payload := payloadBuf[:h.Length]
+				if h.Length > 0 {
+					if _, err := io.ReadFull(r, payload); err != nil {
+						return err
+					}
+				}
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
 				_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-				return ctrlHandler(h, r)
+				return ctrlHandler(h, bytes.NewReader(payload))
 			}
 			rd := &wsutil.Reader{
 				Source:          c.br,
@@ -484,9 +512,11 @@ func (c *gobwasWSConn) Close() error { return c.conn.Close() }
 // ClientConn wraps a client-side ReliableConn with typed SfuRequest/SfuEvent helpers
 // and reusable scratch buffers for zero-alloc steady-state reads and writes.
 type ClientConn struct {
-	fc    ReliableConn
-	rxBuf []byte
-	txBuf []byte
+	fc         ReliableConn
+	sendMu     sync.Mutex
+	rxBuf      []byte
+	ephemRxBuf []byte
+	txBuf      []byte
 }
 
 // NewClientConn wraps fc as a typed ClientConn.
@@ -497,6 +527,8 @@ func (c *ClientConn) ReliableConn() ReliableConn { return c.fc }
 
 // SendRequest marshals and writes req using c.txBuf when large enough.
 func (c *ClientConn) SendRequest(ctx context.Context, req *signalv2pb.SfuRequest) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	b, err := MarshalFrameInto(c.txBuf[:0], req)
 	if err != nil {
 		return err
@@ -515,17 +547,17 @@ func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error
 	return UnmarshalEvent(b)
 }
 
-// ReceiveLiveState reads one unreliable LiveState event when supported, reusing c.rxBuf.
+// ReceiveLiveState reads one unreliable LiveState event when supported, reusing c.ephemRxBuf.
 func (c *ClientConn) ReceiveLiveState(ctx context.Context) (*signalv2pb.LiveState, error) {
 	dr, ok := c.fc.(EphemeralReceiver)
 	if !ok {
 		return nil, ErrUnavailable
 	}
-	b, err := dr.ReceiveDatagram(ctx, c.rxBuf[:0])
+	b, err := dr.ReceiveDatagram(ctx, c.ephemRxBuf[:0])
 	if err != nil {
 		return nil, err
 	}
-	c.rxBuf = b[:0]
+	c.ephemRxBuf = b[:0]
 	ev, err := UnmarshalEvent(b)
 	if err != nil {
 		return nil, err
@@ -537,6 +569,7 @@ func (c *ClientConn) ReceiveLiveState(ctx context.Context) (*signalv2pb.LiveStat
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
 // DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
+// Fails with ErrUnavailable if the peer did not negotiate RFC 9221 datagram support.
 func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
 	conn, err := quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), &quic.Config{
 		EnableDatagrams: true,
@@ -546,12 +579,17 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 	if err != nil {
 		return nil, nil, err
 	}
+	if !conn.ConnectionState().SupportsDatagrams.Remote {
+		_ = conn.CloseWithError(1, "datagrams not supported")
+		return nil, nil, fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
+	}
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = conn.CloseWithError(1, "open stream failed")
 		return nil, nil, err
 	}
-	fc := NewQUICStreamConn(stream, conn, func() error {
+	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
+	fc := NewQUICStreamConn(stream, dgram, func() error {
 		return conn.CloseWithError(0, "closed")
 	})
 	return NewClientConn(fc), conn, nil
@@ -572,12 +610,117 @@ func DialTCP(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn,
 	return NewClientConn(NewTCPConn(tc)), nil
 }
 
-// DialWS opens a binary WebSocket (wss://) connection using gobwas/ws.
+type boundedHandshakeConn struct {
+	net.Conn
+	mu        sync.Mutex
+	remaining int64
+	unlimited bool
+}
+
+func (b *boundedHandshakeConn) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	if b.unlimited {
+		b.mu.Unlock()
+		return b.Conn.Read(p)
+	}
+	rem := b.remaining
+	b.mu.Unlock()
+	if rem <= 0 {
+		return 0, fmt.Errorf("signalv2: ws handshake response exceeds %d bytes", maxWSHandshakeBytes)
+	}
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.Conn.Read(p)
+	b.mu.Lock()
+	b.remaining -= int64(n)
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *boundedHandshakeConn) liftLimit() {
+	b.mu.Lock()
+	b.unlimited = true
+	b.mu.Unlock()
+}
+
+// DialWS opens a binary WebSocket (ws:// or wss://) connection using gobwas/ws,
+// bounding the HTTP upgrade response to maxWSHandshakeBytes before lifting the limit.
 func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn, error) {
-	d := ws.Dialer{TLSConfig: CloneTLS(tlsCfg, "http/1.1")}
-	conn, br, _, err := d.Dial(ctx, urlStr)
+	u, err := url.Parse(urlStr)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("%w: invalid ws URL %q", ErrInvalid, urlStr)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "ws" && scheme != "wss" {
+		return nil, fmt.Errorf("%w: unsupported ws scheme %q", ErrInvalid, u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("%w: missing host in %q", ErrInvalid, urlStr)
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "ws" {
+			port = "80"
+		} else {
+			port = "443"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
-	return NewClientConn(NewGobwasWSConn(conn, br)), nil
+	if scheme == "wss" {
+		tc := CloneTLS(tlsCfg, "http/1.1")
+		if tc.ServerName == "" {
+			tc.ServerName = host
+		}
+		tconn := tls.Client(conn, tc)
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tconn
+	}
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Unix(1, 0))
+	})
+	bw := &boundedHandshakeConn{Conn: conn, remaining: maxWSHandshakeBytes}
+	d := ws.Dialer{}
+	br, _, err := d.Upgrade(bw, u)
+	bw.liftLimit()
+	stop()
+	if err != nil {
+		if br != nil {
+			ws.PutReader(br)
+		}
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+
+	var r *bufio.Reader
+	if br != nil {
+		if n := br.Buffered(); n > 0 {
+			rem := make([]byte, n)
+			if _, rErr := io.ReadFull(br, rem); rErr != nil {
+				ws.PutReader(br)
+				_ = conn.Close()
+				return nil, rErr
+			}
+			r = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(rem), conn), 8192)
+		}
+		ws.PutReader(br)
+	}
+	return NewClientConn(NewGobwasWSConn(conn, r)), nil
 }

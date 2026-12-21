@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -20,6 +21,7 @@ import (
 	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
+	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
 
@@ -1034,17 +1036,6 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 }
 
-type leaveOnAttachedListener struct {
-	NopListener
-	client *Client
-	done   chan struct{}
-}
-
-func (l *leaveOnAttachedListener) OnAttached(AttachedInfo) {
-	_ = l.client.Leave(context.Background(), nil)
-	close(l.done)
-}
-
 func sendMockEv(t *testing.T, p *pipeFrameConn, ev *signalv2pb.SfuEvent) {
 	t.Helper()
 	b, err := MarshalFrameInto(nil, ev)
@@ -1063,10 +1054,44 @@ func readMockReq(t *testing.T, p *pipeFrameConn) *signalv2pb.SfuRequest {
 	return req
 }
 
+type orderedLeaveOnAttachedListener struct {
+	NopListener
+	client *Client
+	done   chan struct{}
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *orderedLeaveOnAttachedListener) OnAttached(AttachedInfo) {
+	l.mu.Lock()
+	l.events = append(l.events, "attached")
+	l.mu.Unlock()
+	_ = l.client.Leave(context.Background(), nil)
+	close(l.done)
+}
+
+func (l *orderedLeaveOnAttachedListener) OnDirectives(*signalv2pb.Directives) {
+	l.mu.Lock()
+	l.events = append(l.events, "directives")
+	l.mu.Unlock()
+}
+
+func (l *orderedLeaveOnAttachedListener) OnStateChanged(CallSnapshot) {
+	l.mu.Lock()
+	l.events = append(l.events, "state")
+	l.mu.Unlock()
+}
+
+func (l *orderedLeaveOnAttachedListener) OnClosed(signalv2pb.CloseCode) {
+	l.mu.Lock()
+	l.events = append(l.events, "closed")
+	l.mu.Unlock()
+}
+
 func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
-	// Leave from OnAttached must not deadlock.
+	// Leave from OnAttached must not deadlock and must abort OnDirectives and staged snapshots.
 	conn, srv := newPipePair()
-	lis := &leaveOnAttachedListener{done: make(chan struct{})}
+	lis := &orderedLeaveOnAttachedListener{done: make(chan struct{})}
 	cli := NewClient(ClientConfig{
 		URL:     "sfu-a:443",
 		CallCID: "call-1",
@@ -1077,20 +1102,56 @@ func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
 		Listener: lis,
 	})
 	lis.client = cli
+	mockErr := make(chan error, 1)
 	go func() {
-		_ = readMockReq(t, srv)
-		sendMockEv(t, srv, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-			SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
-		}}})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := srv.ReadFrame(ctx, nil); err != nil {
+			mockErr <- fmt.Errorf("read attach: %w", err)
+			return
+		}
+		for _, ev := range []*signalv2pb.SfuEvent{
+			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+				Epoch: 1, Version: 1, IsSnapshot: true,
+				Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "u1"}},
+			}}},
+			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
+				Directives: &signalv2pb.Directives{},
+			}}},
+		} {
+			b, err := MarshalFrameInto(nil, ev)
+			if err != nil {
+				mockErr <- err
+				return
+			}
+			if err := srv.WriteFrame(ctx, b); err != nil {
+				mockErr <- err
+				return
+			}
+		}
+		mockErr <- nil
 	}()
-	if err := cli.Join(context.Background()); err != nil && !errors.Is(err, ErrClosed) {
-		t.Fatalf("unexpected join err: %v", err)
-	}
+	joinDone := make(chan error, 1)
+	go func() { joinDone <- cli.Join(context.Background()) }()
 	select {
-	case <-lis.done:
+	case err := <-joinDone:
+		if err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatalf("unexpected join err: %v", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Leave from OnAttached deadlocked")
 	}
+	require.NoError(t, <-mockErr)
+	select {
+	case <-lis.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnAttached callback did not finish")
+	}
+	lis.mu.Lock()
+	require.Equal(t, []string{"attached", "closed"}, lis.events)
+	lis.mu.Unlock()
+	require.Empty(t, cli.Snapshot().Participants)
 }
 
 func TestStateStoreZeroSSRCInheritZeroVerAndPauseOnly(t *testing.T) {
@@ -1147,6 +1208,7 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 	conns := []*pipeFrameConn{c1, c2}
 	idx := 0
 	var mu sync.Mutex
+	lis := &recListener{}
 	cli := NewClient(ClientConfig{
 		URL:     "sfu-a:443",
 		CallCID: "call-1",
@@ -1158,7 +1220,7 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 			return c, nil, nil
 		}),
 		Tokens:   staticToken("jwt"),
-		Listener: NopListener{},
+		Listener: lis,
 	})
 	defer func() { _ = cli.Leave(context.Background(), nil) }()
 
@@ -1167,17 +1229,37 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{sub}))
 	sub.Width = 1920
 
+	s1Err := make(chan error, 1)
 	go func() {
-		_ = readMockReq(t, s1) // Attach
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-			SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
-		}}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
-			Epoch: 1, Version: 1, IsSnapshot: true,
-			Participants: []*signalv2pb.Participant{{ParticipantId: 7, UserId: "p7"}},
-		}}})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := s1.ReadFrame(ctx, nil); err != nil {
+			s1Err <- err
+			return
+		}
+		for _, ev := range []*signalv2pb.SfuEvent{
+			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
+			}}},
+			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+				Epoch: 1, Version: 1, IsSnapshot: true,
+				Participants: []*signalv2pb.Participant{{ParticipantId: 7, UserId: "p7", SessionId: "sess-p7"}},
+			}}},
+		} {
+			b, err := MarshalFrameInto(nil, ev)
+			if err != nil {
+				s1Err <- err
+				return
+			}
+			if err := s1.WriteFrame(ctx, b); err != nil {
+				s1Err <- err
+				return
+			}
+		}
+		s1Err <- nil
 	}()
 	require.NoError(t, cli.Join(context.Background()))
+	require.NoError(t, <-s1Err)
 	// Subscribe sent before Join MUST arrive on first attachment with isolated Width=640.
 	subReq := readMockReq(t, s1)
 	got := subReq.GetSubscribe().GetSubscriptions()
@@ -1185,25 +1267,545 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 	require.Equal(t, uint32(640), got[0].Width)
 
 	// Failed migration sending pre-Attached CallState(epoch:99) must NOT corrupt epoch 1 state.
+	resumeSeen := make(chan struct{})
+	s2Err := make(chan error, 1)
 	go func() {
-		_ = readMockReq(t, s2) // Resume on B
-		sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
-			Epoch: 99, Version: 1, IsSnapshot: true,
-			Participants: []*signalv2pb.Participant{{ParticipantId: 99, UserId: "ghost"}},
-		}}})
-		sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
-			Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE,
-		}}})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := s2.ReadFrame(ctx, nil); err != nil {
+			s2Err <- err
+			return
+		}
+		close(resumeSeen)
+		for _, ev := range []*signalv2pb.SfuEvent{
+			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+				Epoch: 99, Version: 1, IsSnapshot: true,
+				Participants: []*signalv2pb.Participant{{ParticipantId: 99, UserId: "ghost"}},
+			}}},
+			{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+				Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE,
+			}}},
+		} {
+			b, err := MarshalFrameInto(nil, ev)
+			if err != nil {
+				s2Err <- err
+				return
+			}
+			if err := s2.WriteFrame(ctx, b); err != nil {
+				s2Err <- err
+				return
+			}
+		}
+		s2Err <- nil
 	}()
 	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
 		Url: "sfu-b:443", DeadlineMs: 1000,
 	}}})
+	select {
+	case <-resumeSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("candidate did not receive Resume")
+	}
+	require.NoError(t, <-s2Err)
+	select {
+	case <-c2.off:
+	case <-time.After(2 * time.Second):
+		t.Fatal("failed candidate link was not closed")
+	}
 	require.Eventually(t, func() bool {
 		return cli.State() == StateAttached
 	}, 2*time.Second, 10*time.Millisecond)
-	time.Sleep(50 * time.Millisecond)
+	// Confirm the source link remains active after rollback.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{
+		Seq: 1, DominantSpeakerId: 7,
+	}}})
+	require.Eventually(t, func() bool {
+		lis.mu.Lock()
+		defer lis.mu.Unlock()
+		return len(lis.activities) == 1
+	}, 2*time.Second, 10*time.Millisecond)
 	snap := cli.Snapshot()
 	require.Equal(t, uint32(1), snap.Epoch)
 	require.Len(t, snap.Participants, 1)
 	require.Equal(t, "p7", snap.Participants[0].UserID)
+}
+
+func testQUICCert(t *testing.T) (*tls.Config, *tls.Config) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	require.NoError(t, err)
+	srv := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+		NextProtos:   []string{ALPN},
+		MinVersion:   tls.VersionTLS13,
+	}
+	cli := &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{ALPN},
+		MinVersion:         tls.VersionTLS13,
+	}
+	return srv, cli
+}
+
+type leaveOnStatsSink struct {
+	cli  *Client
+	done chan error
+	once sync.Once
+}
+
+func (s *leaveOnStatsSink) OnRTP([]byte)         {}
+func (s *leaveOnStatsSink) OnRTCP([]rtcp.Packet) {}
+func (s *leaveOnStatsSink) OnStats(quicmedia.StatsSnapshot) {
+	s.once.Do(func() {
+		s.done <- s.cli.Leave(context.Background(), &quicmedia.StatsReport{Seq: 9})
+	})
+}
+
+func TestLeaveInsideMediaCallbackAndFinalStatsDelivery(t *testing.T) {
+	srvTLS, cliTLS := testQUICCert(t)
+	qln, err := quic.ListenAddr("127.0.0.1:0", srvTLS, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	defer qln.Close()
+
+	srvFinalCh := make(chan quicmedia.StatsReport, 1)
+	testFinalCh := make(chan quicmedia.StatsReport, 1)
+	triggerStats := make(chan struct{}, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		qc, aErr := qln.Accept(ctx)
+		if aErr != nil {
+			return
+		}
+		defer qc.CloseWithError(0, "done")
+		st, sErr := qc.AcceptStream(ctx)
+		if sErr != nil {
+			return
+		}
+		mc := quicmedia.NewConn(qc)
+		defer mc.Close()
+		ss := &recStatsSink{finalCh: srvFinalCh}
+		mc.SetSink(ss, 1)
+
+		br := bufio.NewReaderSize(st, 4096)
+		if _, rErr := ReadVarintFrame(br, nil); rErr != nil {
+			return
+		}
+		attRaw, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+		}})
+		if wErr := WriteVarintFrame(st, attRaw); wErr != nil {
+			return
+		}
+		// Wait until client Join has installed the media sink, then send a stats frame
+		// so Leave runs directly on quicmedia.readLoop inside OnStats.
+		select {
+		case <-triggerStats:
+		case <-ctx.Done():
+			return
+		}
+		_ = mc.SendStats(quicmedia.StatsReport{Seq: 1})
+		_, _ = ReadVarintFrame(br, nil) // Close(LEAVE)
+		// Wait briefly for the unordered QST1 FINAL datagram before closing qc.
+		select {
+		case rep := <-srvFinalCh:
+			testFinalCh <- rep
+		case <-time.After(time.Second):
+		}
+	}()
+
+	cli := NewClient(ClientConfig{
+		URL:      qln.Addr().String(),
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+		Connector: DefaultConnector{
+			TLS: cliTLS,
+		},
+	})
+	cbSink := &leaveOnStatsSink{cli: cli, done: make(chan error, 1)}
+	cli.SetMediaSink(cbSink)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, cli.Join(ctx))
+	triggerStats <- struct{}{}
+
+	select {
+	case leaveErr := <-cbSink.done:
+		require.NoError(t, leaveErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Leave inside media callback deadlocked")
+	}
+	select {
+	case finalRep := <-testFinalCh:
+		require.True(t, finalRep.Final)
+		require.Equal(t, uint64(9), finalRep.Seq)
+	case <-time.After(2 * time.Second):
+		t.Fatal("FINAL QST1 report was not delivered")
+	}
+}
+
+type recStatsSink struct {
+	finalCh chan quicmedia.StatsReport
+	once    sync.Once
+}
+
+func (s *recStatsSink) OnRTP([]byte)         {}
+func (s *recStatsSink) OnRTCP([]rtcp.Packet) {}
+func (s *recStatsSink) OnStats(snap quicmedia.StatsSnapshot) {
+	if snap.Report.Final {
+		s.once.Do(func() { s.finalCh <- snap.Report })
+	}
+}
+
+func TestConcurrentClientConnSendRequest(t *testing.T) {
+	c, s := newPipePair()
+	defer c.Close()
+	defer s.Close()
+	const total = 10 * 10
+	readErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for range total {
+			b, err := s.ReadFrame(ctx, nil)
+			if err != nil {
+				readErr <- err
+				return
+			}
+			if _, err := UnmarshalRequest(b); err != nil {
+				readErr <- err
+				return
+			}
+		}
+		readErr <- nil
+	}()
+	cc := NewClientConn(c)
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 10 {
+				req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
+					Publish: &signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: uint32(id*100 + j + 1)}}},
+				}}
+				_ = cc.SendRequest(context.Background(), req)
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.NoError(t, <-readErr)
+}
+
+func TestWSStalledPingDoesNotBlockLeave(t *testing.T) {
+	cliNet, srvNet := net.Pipe()
+	defer srvNet.Close()
+
+	fc := NewGobwasWSConn(cliNet, nil)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := fc.ReadFrame(context.Background(), nil)
+		readDone <- err
+	}()
+
+	// Send a Ping header claiming 4 bytes of payload, then stall without sending the payload.
+	_, err := srvNet.Write([]byte{0x89, 0x04})
+	require.NoError(t, err)
+	// Give ReadFrame a moment to block inside the control frame payload read.
+	time.Sleep(20 * time.Millisecond)
+
+	// WriteFrame (e.g. Leave sending Close) must NOT block on the stalled Ping read.
+	srvRead := make(chan []byte, 1)
+	go func() {
+		msg, _, rErr := wsutil.ReadClientData(srvNet)
+		if rErr == nil {
+			srvRead <- msg
+		}
+	}()
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- fc.WriteFrame(context.Background(), []byte{0x01, 0x02})
+	}()
+	select {
+	case err := <-writeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("WriteFrame blocked on stalled WS Ping payload")
+	}
+	select {
+	case <-srvRead:
+	case <-time.After(time.Second):
+		t.Fatal("server did not receive frame written during stalled Ping")
+	}
+	_ = fc.Close()
+	<-readDone
+}
+
+func TestPublicJoinRejectedDuringReconnect(t *testing.T) {
+	var mu sync.Mutex
+	attempt := 0
+	recStarted := make(chan struct{})
+	releaseRec := make(chan struct{})
+	srvACh := make(chan *pipeFrameConn, 1)
+	cli := NewClient(ClientConfig{
+		URL:              "sfu-a",
+		Tokens:           staticToken("jwt"),
+		Listener:         NopListener{},
+		ReconnectBackoff: 5 * time.Millisecond,
+		MaxBackoff:       10 * time.Millisecond,
+		Connector: funcConnector(func(_ context.Context, _ string) (ReliableConn, *quicmedia.Conn, error) {
+			mu.Lock()
+			attempt++
+			cur := attempt
+			mu.Unlock()
+			c, s := newPipePair()
+			if cur == 1 {
+				srvACh <- s
+				return c, nil, nil
+			}
+			close(recStarted)
+			<-releaseRec
+			return c, nil, nil
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	joinDone := make(chan error, 1)
+	go func() { joinDone <- cli.Join(context.Background()) }()
+	srvA := <-srvACh
+	_ = readMockReq(t, srvA)
+	sendMockEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+	}})
+	require.NoError(t, <-joinDone)
+
+	sendMockEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN},
+	}})
+	<-recStarted
+	// Public Join must fail while client is reconnecting.
+	require.ErrorIs(t, cli.Join(context.Background()), ErrInvalid)
+	close(releaseRec)
+}
+
+func TestStateStoreEpochDeltaRollbackColdRejoinAndPendingIsolation(t *testing.T) {
+	s := NewCallStateStore()
+
+	// Delta without initial snapshot must be rejected and request resync.
+	res, _ := s.ApplyWithResult(&signalv2pb.CallState{Epoch: 1, Version: 1})
+	require.Equal(t, ApplyResyncNeeded, res)
+	require.Equal(t, uint32(0), s.Version())
+
+	// Commit epoch 1 v8 snapshot.
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+		Epoch: 1, Version: 8, IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sa"}},
+	})
+	require.Equal(t, ApplyCommitted, res)
+
+	// Same-epoch lower-version snapshot (v4 < v8) must be rejected.
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+		Epoch: 1, Version: 4, IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sb"}},
+	})
+	require.Equal(t, ApplyRejected, res)
+	require.Equal(t, uint32(8), s.Version())
+	_, ok := s.Participant(1)
+	require.True(t, ok)
+
+	// Same-epoch equal-version snapshot (v8 == v8) is accepted for view changes.
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+		Epoch: 1, Version: 8, IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sa", Backstage: true}},
+	})
+	require.Equal(t, ApplyCommitted, res)
+	p, ok := s.Participant(1)
+	require.True(t, ok)
+	require.True(t, p.Backstage)
+
+	// Pending chunk mutation isolation: mutating chunk 0 after Apply does not corrupt committed state.
+	ch0 := &signalv2pb.CallState{
+		Epoch: 1, Version: 9, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "original", SessionId: "sa"}},
+	}
+	res, _ = s.ApplyWithResult(ch0)
+	require.Equal(t, ApplyIncomplete, res)
+	ch0.Participants[0].UserId = "mutated"
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+		Epoch: 1, Version: 9, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
+	})
+	require.Equal(t, ApplyCommitted, res)
+	p, ok = s.Participant(1)
+	require.True(t, ok)
+	require.Equal(t, "original", p.UserID)
+
+	// Same-epoch ApplyAttached clears pending chunks so chunk 1 alone cannot commit.
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+		Epoch: 1, Version: 10, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
+	})
+	require.Equal(t, ApplyIncomplete, res)
+	s.ApplyAttachedSession(1, "sess-1", &signalv2pb.InboundTracks{
+		IsSnapshot: true,
+		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 3, ParticipantId: 1, TrackId: 7, Ssrc: 4242}},
+	})
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+		Epoch: 1, Version: 10, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
+	})
+	require.Equal(t, ApplyResyncNeeded, res)
+	require.Equal(t, uint32(9), s.Version())
+
+	// Cold rejoin (same epoch 1, new sessionID "sess-2") wipes inbound receiver bindings.
+	require.Len(t, s.InboundTracks(), 1)
+	s.ApplyAttachedSession(1, "sess-2", nil)
+	require.Empty(t, s.InboundTracks())
+
+	// Epoch change via ApplyAttached resets hasSnapshot so deltas are rejected until snapshot.
+	s.ApplyAttachedSession(2, "sess-2", nil)
+	res, _ = s.ApplyWithResult(&signalv2pb.CallState{Epoch: 2, Version: 1})
+	require.Equal(t, ApplyResyncNeeded, res)
+	require.Equal(t, uint32(0), s.Version())
+}
+
+func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
+	c1, s1 := newPipePair()
+	cli := NewClient(ClientConfig{
+		URL:      "sfu-a:443",
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return c1, nil, nil
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	// Oversized Subscribe must be rejected BEFORE mutating desired state.
+	bigSubs := make([]*signalv2pb.TrackSubscription, 0, 10000)
+	for i := uint32(1); i <= 10000; i++ {
+		bigSubs = append(bigSubs, &signalv2pb.TrackSubscription{ParticipantId: i, TrackId: 1, Width: 640})
+	}
+	require.ErrorIs(t, cli.Subscribe(context.Background(), bigSubs), ErrInvalid)
+
+	// Oversized Publish (fits standalone Publish, exceeds Attach envelope budget) must be rejected BEFORE mutating desired state.
+	var layers []*signalv2pb.Layer
+	for i := uint32(1); i <= 7000; i++ {
+		layers = append(layers, &signalv2pb.Layer{Ssrc: i, RtxSsrc: i + 10000})
+		if (&signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
+			Publish: &signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: 1, Layers: layers}}},
+		}}).SizeVT() >= MaxMessageBytes-1024 {
+			break
+		}
+	}
+	bigTracks := []*signalv2pb.Track{{TrackId: 1, Layers: layers}}
+	require.LessOrEqual(t, (&signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
+		Publish: &signalv2pb.Publish{Tracks: bigTracks},
+	}}).SizeVT(), MaxMessageBytes)
+	require.ErrorIs(t, cli.Publish(context.Background(), bigTracks), ErrInvalid)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = s1.ReadFrame(ctx, nil)
+		for _, ev := range []*signalv2pb.SfuEvent{
+			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+				SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
+			}}},
+			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+				Epoch: 1, Version: 1, IsSnapshot: true,
+				Participants: []*signalv2pb.Participant{
+					{ParticipantId: 7, UserId: "bob", SessionId: "sess-bob"},
+					{ParticipantId: 8, UserId: "carol", SessionId: "sess-carol"},
+				},
+			}}},
+		} {
+			b, _ := MarshalFrameInto(nil, ev)
+			_ = s1.WriteFrame(ctx, b)
+		}
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	// Subscribe to Bob (7) and Carol (8) in epoch 1.
+	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{
+		{ParticipantId: 7, TrackId: 1, Width: 640},
+		{ParticipantId: 8, TrackId: 2, Width: 320},
+	}))
+	req1 := readMockReq(t, s1)
+	require.Len(t, req1.GetSubscribe().GetSubscriptions(), 2)
+
+	// Epoch 2 snapshot moves Bob to ParticipantId 42 and removes Carol.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		CallState: &signalv2pb.CallState{
+			Epoch: 2, Version: 1, IsSnapshot: true,
+			Participants: []*signalv2pb.Participant{
+				{ParticipantId: 42, UserId: "bob", SessionId: "sess-bob"},
+			},
+		},
+	}})
+	req2 := readMockReq(t, s1)
+	gotSubs := req2.GetSubscribe().GetSubscriptions()
+	require.Len(t, gotSubs, 1)
+	require.Equal(t, uint32(42), gotSubs[0].ParticipantId)
+	require.Equal(t, uint32(1), gotSubs[0].TrackId)
+	require.Equal(t, uint32(640), gotSubs[0].Width)
+}
+
+func TestLiveStateZeroRejectedAndWraparoundOrdering(t *testing.T) {
+	lis := &recListener{}
+	c1, s1 := newPipePair()
+	cli := NewClient(ClientConfig{
+		URL:      "sfu-a:443",
+		Tokens:   staticToken("jwt"),
+		Listener: lis,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return c1, nil, nil
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+	go func() {
+		_ = readMockReq(t, s1)
+		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+		}})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+
+	// Seq 0 is rejected; 0xffffffff -> 1 wraps cleanly forward.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: 0, DominantSpeakerId: 9}}})
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: ^uint32(0), DominantSpeakerId: 1}}})
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: ^uint32(0) - 1, DominantSpeakerId: 2}}})
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: 1, DominantSpeakerId: 3}}})
+	require.Eventually(t, func() bool {
+		lis.mu.Lock()
+		defer lis.mu.Unlock()
+		return len(lis.activities) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	lis.mu.Lock()
+	require.Equal(t, uint32(1), lis.activities[0].DominantSpeakerId)
+	require.Equal(t, uint32(3), lis.activities[1].DominantSpeakerId)
+	lis.mu.Unlock()
+}
+
+func TestDialQUICRejectsPeerWithoutDatagrams(t *testing.T) {
+	srvTLS, cliTLS := testQUICCert(t)
+	qln, err := quic.ListenAddr("127.0.0.1:0", srvTLS, &quic.Config{EnableDatagrams: false})
+	require.NoError(t, err)
+	defer qln.Close()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = qln.Accept(ctx)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, err = DialQUIC(ctx, qln.Addr().String(), cliTLS)
+	require.ErrorIs(t, err, ErrUnavailable)
 }

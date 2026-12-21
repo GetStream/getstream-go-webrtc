@@ -2294,7 +2294,20 @@ func (c *Call) reportRtcStats(ctx context.Context) error {
 
 	// Collect subscriber stats
 	if sub := c.getPeer().subscriber; sub != nil {
-		report, snapshot, err := decodeRtcStats(sub.GetRtcStats())
+		subStats := sub.GetRtcStats()
+		for i, aps := range c.cc.GetAudioPlayoutStatsProviders() {
+			if st := aps.GetAudioPlayoutStats(); st != nil {
+				if subStats == nil {
+					subStats = make(map[string]any)
+				}
+				key := st.ID
+				if key == "" {
+					key = fmt.Sprintf("media-playout:%d", i)
+				}
+				subStats[key] = *st
+			}
+		}
+		report, snapshot, err := decodeRtcStats(subStats)
 		if err != nil {
 			c.statsMetrics.countFailed()
 			return xerr.Wrap(err, "failed to encode subscriber rtcstats")

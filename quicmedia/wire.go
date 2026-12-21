@@ -41,67 +41,90 @@ var (
 // IsRTCP implements RFC 5761 RTP/RTCP demultiplexing.
 func IsRTCP(p []byte) bool { return len(p) >= 2 && p[1] >= 192 && p[1] <= 223 }
 
-func countValidREDBlocks(red []byte) (int, bool) {
-	if len(red) < 13 || len(red) > MaxRTPDatagram || red[0] != 0x80 || red[1]&0x7f != REDPayloadType {
-		return 0, false
+func parseRED(red []byte) ([]byte, int, bool) {
+	if len(red) <= MinRTP || len(red) > MaxRTPDatagram {
+		return nil, 0, false
 	}
-	body := red[12:]
+	body, ok := RTPPayload(red)
+	if !ok {
+		return nil, 0, false
+	}
 	const maxRedundantBlocks = 3
 	n := 0
 	for 4*n < len(body) && body[4*n]&0x80 != 0 {
 		n++
 		if n > maxRedundantBlocks {
-			return 0, false
+			return nil, 0, false
 		}
 	}
 	checkAt := 4*n + 1
+	if checkAt > len(body) {
+		return nil, 0, false
+	}
 	for i := range n {
-		if checkAt >= len(body) {
-			return 0, false
-		}
 		size := int(binary.BigEndian.Uint32(body[4*i:]) & 0x3ff)
 		if size == 0 || size >= len(body)-checkAt {
-			return 0, false
+			return nil, 0, false
 		}
 		checkAt += size
 	}
-	return n, checkAt < len(body)
+	if checkAt >= len(body) {
+		return nil, 0, false
+	}
+	return body, n, true
 }
 
 // ValidRED reports whether red is a valid RFC 2198 RED RTP packet with at most
 // 3 redundant blocks, non-zero redundant block lengths, and a non-empty primary
-// payload. Zero allocations.
+// payload. Handles arbitrary negotiated RED payload types, CSRCs, extensions,
+// and padding. Zero allocations.
 func ValidRED(red []byte) bool {
-	_, ok := countValidREDBlocks(red)
+	_, _, ok := parseRED(red)
 	return ok
 }
 
 // SplitRED returns the RTP packets of an RFC 2198 RED packet, oldest first.
-// Returns nil if red is malformed.
+// When pt != 0, every embedded block payload type must match pt (0..127);
+// when pt == 0, each block preserves its embedded payload type.
+// Returns nil if red is malformed or any embedded payload type fails validation.
 func SplitRED(red []byte, pt uint8) [][]byte {
-	n, ok := countValidREDBlocks(red)
+	if pt > 0x7f {
+		return nil
+	}
+	body, n, ok := parseRED(red)
 	if !ok {
 		return nil
 	}
-	body := red[12:]
+	if pt != 0 {
+		for i := range n {
+			if body[4*i]&0x7f != pt {
+				return nil
+			}
+		}
+		if body[4*n]&0x7f != pt {
+			return nil
+		}
+	}
 	at := 4*n + 1
 	out := make([][]byte, 0, n+1)
-	block := func(marker uint8, back uint16, offset uint32, data []byte) {
-		p := make([]byte, 12+len(data))
-		copy(p, red[:12])
-		p[1] = marker | pt
+	block := func(marker uint8, blockPT uint8, back uint16, offset uint32, data []byte) {
+		p := make([]byte, MinRTP+len(data))
+		copy(p, red[:MinRTP])
+		p[0] = 0x80 // clean RTP v2 header without dangling P/X/CC bits
+		p[1] = marker | blockPT
 		binary.BigEndian.PutUint16(p[2:], binary.BigEndian.Uint16(red[2:])-back)
 		binary.BigEndian.PutUint32(p[4:], binary.BigEndian.Uint32(red[4:])-offset)
-		copy(p[12:], data)
+		copy(p[MinRTP:], data)
 		out = append(out, p)
 	}
 	for i := range n {
 		h := binary.BigEndian.Uint32(body[4*i:])
 		size := int(h & 0x3ff)
-		block(0, uint16(n-i), h>>10&0x3fff, body[at:at+size])
+		blockPT := body[4*i] & 0x7f
+		block(0, blockPT, uint16(n-i), h>>10&0x3fff, body[at:at+size])
 		at += size
 	}
-	block(red[1]&0x80, 0, 0, body[at:])
+	block(red[1]&0x80, body[4*n]&0x7f, 0, 0, body[at:])
 	return out
 }
 

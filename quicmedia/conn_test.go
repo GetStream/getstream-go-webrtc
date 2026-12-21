@@ -213,3 +213,94 @@ func TestConnStatsSnapshotNoAliasing(t *testing.T) {
 	require.Equal(t, uint32(22), sink.stats[1].Report.Tracks[0].TrackID)
 	sink.mu.Unlock()
 }
+
+func TestFlowRTPAcceptsMarkerSetPT64To95(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	sink := &recordingSink{}
+	srvConn.SetSink(sink, 1)
+
+	// PT 72 with marker bit set produces byte[1] == 200 (would match RTCP SR under RFC 5761).
+	pkt := []byte{0x80, 0x80 | 72, 0x00, 0x01, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xab}
+	require.True(t, IsRTCP(pkt))
+	require.True(t, cliConn.SendRTP(pkt))
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.rtps) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	sink.mu.Lock()
+	require.Equal(t, pkt, sink.rtps[0])
+	sink.mu.Unlock()
+}
+
+type blockingEphemeralSink struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	frames  [][]byte
+	rtps    int
+}
+
+func (s *blockingEphemeralSink) OnRTP([]byte) {
+	s.mu.Lock()
+	s.rtps++
+	s.mu.Unlock()
+}
+func (s *blockingEphemeralSink) OnRTCP([]rtcp.Packet)  {}
+func (s *blockingEphemeralSink) OnStats(StatsSnapshot) {}
+func (s *blockingEphemeralSink) OnEphemeral(f []byte) {
+	select {
+	case <-s.entered:
+	default:
+		close(s.entered)
+	}
+	<-s.release
+	s.mu.Lock()
+	s.frames = append(s.frames, append([]byte(nil), f...))
+	s.mu.Unlock()
+}
+
+func TestEphemeralMailboxDoesNotBlockRTPAndDropsOldest(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	sink := &blockingEphemeralSink{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srvConn.SetSink(sink, 1)
+
+	require.NoError(t, cliConn.EphemeralSender().SendDatagram([]byte("first")))
+	<-sink.entered
+
+	// While OnEphemeral is blocked, send newer ephemeral frames and an RTP packet.
+	require.NoError(t, cliQC.SendDatagram(AppendFlowDatagram(nil, FlowEphemeral, []byte("stale"))))
+	require.NoError(t, cliQC.SendDatagram(AppendFlowDatagram(nil, FlowEphemeral, []byte("latest"))))
+	rtp := []byte{0x80, DefaultPayloadType, 0x00, 0x01, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}
+	require.True(t, cliConn.SendRTP(rtp))
+
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return sink.rtps == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	close(sink.release)
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.frames) == 2
+	}, 2*time.Second, 10*time.Millisecond)
+	sink.mu.Lock()
+	require.Equal(t, []byte("first"), sink.frames[0])
+	require.Equal(t, []byte("latest"), sink.frames[1])
+	sink.mu.Unlock()
+}

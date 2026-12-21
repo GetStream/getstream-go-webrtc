@@ -108,6 +108,36 @@ func TestSplitREDAndRTPPayloadAndParseCompound(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestREDNegotiatedPTCSRCExtPaddingAndBlockPTValidation(t *testing.T) {
+	// Custom RED PT 112, 1 CSRC, 1-word extension, 2 bytes padding (0x00, 0x02),
+	// redundant block PT 111 and primary block PT 96.
+	red := []byte{
+		0x80 | 0x20 | 0x10 | 0x01, 112 | 0x80, 0x00, 0x10, 0, 0, 0x20, 0x00, 0, 0, 0, 0x77,
+		0x11, 0x22, 0x33, 0x44, // 1 CSRC
+		0xbe, 0xde, 0x00, 0x01, // ext header (1 word)
+		0xaa, 0xbb, 0xcc, 0xdd, // ext body
+		0x80 | 111, 0x00, 0x00, 0x02, // redundant block header (PT 111, len 2)
+		96,         // primary block header (PT 96)
+		0x01, 0x02, // redundant data
+		0x03, 0x04, // primary data
+		0x00, 0x02, // padding (2 bytes)
+	}
+	require.True(t, ValidRED(red))
+	// Mismatched expected PT must fail validation instead of silently rewriting block PT 111 -> 96.
+	require.Nil(t, SplitRED(red, 96))
+	// pt == 0 preserves each embedded block's payload type and strips P/X/CC from output headers.
+	split := SplitRED(red, 0)
+	require.Len(t, split, 2)
+	require.Equal(t, byte(0x80), split[0][0])
+	require.Equal(t, byte(111), split[0][1])
+	require.Equal(t, []byte{0x01, 0x02}, split[0][12:])
+	require.Equal(t, byte(0x80), split[1][0])
+	require.Equal(t, byte(0x80|96), split[1][1])
+	require.Equal(t, []byte{0x03, 0x04}, split[1][12:])
+	// Invalid PT > 127 rejected.
+	require.Nil(t, SplitRED(red, 200))
+}
+
 func TestREDPrimaryPayloadEmptyAndStatsGateClockJump(t *testing.T) {
 	// Empty primary payload returns nil.
 	require.Nil(t, REDPrimaryPayload([]byte{DefaultPayloadType}))

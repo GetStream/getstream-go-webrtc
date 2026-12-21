@@ -60,26 +60,87 @@ type EphemeralSink interface {
 }
 
 // FlowDatagramSender sends raw payloads prefixed with a fixed flow ID on a QUIC
-// connection (used to carry unreliable Signal v2 frames on FlowEphemeral without import coupling).
+// connection using a non-blocking, drop-oldest (latest-value-wins) mailbox so
+// callers never stall when quic-go's send queue fills.
 type FlowDatagramSender struct {
 	conn *quic.Conn
 	flow uint64
+	ctx  context.Context
+
+	once   sync.Once
+	notify chan struct{}
+	mu     sync.Mutex
+	buf    []byte
+	has    bool
+}
+
+// NewFlowDatagramSender creates a FlowDatagramSender bound to conn and flow.
+func NewFlowDatagramSender(conn *quic.Conn, flow uint64) *FlowDatagramSender {
+	return &FlowDatagramSender{conn: conn, flow: flow, ctx: conn.Context()}
 }
 
 // RemoteAddr returns the peer address of the underlying QUIC connection.
 func (s *FlowDatagramSender) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 
-// SendDatagram prepends the flow ID varint and sends one unreliable datagram.
+func (s *FlowDatagramSender) start() {
+	s.once.Do(func() {
+		s.notify = make(chan struct{}, 1)
+		go s.pump()
+	})
+}
+
+func (s *FlowDatagramSender) pump() {
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = s.conn.Context()
+	}
+	var local []byte
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.notify:
+		}
+		s.mu.Lock()
+		if !s.has {
+			s.mu.Unlock()
+			continue
+		}
+		local = append(local[:0], s.buf...)
+		s.has = false
+		s.mu.Unlock()
+		if s.flow < 64 && len(local) <= MaxRTPDatagram {
+			bp := dgramPool.Get().(*[]byte)
+			d := AppendFlowDatagram((*bp)[:0], s.flow, local)
+			_ = s.conn.SendDatagram(d)
+			*bp = d[:0]
+			dgramPool.Put(bp)
+		} else {
+			_ = s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, quicvarint.Len(s.flow)+len(local)), s.flow, local))
+		}
+	}
+}
+
+// SendDatagram queues one unreliable flow-prefixed datagram without blocking,
+// overwriting any unsent older frame (drop-oldest).
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
-	if s.flow < 64 && len(frame) <= MaxRTPDatagram {
-		bp := dgramPool.Get().(*[]byte)
-		d := AppendFlowDatagram((*bp)[:0], s.flow, frame)
-		err := s.conn.SendDatagram(d)
-		*bp = d[:0]
-		dgramPool.Put(bp)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = s.conn.Context()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, quicvarint.Len(s.flow)+len(frame)), s.flow, frame))
+	s.start()
+	s.mu.Lock()
+	s.buf = append(s.buf[:0], frame...)
+	s.has = true
+	s.mu.Unlock()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // statsGate is the pure deterministic QST1 admission state machine:
@@ -142,10 +203,14 @@ type Conn struct {
 	once   sync.Once
 	wg     sync.WaitGroup
 
-	mu    sync.Mutex
-	sink  Sink
-	gen   uint32
-	stats statsGate
+	mu          sync.Mutex
+	sink        Sink
+	gen         uint32
+	stats       statsGate
+	ephemNotify chan struct{}
+	ephemBuf    []byte
+	ephemHas    bool
+	ephemTx     *FlowDatagramSender
 }
 
 // NewConn starts inbound and outbound datagram loops on qc. Close stops the
@@ -153,23 +218,26 @@ type Conn struct {
 func NewConn(qc *quic.Conn) *Conn {
 	ctx, cancel := context.WithCancel(qc.Context())
 	c := &Conn{
-		qc:     qc,
-		ctx:    ctx,
-		cancel: cancel,
-		out:    make(chan *[]byte, outQueueCap),
-		doneCh: make(chan struct{}),
-		stats:  newStatsGate(time.Now()),
+		qc:          qc,
+		ctx:         ctx,
+		cancel:      cancel,
+		out:         make(chan *[]byte, outQueueCap),
+		doneCh:      make(chan struct{}),
+		stats:       newStatsGate(time.Now()),
+		ephemNotify: make(chan struct{}, 1),
+		ephemTx:     &FlowDatagramSender{conn: qc, flow: FlowEphemeral, ctx: ctx},
 	}
-	c.wg.Add(2)
+	c.wg.Add(3)
 	go c.readLoop()
 	go c.writeLoop()
+	go c.ephemLoop()
 	return c
 }
 
 // EphemeralSender returns a FlowEphemeral (flow 3) datagram sender suitable for
 // passing to signalv2.NewQUICStreamConn.
 func (c *Conn) EphemeralSender() *FlowDatagramSender {
-	return &FlowDatagramSender{conn: c.qc, flow: FlowEphemeral}
+	return c.ephemTx
 }
 
 // Stats returns the underlying QUIC connection stats.
@@ -183,6 +251,7 @@ func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.mu.Lock()
 	c.sink = s
 	c.gen = gen
+	c.ephemHas = false
 	c.stats.resetSeq()
 	c.mu.Unlock()
 }
@@ -240,11 +309,15 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 	}
 }
 
-// Stop cancels inbound and outbound loops without waiting for them to exit.
-// Call Wait after closing the underlying *quic.Conn so blocked datagram sends
-// unblock immediately.
+// Stop detaches the sink and cancels inbound/outbound/ephemeral loops without
+// waiting for them to exit. Call Wait outside callback-reachable paths after
+// closing the underlying *quic.Conn so blocked datagram operations unblock.
 func (c *Conn) Stop() {
 	c.once.Do(func() {
+		c.mu.Lock()
+		c.sink = nil
+		c.ephemHas = false
+		c.mu.Unlock()
 		close(c.doneCh)
 		c.cancel()
 	})
@@ -304,7 +377,9 @@ func (c *Conn) readLoop() {
 }
 
 func (c *Conn) handleRTP(pkt []byte) {
-	if len(pkt) <= MinRTP || len(pkt) > MaxRTPDatagram || IsRTCP(pkt) {
+	// FlowRTP (flow 0) is already demultiplexed from FlowRTCP (flow 1) by flow ID,
+	// so do not apply RFC 5761 IsRTCP checks (which drop marker-set PT 64–95).
+	if len(pkt) <= MinRTP || len(pkt) > MaxRTPDatagram {
 		return
 	}
 	if _, ok := RTPPayload(pkt); !ok {
@@ -333,10 +408,57 @@ func (c *Conn) handleRTCP(pkt []byte) {
 
 func (c *Conn) handleEphemeral(pkt []byte) {
 	c.mu.Lock()
-	sink := c.sink
+	_, ok := c.sink.(EphemeralSink)
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	select {
+	case <-c.doneCh:
+		c.mu.Unlock()
+		return
+	default:
+	}
+	c.ephemBuf = append(c.ephemBuf[:0], pkt...)
+	c.ephemHas = true
 	c.mu.Unlock()
-	if es, ok := sink.(EphemeralSink); ok {
-		es.OnEphemeral(pkt)
+	select {
+	case c.ephemNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Conn) ephemLoop() {
+	defer c.wg.Done()
+	var local []byte
+	for {
+		select {
+		case <-c.doneCh:
+			return
+		case <-c.ctx.Done():
+			return
+		case <-c.ephemNotify:
+		}
+		c.mu.Lock()
+		if !c.ephemHas {
+			c.mu.Unlock()
+			continue
+		}
+		es, ok := c.sink.(EphemeralSink)
+		if !ok {
+			c.ephemHas = false
+			c.mu.Unlock()
+			continue
+		}
+		local = append(local[:0], c.ephemBuf...)
+		c.ephemHas = false
+		c.mu.Unlock()
+		select {
+		case <-c.doneCh:
+			return
+		default:
+		}
+		es.OnEphemeral(local)
 	}
 }
 
