@@ -53,14 +53,14 @@ type Sink interface {
 	OnStats(snap StatsSnapshot)
 }
 
-// SignalingSink is an optional Sink capability for receiving unreliable
-// FlowSignaling (flow 3) datagrams carrying raw proto3 signaling frames.
-type SignalingSink interface {
-	OnSignaling(frame []byte)
+// ControlSink is an optional Sink capability for receiving unreliable
+// FlowControl (flow 3) datagrams carrying raw proto3 control frames.
+type ControlSink interface {
+	OnControl(frame []byte)
 }
 
 // FlowDatagramSender sends raw payloads prefixed with a fixed flow ID on a QUIC
-// connection (used to carry unreliable QCS1 signaling on FlowSignaling without import coupling).
+// connection (used to carry unreliable Signal v2 frames on FlowControl without import coupling).
 type FlowDatagramSender struct {
 	conn *quic.Conn
 	flow uint64
@@ -132,7 +132,7 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 }
 
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
-// FlowSignaling (3) over one shared *quic.Conn without touching signaling stream 0.
+// FlowControl (3) over one shared *quic.Conn without touching signaling stream 0.
 type Conn struct {
 	qc     *quic.Conn
 	ctx    context.Context
@@ -166,10 +166,10 @@ func NewConn(qc *quic.Conn) *Conn {
 	return c
 }
 
-// SignalingSender returns a FlowSignaling (flow 3) datagram sender suitable for
-// passing to qcs1.NewQUICStreamConn.
-func (c *Conn) SignalingSender() *FlowDatagramSender {
-	return &FlowDatagramSender{conn: c.qc, flow: FlowSignaling}
+// ControlSender returns a FlowControl (flow 3) datagram sender suitable for
+// passing to signalv2.NewQUICStreamConn.
+func (c *Conn) ControlSender() *FlowDatagramSender {
+	return &FlowDatagramSender{conn: c.qc, flow: FlowControl}
 }
 
 // Stats returns the underlying QUIC connection stats.
@@ -285,8 +285,8 @@ func (c *Conn) readLoop() {
 			c.handleRTCP(pkt)
 		case FlowStats:
 			c.handleStats(pkt, statsScratch[:0])
-		case FlowSignaling:
-			c.handleSignaling(pkt)
+		case FlowControl:
+			c.handleControl(pkt)
 		}
 	}
 }
@@ -319,12 +319,12 @@ func (c *Conn) handleRTCP(pkt []byte) {
 	}
 }
 
-func (c *Conn) handleSignaling(pkt []byte) {
+func (c *Conn) handleControl(pkt []byte) {
 	c.mu.Lock()
 	sink := c.sink
 	c.mu.Unlock()
-	if ss, ok := sink.(SignalingSink); ok {
-		ss.OnSignaling(pkt)
+	if cs, ok := sink.(ControlSink); ok {
+		cs.OnControl(pkt)
 	}
 }
 

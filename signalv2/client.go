@@ -1,4 +1,4 @@
-package qcs1
+package signalv2
 
 import (
 	"context"
@@ -11,14 +11,14 @@ import (
 	"sync"
 	"time"
 
-	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 )
 
-// ClientState is the explicit QCS1 client finite state machine.
+// ClientState is the explicit Signal v2 client finite state machine.
 type ClientState uint8
 
 const (
@@ -77,15 +77,15 @@ func validClientTransition(from, to ClientState) bool {
 type AttachedInfo struct {
 	SessionID         string
 	SelfParticipantID uint32
-	StateEpoch        uint32
-	StateVer          uint32
-	StartedAtS        uint32
+	Epoch             uint32
+	StateVersion      uint32
+	StartedAtUnix     uint32
 	E2EEEnabled       bool
-	Gen               uint32
-	Directives        *qcs1pb.Directives
+	Generation        uint32
+	Directives        *signalv2pb.Directives
 }
 
-// Connector opens a QCS1 signaling FrameConn and optional QUIC media multiplexer.
+// Connector opens a Signal v2 signaling FrameConn and optional QUIC media multiplexer.
 // Returning a nil *quicmedia.Conn is valid for TCP/WSS fallback transports.
 type Connector interface {
 	Connect(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error)
@@ -101,25 +101,25 @@ type TokenProvider interface {
 type Listener interface {
 	OnAttached(info AttachedInfo)
 	OnStateChanged(snap CallSnapshot)
-	OnDirectives(dir *qcs1pb.Directives)
-	OnActivity(act *qcs1pb.Activity)
-	OnClosed(code qcs1pb.CloseCode)
+	OnDirectives(dir *signalv2pb.Directives)
+	OnLiveState(act *signalv2pb.LiveState)
+	OnClosed(code signalv2pb.CloseCode)
 }
 
 // NopListener is an embeddable no-op Listener implementation.
 type NopListener struct{}
 
-func (NopListener) OnAttached(AttachedInfo)         {}
-func (NopListener) OnStateChanged(CallSnapshot)     {}
-func (NopListener) OnDirectives(*qcs1pb.Directives) {}
-func (NopListener) OnActivity(*qcs1pb.Activity)     {}
-func (NopListener) OnClosed(qcs1pb.CloseCode)       {}
+func (NopListener) OnAttached(AttachedInfo)             {}
+func (NopListener) OnStateChanged(CallSnapshot)         {}
+func (NopListener) OnDirectives(*signalv2pb.Directives) {}
+func (NopListener) OnLiveState(*signalv2pb.LiveState)   {}
+func (NopListener) OnClosed(signalv2pb.CloseCode)       {}
 
-// DefaultConnector dials QUIC (ALPN "qcs1"), then TLS/TCP (ALPN "qcs1"),
+// DefaultConnector dials QUIC (ALPN "stream-sfu-v2"), then TLS/TCP (ALPN "stream-sfu-v2"),
 // then binary WSS (ALPN "http/1.1" on WSPath) on the same host:port.
 type DefaultConnector struct {
 	TLS    *tls.Config
-	WSPath string // default "/qcs1"
+	WSPath string // default "/signal/v2"
 }
 
 func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL string, wsOnly bool, err error) {
@@ -159,7 +159,7 @@ func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL s
 	hostPort = net.JoinHostPort(h, p)
 	path := defaultWSPath
 	if path == "" {
-		path = "/qcs1"
+		path = "/signal/v2"
 	} else if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
@@ -255,14 +255,14 @@ func qcMediaConn(qc *quic.Conn) *quicmedia.Conn {
 	return quicmedia.NewConn(qc)
 }
 
-// ClientConfig configures a high-level QCS1 Client.
+// ClientConfig configures a high-level Signal v2 Client.
 type ClientConfig struct {
 	URL              string
 	CallCID          string
 	UnifiedSessionID string
-	ClientDetails    *qcs1pb.ClientDetails
-	Codecs           []qcs1pb.CodecId
-	WantMeta         bool
+	ClientDetails    *signalv2pb.ClientDetails
+	Codecs           []signalv2pb.CodecId
+	IncludeMetadata  bool
 	E2EE             bool
 	Connector        Connector
 	Tokens           TokenProvider
@@ -322,17 +322,17 @@ func (b clientMediaBridge) OnStats(snap quicmedia.StatsSnapshot) {
 	}
 }
 
-func (b clientMediaBridge) OnSignaling(frame []byte) {
+func (b clientMediaBridge) OnControl(frame []byte) {
 	ev, err := UnmarshalEvent(frame)
 	if err != nil {
 		return
 	}
-	if act := ev.GetActivity(); act != nil {
-		b.c.deliverActivity(act)
+	if act := ev.GetLiveState(); act != nil {
+		b.c.deliverLiveState(act)
 	}
 }
 
-// Client manages the full QCS1 client lifecycle behind one handle:
+// Client manages the full Signal v2 client lifecycle behind one handle:
 // connect/fallback, materialized CallState, declarative Publish/Subscribe,
 // QUIC Flow 0–3 media forwarding, automatic reconnect/token refresh, and
 // make-before-break Migrate handover with rollback on target failure.
@@ -347,8 +347,8 @@ type Client struct {
 	resume     []byte
 	lnk        *clientLink
 	mediaSink  quicmedia.Sink
-	tracks     []*qcs1pb.Track
-	subs       []*qcs1pb.TrackSubscription
+	tracks     []*signalv2pb.Track
+	subs       []*signalv2pb.TrackSubscription
 	lastActSeq uint32
 	closedOnce sync.Once
 	ctx        context.Context
@@ -434,7 +434,7 @@ func (c *Client) transitionLocked(to ClientState) bool {
 	return true
 }
 
-func (c *Client) deliverActivity(act *qcs1pb.Activity) {
+func (c *Client) deliverLiveState(act *signalv2pb.LiveState) {
 	c.mu.Lock()
 	if act.Seq != 0 && act.Seq <= c.lastActSeq {
 		c.mu.Unlock()
@@ -444,7 +444,7 @@ func (c *Client) deliverActivity(act *qcs1pb.Activity) {
 		c.lastActSeq = act.Seq
 	}
 	c.mu.Unlock()
-	c.listener.OnActivity(act)
+	c.listener.OnLiveState(act)
 }
 
 // Join performs the initial cold Attach(Join) and starts the event loop.
@@ -464,7 +464,7 @@ func (c *Client) Join(ctx context.Context) error {
 	}()
 
 	if c.cfg.Tokens == nil {
-		c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
+		c.finishClose(signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
 		return ErrUnauthorized
 	}
 	tok, err := c.cfg.Tokens.Token(joinCtx)
@@ -472,7 +472,7 @@ func (c *Client) Join(ctx context.Context) error {
 		if c.State() == StateClosed {
 			return ErrClosed
 		}
-		c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
+		c.finishClose(signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
 		return err
 	}
 
@@ -481,7 +481,7 @@ func (c *Client) Join(ctx context.Context) error {
 		if c.State() == StateClosed {
 			return ErrClosed
 		}
-		code := qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE
+		code := signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE
 		var ce closeErr
 		if errors.As(err, &ce) {
 			code = ce.code
@@ -495,11 +495,11 @@ func (c *Client) Join(ctx context.Context) error {
 	return nil
 }
 
-type closeErr struct{ code qcs1pb.CloseCode }
+type closeErr struct{ code signalv2pb.CloseCode }
 
-func (e closeErr) Error() string { return "qcs1: closed with " + e.code.String() }
+func (e closeErr) Error() string { return "signalv2: closed with " + e.code.String() }
 
-func (c *Client) dialAndJoin(ctx context.Context, target string, token []byte) (*clientLink, *qcs1pb.Attached, error) {
+func (c *Client) dialAndJoin(ctx context.Context, target string, token []byte) (*clientLink, *signalv2pb.Attached, error) {
 	fc, mc, err := c.cfg.Connector.Connect(ctx, target)
 	if err != nil {
 		return nil, nil, err
@@ -508,21 +508,21 @@ func (c *Client) dialAndJoin(ctx context.Context, target string, token []byte) (
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
-	tracks := append([]*qcs1pb.Track(nil), c.tracks...)
+	tracks := append([]*signalv2pb.Track(nil), c.tracks...)
 	c.mu.Unlock()
 
-	req := &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Attach{Attach: &qcs1pb.Attach{
-		Mode: &qcs1pb.Attach_Join{Join: &qcs1pb.Join{
+	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Attach{Attach: &signalv2pb.Attach{
+		Mode: &signalv2pb.Attach_Join{Join: &signalv2pb.Join{
 			Token:            token,
 			CallCid:          c.cfg.CallCID,
 			UnifiedSessionId: c.cfg.UnifiedSessionID,
 			ClientDetails:    c.cfg.ClientDetails,
 		}},
-		Gen:          gen,
-		WantMeta:     c.cfg.WantMeta,
-		E2Ee:         c.cfg.E2EE,
-		Codecs:       c.cfg.Codecs,
-		ActiveTracks: tracks,
+		Generation:      gen,
+		IncludeMetadata: c.cfg.IncludeMetadata,
+		E2Ee:            c.cfg.E2EE,
+		Codecs:          c.cfg.Codecs,
+		ActiveTracks:    tracks,
 	}}}
 	att, err := c.sendAttachAndWait(ctx, lnk, req)
 	if err != nil {
@@ -532,7 +532,7 @@ func (c *Client) dialAndJoin(ctx context.Context, target string, token []byte) (
 	return lnk, att, nil
 }
 
-func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []byte) (*clientLink, *qcs1pb.Attached, error) {
+func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []byte) (*clientLink, *signalv2pb.Attached, error) {
 	fc, mc, err := c.cfg.Connector.Connect(ctx, target)
 	if err != nil {
 		return nil, nil, err
@@ -541,20 +541,20 @@ func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []b
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
-	tracks := append([]*qcs1pb.Track(nil), c.tracks...)
+	tracks := append([]*signalv2pb.Track(nil), c.tracks...)
 	c.mu.Unlock()
 
-	req := &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Attach{Attach: &qcs1pb.Attach{
-		Mode: &qcs1pb.Attach_Resume{Resume: &qcs1pb.Resume{
-			Token:      resumeTok,
-			StateEpoch: c.store.Epoch(),
-			StateVer:   c.store.Ver(),
+	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Attach{Attach: &signalv2pb.Attach{
+		Mode: &signalv2pb.Attach_Resume{Resume: &signalv2pb.Resume{
+			Token:        resumeTok,
+			Epoch:        c.store.Epoch(),
+			StateVersion: c.store.Ver(),
 		}},
-		Gen:          gen,
-		WantMeta:     c.cfg.WantMeta,
-		E2Ee:         c.cfg.E2EE,
-		Codecs:       c.cfg.Codecs,
-		ActiveTracks: tracks,
+		Generation:      gen,
+		IncludeMetadata: c.cfg.IncludeMetadata,
+		E2Ee:            c.cfg.E2EE,
+		Codecs:          c.cfg.Codecs,
+		ActiveTracks:    tracks,
 	}}}
 	att, err := c.sendAttachAndWait(ctx, lnk, req)
 	if err != nil {
@@ -564,7 +564,7 @@ func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []b
 	return lnk, att, nil
 }
 
-func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *qcs1pb.SfuRequest) (*qcs1pb.Attached, error) {
+func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) (*signalv2pb.Attached, error) {
 	raw, err := MarshalFrame(req)
 	if err != nil {
 		return nil, err
@@ -582,11 +582,11 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *qc
 			return nil, err
 		}
 		switch p := ev.Payload.(type) {
-		case *qcs1pb.SfuEvent_Attached:
+		case *signalv2pb.SfuEvent_Attached:
 			return p.Attached, nil
-		case *qcs1pb.SfuEvent_Close:
+		case *signalv2pb.SfuEvent_Close:
 			return nil, closeErr{code: p.Close.GetCode()}
-		case *qcs1pb.SfuEvent_CallState:
+		case *signalv2pb.SfuEvent_CallState:
 			if committed, _ := c.store.Apply(p.CallState); committed {
 				c.listener.OnStateChanged(c.store.Snapshot())
 			}
@@ -594,7 +594,7 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *qc
 	}
 }
 
-func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) (*clientLink, bool) {
+func (c *Client) installLink(lnk *clientLink, att *signalv2pb.Attached) (*clientLink, bool) {
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
@@ -603,7 +603,7 @@ func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) (*clientLink
 	}
 	old := c.lnk
 	c.lnk = lnk
-	c.resume = append([]byte(nil), att.Resume...)
+	c.resume = append([]byte(nil), att.ResumeToken...)
 	c.lastActSeq = 0
 	gen := c.gen
 	if lnk.media != nil {
@@ -616,11 +616,11 @@ func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) (*clientLink
 	c.listener.OnAttached(AttachedInfo{
 		SessionID:         att.SessionId,
 		SelfParticipantID: att.SelfParticipantId,
-		StateEpoch:        att.StateEpoch,
-		StateVer:          att.StateVer,
-		StartedAtS:        att.StartedAtS,
+		Epoch:             att.Epoch,
+		StateVersion:      att.StateVersion,
+		StartedAtUnix:     att.StartedAtUnix,
 		E2EEEnabled:       att.E2EeEnabled,
-		Gen:               gen,
+		Generation:        gen,
 		Directives:        att.Directives,
 	})
 	if att.Directives != nil {
@@ -631,8 +631,8 @@ func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) (*clientLink
 }
 
 // Publish declaratively replaces the client's desired uplink track set.
-func (c *Client) Publish(ctx context.Context, tracks []*qcs1pb.Track) error {
-	cp := append([]*qcs1pb.Track(nil), tracks...)
+func (c *Client) Publish(ctx context.Context, tracks []*signalv2pb.Track) error {
+	cp := append([]*signalv2pb.Track(nil), tracks...)
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
@@ -644,14 +644,14 @@ func (c *Client) Publish(ctx context.Context, tracks []*qcs1pb.Track) error {
 	if lnk == nil {
 		return nil
 	}
-	return c.sendReq(ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Publish{
-		Publish: &qcs1pb.Publish{Tracks: cp},
+	return c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
+		Publish: &signalv2pb.Publish{Tracks: cp},
 	}})
 }
 
 // Subscribe declaratively replaces the desired video/screenshare subscription set.
-func (c *Client) Subscribe(ctx context.Context, subs []*qcs1pb.TrackSubscription) error {
-	cp := append([]*qcs1pb.TrackSubscription(nil), subs...)
+func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscription) error {
+	cp := append([]*signalv2pb.TrackSubscription(nil), subs...)
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
@@ -663,12 +663,12 @@ func (c *Client) Subscribe(ctx context.Context, subs []*qcs1pb.TrackSubscription
 	if lnk == nil {
 		return nil
 	}
-	return c.sendReq(ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Subscribe{
-		Subscribe: &qcs1pb.Subscribe{Subscriptions: cp},
+	return c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
+		Subscribe: &signalv2pb.Subscribe{Subscriptions: cp},
 	}})
 }
 
-func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *qcs1pb.SfuRequest) error {
+func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) error {
 	raw, err := MarshalFrame(req)
 	if err != nil {
 		return err
@@ -688,7 +688,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 			if !isCurrent {
 				return
 			}
-			c.reconnect(qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
+			c.reconnect(signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
 			return
 		}
 		ev, err := UnmarshalEvent(b)
@@ -696,33 +696,33 @@ func (c *Client) readLoop(lnk *clientLink) {
 			continue
 		}
 		switch p := ev.Payload.(type) {
-		case *qcs1pb.SfuEvent_CallState:
+		case *signalv2pb.SfuEvent_CallState:
 			if committed, epochChanged := c.store.Apply(p.CallState); committed {
 				c.listener.OnStateChanged(c.store.Snapshot())
 				if epochChanged {
 					c.resendSubscribe(lnk)
 				}
 			}
-		case *qcs1pb.SfuEvent_Directives:
+		case *signalv2pb.SfuEvent_Directives:
 			if p.Directives != nil {
-				if len(p.Directives.Resume) > 0 {
+				if len(p.Directives.ResumeToken) > 0 {
 					c.mu.Lock()
-					c.resume = append([]byte(nil), p.Directives.Resume...)
+					c.resume = append([]byte(nil), p.Directives.ResumeToken...)
 					c.mu.Unlock()
 				}
 				c.listener.OnDirectives(p.Directives)
 			}
-		case *qcs1pb.SfuEvent_Activity:
-			if p.Activity != nil {
-				c.deliverActivity(p.Activity)
+		case *signalv2pb.SfuEvent_LiveState:
+			if p.LiveState != nil {
+				c.deliverLiveState(p.LiveState)
 			}
-		case *qcs1pb.SfuEvent_Migrate:
+		case *signalv2pb.SfuEvent_Migrate:
 			if p.Migrate != nil {
 				if c.handleMigrate(lnk, p.Migrate) {
 					return
 				}
 			}
-		case *qcs1pb.SfuEvent_Close:
+		case *signalv2pb.SfuEvent_Close:
 			code := p.Close.GetCode()
 			c.mu.Lock()
 			isCurrent := c.lnk == lnk && c.state != StateClosed
@@ -744,19 +744,19 @@ func (c *Client) readLoop(lnk *clientLink) {
 
 func (c *Client) resendSubscribe(lnk *clientLink) {
 	c.mu.Lock()
-	subs := append([]*qcs1pb.TrackSubscription(nil), c.subs...)
+	subs := append([]*signalv2pb.TrackSubscription(nil), c.subs...)
 	c.mu.Unlock()
 	if len(subs) == 0 {
 		return
 	}
-	_ = c.sendReq(c.ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Subscribe{
-		Subscribe: &qcs1pb.Subscribe{Subscriptions: subs},
+	_ = c.sendReq(c.ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
+		Subscribe: &signalv2pb.Subscribe{Subscriptions: subs},
 	}})
 }
 
 // handleMigrate performs make-before-break handover while keeping oldLnk live.
 // Returns true if this reader loop should exit (handover succeeded, link superseded, or client closed).
-func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
+func (c *Client) handleMigrate(oldLnk *clientLink, mig *signalv2pb.Migrate) bool {
 	if !isValidMigrateURL(c.cfg.URL, mig.Url) {
 		return false
 	}
@@ -769,7 +769,7 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
 		c.mu.Unlock()
 		return false
 	}
-	tok := mig.Resume
+	tok := mig.ResumeToken
 	if len(tok) == 0 {
 		tok = append([]byte(nil), c.resume...)
 	}
@@ -805,8 +805,8 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
 	c.resendSubscribe(newLnk)
 	if retired != nil {
 		closeCtx, cCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		_ = c.sendReq(closeCtx, retired, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Close{
-			Close: &qcs1pb.Close{Code: qcs1pb.CloseCode_CLOSE_CODE_LEAVE},
+		_ = c.sendReq(closeCtx, retired, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
+			Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
 		}})
 		// Drain until the SFU closes the stream after processing LEAVE (sole reader).
 		for {
@@ -820,7 +820,7 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
 	return true
 }
 
-func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
+func (c *Client) reconnect(initialCode signalv2pb.CloseCode) {
 	c.mu.Lock()
 	if c.state == StateClosed || c.state == StateReconnecting {
 		c.mu.Unlock()
@@ -857,7 +857,7 @@ func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
 			c.transitionLocked(StateConnecting)
 			c.mu.Unlock()
 			if c.cfg.Tokens == nil {
-				c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
+				c.finishClose(signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
 				return
 			}
 			tok, err := c.cfg.Tokens.Token(c.ctx)
@@ -901,7 +901,7 @@ func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
 	if c.ctx.Err() != nil {
 		return
 	}
-	c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
+	c.finishClose(signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
 }
 
 // Leave optionally sends a FINAL QST1 report on Flow 2, sends Close(LEAVE),
@@ -925,8 +925,8 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 			fs.Final = true
 			_ = lnk.media.SendStats(fs)
 		}
-		_ = c.sendReq(ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Close{
-			Close: &qcs1pb.Close{Code: qcs1pb.CloseCode_CLOSE_CODE_LEAVE},
+		_ = c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
+			Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
 		}})
 		timer := time.NewTimer(200 * time.Millisecond)
 		select {
@@ -941,12 +941,12 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	c.cancel()
 	c.wg.Wait()
 	c.closedOnce.Do(func() {
-		c.listener.OnClosed(qcs1pb.CloseCode_CLOSE_CODE_LEAVE)
+		c.listener.OnClosed(signalv2pb.CloseCode_CLOSE_CODE_LEAVE)
 	})
 	return nil
 }
 
-func (c *Client) finishClose(code qcs1pb.CloseCode) {
+func (c *Client) finishClose(code signalv2pb.CloseCode) {
 	c.closedOnce.Do(func() {
 		c.mu.Lock()
 		c.state = StateClosed

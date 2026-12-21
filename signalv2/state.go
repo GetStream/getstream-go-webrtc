@@ -1,9 +1,9 @@
-package qcs1
+package signalv2
 
 import (
 	"sync"
 
-	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -14,16 +14,16 @@ const (
 
 func cloneParticipantView(p ParticipantView) ParticipantView {
 	if p.Tracks != nil {
-		tracks := make([]*qcs1pb.Track, len(p.Tracks))
+		tracks := make([]*signalv2pb.Track, len(p.Tracks))
 		for i, tr := range p.Tracks {
 			if tr != nil {
-				tracks[i] = proto.Clone(tr).(*qcs1pb.Track)
+				tracks[i] = proto.Clone(tr).(*signalv2pb.Track)
 			}
 		}
 		p.Tracks = tracks
 	}
-	if p.Meta != nil {
-		p.Meta = proto.Clone(p.Meta).(*qcs1pb.ParticipantMeta)
+	if p.Metadata != nil {
+		p.Metadata = proto.Clone(p.Metadata).(*signalv2pb.ParticipantMetadata)
 	}
 	return p
 }
@@ -34,8 +34,8 @@ type ParticipantView struct {
 	Backstage     bool
 	UserID        string
 	SessionID     string
-	Tracks        []*qcs1pb.Track
-	Meta          *qcs1pb.ParticipantMeta
+	Tracks        []*signalv2pb.Track
+	Metadata      *signalv2pb.ParticipantMetadata
 }
 
 // CallSnapshot is an immutable materialized view of the call state.
@@ -67,7 +67,7 @@ type CallStateStore struct {
 	pendVer     uint32
 	pendSnap    bool
 	pendNextIdx uint32
-	pendChunks  []*qcs1pb.CallState
+	pendChunks  []*signalv2pb.CallState
 }
 
 // NewCallStateStore creates an empty CallStateStore.
@@ -138,8 +138,8 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 // Apply ingests one CallState frame. Returns (committed, epochChanged).
 // Chunk sequences start at chunk_index == 0 (discarding any older partial
 // buffer) and commit atomically when more_chunks == false.
-func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChanged bool) {
-	if cs == nil || cs.StateEpoch == 0 {
+func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochChanged bool) {
+	if cs == nil || cs.Epoch == 0 {
 		return false, false
 	}
 	s.mu.Lock()
@@ -148,15 +148,15 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 	if cs.ChunkIndex == 0 {
 		clear(s.pendChunks)
 		s.hasPending = true
-		s.pendEpoch = cs.StateEpoch
-		s.pendVer = cs.StateVer
+		s.pendEpoch = cs.Epoch
+		s.pendVer = cs.Version
 		s.pendSnap = cs.IsSnapshot
 		s.pendNextIdx = 1
 		s.pendChunks = append(s.pendChunks[:0], cs)
 	} else {
 		if !s.hasPending ||
-			cs.StateEpoch != s.pendEpoch ||
-			cs.StateVer != s.pendVer ||
+			cs.Epoch != s.pendEpoch ||
+			cs.Version != s.pendVer ||
 			cs.IsSnapshot != s.pendSnap ||
 			cs.ChunkIndex != s.pendNextIdx ||
 			len(s.pendChunks) >= maxPendingChunks {
@@ -174,7 +174,7 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 	s.hasPending = false
 	s.pendNextIdx = 0
 
-	if s.epoch != 0 && cs.StateEpoch != s.epoch {
+	if s.epoch != 0 && cs.Epoch != s.epoch {
 		epochChanged = true
 	}
 	if cs.IsSnapshot {
@@ -183,15 +183,15 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 		s.total = 0
 		s.anonymous = 0
 		s.truncated = false
-	} else if epochChanged || (cs.StateVer != 0 && cs.StateVer <= s.ver) {
+	} else if epochChanged || (cs.Version != 0 && cs.Version <= s.ver) {
 		// Stale delta or delta from a new epoch without snapshot: ignore.
 		clear(chunks)
 		s.pendChunks = chunks[:0]
 		return false, epochChanged
 	}
 
-	s.epoch = cs.StateEpoch
-	s.ver = cs.StateVer
+	s.epoch = cs.Epoch
+	s.ver = cs.Version
 	for _, ch := range chunks {
 		if ch.Truncated {
 			s.truncated = true
@@ -230,16 +230,16 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 				cur.Backstage = p.Backstage
 			}
 			if p.Tracks != nil {
-				tracks := make([]*qcs1pb.Track, len(p.Tracks.Tracks))
+				tracks := make([]*signalv2pb.Track, len(p.Tracks.Tracks))
 				for i, tr := range p.Tracks.Tracks {
 					if tr != nil {
-						tracks[i] = proto.Clone(tr).(*qcs1pb.Track)
+						tracks[i] = proto.Clone(tr).(*signalv2pb.Track)
 					}
 				}
 				cur.Tracks = tracks
 			}
-			if p.Meta != nil {
-				cur.Meta = proto.Clone(p.Meta).(*qcs1pb.ParticipantMeta)
+			if p.Metadata != nil {
+				cur.Metadata = proto.Clone(p.Metadata).(*signalv2pb.ParticipantMetadata)
 			}
 			s.byID[p.ParticipantId] = cur
 		}

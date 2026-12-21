@@ -1,11 +1,11 @@
-package qcs1
+package signalv2
 
 import (
 	"bufio"
 	"bytes"
 	"testing"
 
-	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 )
 
 func FuzzWireAndActivity(f *testing.F) {
@@ -17,8 +17,8 @@ func FuzzWireAndActivity(f *testing.F) {
 		_, _ = UnmarshalRequest(data)
 		_, _ = UnmarshalEvent(data)
 
-		packed := PackActivityEntry(pid, q, speaking, level)
-		gotPID, gotQ, gotSpk, gotLvl := UnpackActivityEntry(packed)
+		packed := PackParticipantState(pid, q, speaking, level)
+		gotPID, gotQ, gotSpk, gotLvl := UnpackParticipantState(packed)
 		if gotPID != (pid&maxParticipantID) || gotQ != (q&0x03) || gotSpk != speaking || gotLvl != (level&0x1f) {
 			t.Fatalf("activity round-trip mismatch: got (%d,%d,%v,%d)", gotPID, gotQ, gotSpk, gotLvl)
 		}
@@ -38,57 +38,45 @@ func FuzzCallStateStore(f *testing.F) {
 			case 0: // single-chunk snapshot
 				lastEpoch = uint32(arg%4) + 1
 				lastVer = uint32(i) + 1
-				s.Apply(&qcs1pb.CallState{
-					StateEpoch:       lastEpoch,
-					StateVer:         lastVer,
+				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot:       true,
 					ChunkIndex:       0,
 					MoreChunks:       false,
-					ParticipantCount: &qcs1pb.ParticipantCount{Total: 1},
-					Participants:     []*qcs1pb.Participant{{ParticipantId: uint32(arg%5) + 1, UserId: "u", SessionId: "s"}},
+					ParticipantCount: &signalv2pb.ParticipantCount{Total: 1},
+					Participants:     []*signalv2pb.Participant{{ParticipantId: uint32(arg%5) + 1, UserId: "u", SessionId: "s"}},
 				})
 			case 1: // chunk 0 start
 				lastEpoch = uint32(arg%4) + 1
 				lastVer++
-				s.Apply(&qcs1pb.CallState{
-					StateEpoch: lastEpoch,
-					StateVer:   lastVer,
+				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot: arg&1 != 0,
 					ChunkIndex: 0,
 					MoreChunks: true,
-					Participants: []*qcs1pb.Participant{{
+					Participants: []*signalv2pb.Participant{{
 						ParticipantId: uint32(arg%5) + 1,
 						UserId:        "u",
-						Tracks:        &qcs1pb.TrackList{},
+						Tracks:        &signalv2pb.TrackList{},
 					}},
 				})
 			case 2: // chunk 1 finish
-				s.Apply(&qcs1pb.CallState{
-					StateEpoch: lastEpoch,
-					StateVer:   lastVer,
+				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot: arg&1 != 0,
 					ChunkIndex: 1,
 					MoreChunks: false,
 				})
 			case 3: // delta update with PinList
-				s.Apply(&qcs1pb.CallState{
-					StateEpoch:            lastEpoch,
-					StateVer:              lastVer + 1,
-					Pins:                  &qcs1pb.PinList{ParticipantIds: []uint32{uint32(arg%5) + 1}},
+				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer + 1,
+					Pins:                  &signalv2pb.PinList{ParticipantIds: []uint32{uint32(arg%5) + 1}},
 					RemovedParticipantIds: []uint32{uint32((arg + 1) % 5)},
 				})
 				lastVer++
 			case 4: // malformed out-of-order chunk
-				s.Apply(&qcs1pb.CallState{
-					StateEpoch: lastEpoch,
-					StateVer:   lastVer,
+				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer,
 					ChunkIndex: uint32(arg%4) + 2,
 				})
 			case 5: // clear pins
-				s.Apply(&qcs1pb.CallState{
-					StateEpoch: lastEpoch,
-					StateVer:   lastVer + 1,
-					Pins:       &qcs1pb.PinList{},
+				s.Apply(&signalv2pb.CallState{Epoch: lastEpoch, Version: lastVer + 1,
+					Pins: &signalv2pb.PinList{},
 				})
 				lastVer++
 			}

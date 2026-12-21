@@ -1,7 +1,7 @@
-// Package qcs1 implements the QCS1 call signaling protocol client SDK and
+// Package signalv2 implements the Signal v2 call signaling protocol client SDK and
 // shared wire/transport primitives for both public Go clients and video-sfu.
 // Packet framing, RTP/RED, RTCP, and QST1 stats stay in package quicmedia.
-package qcs1
+package signalv2
 
 import (
 	"bufio"
@@ -12,18 +12,19 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
-	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/quic-go/quic-go"
 )
 
 const (
-	// ALPN identifies the QCS1 signaling protocol on QUIC and TLS/TCP connections.
-	ALPN = "qcs1"
+	// ALPN identifies the Signal v2 signaling protocol on QUIC and TLS/TCP connections.
+	ALPN = "stream-sfu-v2"
 
 	// MaxMessageBytes bounds a single serialized SfuRequest or SfuEvent.
 	MaxMessageBytes = 64 * 1024
@@ -31,7 +32,7 @@ const (
 	// MaxChunkBytes is the default CallState snapshot/delta chunk cap.
 	MaxChunkBytes = 4 * 1024
 
-	maxParticipantID            = (1 << 24) - 1 // Activity entries pack participant_id in 24 bits.
+	maxParticipantID            = (1 << 24) - 1 // LiveState entries pack participant_id in 24 bits.
 	maxConsecutiveControlFrames = 16
 	writeTimeout                = 2 * time.Second
 )
@@ -45,19 +46,19 @@ var varintBufPool = sync.Pool{
 	},
 }
 
-// Sentinel errors shared by QCS1 servers, backends, and clients.
+// Sentinel errors shared by Signal v2 servers, backends, and clients.
 var (
-	ErrUnauthorized  = errors.New("qcs1: unauthorized")
-	ErrForbidden     = errors.New("qcs1: forbidden")
-	ErrCallFull      = errors.New("qcs1: call full")
-	ErrCallEnded     = errors.New("qcs1: call ended")
-	ErrKicked        = errors.New("qcs1: kicked")
-	ErrE2EERequired  = errors.New("qcs1: e2ee required")
-	ErrInvalid       = errors.New("qcs1: invalid request")
-	ErrUnavailable   = errors.New("qcs1: unavailable")
-	ErrResumeExpired = errors.New("qcs1: resume token expired")
-	ErrResumeInvalid = errors.New("qcs1: invalid resume token")
-	ErrClosed        = errors.New("qcs1: closed")
+	ErrUnauthorized  = errors.New("signalv2: unauthorized")
+	ErrForbidden     = errors.New("signalv2: forbidden")
+	ErrCallFull      = errors.New("signalv2: call full")
+	ErrCallEnded     = errors.New("signalv2: call ended")
+	ErrKicked        = errors.New("signalv2: kicked")
+	ErrE2EERequired  = errors.New("signalv2: e2ee required")
+	ErrInvalid       = errors.New("signalv2: invalid request")
+	ErrUnavailable   = errors.New("signalv2: unavailable")
+	ErrResumeExpired = errors.New("signalv2: resume token expired")
+	ErrResumeInvalid = errors.New("signalv2: invalid resume token")
+	ErrClosed        = errors.New("signalv2: closed")
 )
 
 // FrameConn is one reliable, ordered binary frame stream (QUIC bidi stream,
@@ -90,23 +91,23 @@ const (
 )
 
 // ActionForCloseCode derives reconnect behavior solely from code.
-func ActionForCloseCode(code qcs1pb.CloseCode) CloseAction {
+func ActionForCloseCode(code signalv2pb.CloseCode) CloseAction {
 	switch code {
-	case qcs1pb.CloseCode_CLOSE_CODE_DRAIN,
-		qcs1pb.CloseCode_CLOSE_CODE_CALL_FULL,
-		qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE:
+	case signalv2pb.CloseCode_CLOSE_CODE_DRAIN,
+		signalv2pb.CloseCode_CLOSE_CODE_CALL_FULL,
+		signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE:
 		return CloseRetryBackoff
-	case qcs1pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
-		qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED:
+	case signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
+		signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED:
 		return CloseRefreshToken
 	default:
 		return CloseTerminal
 	}
 }
 
-// PackActivityEntry packs one active participant into the compact uint32 format
-// defined by qcs1.proto Activity.entries.
-func PackActivityEntry(participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) uint32 {
+// PackParticipantState packs one active participant into the compact uint32 format
+// defined by signalv2.proto LiveState.entries.
+func PackParticipantState(participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) uint32 {
 	q := uint32(connQuality & 0x03)
 	s := uint32(0)
 	if isSpeaking {
@@ -115,8 +116,8 @@ func PackActivityEntry(participantID uint32, connQuality uint8, isSpeaking bool,
 	return ((participantID & maxParticipantID) << 8) | (q << 6) | (s << 5) | uint32(audioLevel&0x1f)
 }
 
-// UnpackActivityEntry decodes one packed Activity.entries value.
-func UnpackActivityEntry(entry uint32) (participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) {
+// UnpackParticipantState decodes one packed LiveState.entries value.
+func UnpackParticipantState(entry uint32) (participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) {
 	return entry >> 8, uint8((entry >> 6) & 0x03), (entry>>5)&1 != 0, uint8(entry & 0x1f)
 }
 
@@ -165,7 +166,7 @@ func ReadVarintFrame(r *bufio.Reader) ([]byte, error) {
 		return nil, err
 	}
 	if n == 0 || n > MaxMessageBytes {
-		return nil, fmt.Errorf("qcs1: invalid frame length %d", n)
+		return nil, fmt.Errorf("signalv2: invalid frame length %d", n)
 	}
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(r, buf); err != nil {
@@ -181,14 +182,14 @@ func MarshalFrame(m interface{ MarshalVT() ([]byte, error) }) ([]byte, error) {
 		return nil, err
 	}
 	if len(b) == 0 || len(b) > MaxMessageBytes {
-		return nil, fmt.Errorf("qcs1: message size %d out of range", len(b))
+		return nil, fmt.Errorf("signalv2: message size %d out of range", len(b))
 	}
 	return b, nil
 }
 
 // UnmarshalRequest decodes a binary SfuRequest frame.
-func UnmarshalRequest(b []byte) (*qcs1pb.SfuRequest, error) {
-	req := &qcs1pb.SfuRequest{}
+func UnmarshalRequest(b []byte) (*signalv2pb.SfuRequest, error) {
+	req := &signalv2pb.SfuRequest{}
 	if err := req.UnmarshalVT(b); err != nil {
 		return nil, err
 	}
@@ -196,8 +197,8 @@ func UnmarshalRequest(b []byte) (*qcs1pb.SfuRequest, error) {
 }
 
 // UnmarshalEvent decodes a binary SfuEvent frame.
-func UnmarshalEvent(b []byte) (*qcs1pb.SfuEvent, error) {
-	ev := &qcs1pb.SfuEvent{}
+func UnmarshalEvent(b []byte) (*signalv2pb.SfuEvent, error) {
+	ev := &signalv2pb.SfuEvent{}
 	if err := ev.UnmarshalVT(b); err != nil {
 		return nil, err
 	}
@@ -217,8 +218,10 @@ func WithReadDeadline(
 	}
 	var mu sync.Mutex
 	done := false
+	var dl time.Time
 	hadDeadline := false
-	if dl, ok := ctx.Deadline(); ok {
+	if d, ok := ctx.Deadline(); ok {
+		dl = d
 		_ = setDeadline(dl)
 		hadDeadline = true
 	}
@@ -240,8 +243,13 @@ func WithReadDeadline(
 		resetDeadline()
 	}
 	mu.Unlock()
-	if err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if hadDeadline && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(dl) {
+			return nil, context.DeadlineExceeded
+		}
 	}
 	return b, err
 }
@@ -322,7 +330,7 @@ type tcpFrameConn struct {
 	writeMu sync.Mutex
 }
 
-// NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed QCS1 frames.
+// NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed Signal v2 frames.
 func NewTCPConn(conn *tls.Conn) FrameConn {
 	return &tcpFrameConn{conn: conn, r: bufio.NewReaderSize(conn, 8192)}
 }
@@ -381,7 +389,7 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
 			controlHandler := func(h ws.Header, r io.Reader) error {
 				ctrlCount++
 				if ctrlCount > maxConsecutiveControlFrames {
-					return fmt.Errorf("qcs1: too many consecutive ws control frames")
+					return fmt.Errorf("signalv2: too many consecutive ws control frames")
 				}
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
@@ -407,10 +415,10 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
 					continue
 				}
 				if hdr.Length <= 0 || hdr.Length > MaxMessageBytes {
-					return nil, fmt.Errorf("qcs1: invalid ws frame length %d", hdr.Length)
+					return nil, fmt.Errorf("signalv2: invalid ws frame length %d", hdr.Length)
 				}
 				if hdr.OpCode != ws.OpBinary || !hdr.Fin {
-					return nil, fmt.Errorf("qcs1: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
+					return nil, fmt.Errorf("signalv2: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
 				}
 				buf := make([]byte, hdr.Length)
 				if _, err := io.ReadFull(rd, buf); err != nil {
@@ -447,7 +455,7 @@ func NewClientConn(fc FrameConn) *ClientConn { return &ClientConn{fc: fc} }
 func (c *ClientConn) FrameConn() FrameConn { return c.fc }
 
 // SendRequest marshals and writes req.
-func (c *ClientConn) SendRequest(ctx context.Context, req *qcs1pb.SfuRequest) error {
+func (c *ClientConn) SendRequest(ctx context.Context, req *signalv2pb.SfuRequest) error {
 	b, err := MarshalFrame(req)
 	if err != nil {
 		return err
@@ -456,7 +464,7 @@ func (c *ClientConn) SendRequest(ctx context.Context, req *qcs1pb.SfuRequest) er
 }
 
 // ReadEvent reads and unmarshals the next reliable SfuEvent.
-func (c *ClientConn) ReadEvent(ctx context.Context) (*qcs1pb.SfuEvent, error) {
+func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error) {
 	b, err := c.fc.ReadFrame(ctx)
 	if err != nil {
 		return nil, err
@@ -464,8 +472,8 @@ func (c *ClientConn) ReadEvent(ctx context.Context) (*qcs1pb.SfuEvent, error) {
 	return UnmarshalEvent(b)
 }
 
-// ReceiveActivity reads one unreliable Activity event when supported.
-func (c *ClientConn) ReceiveActivity(ctx context.Context) (*qcs1pb.Activity, error) {
+// ReceiveActivity reads one unreliable LiveState event when supported.
+func (c *ClientConn) ReceiveActivity(ctx context.Context) (*signalv2pb.LiveState, error) {
 	dr, ok := c.fc.(DatagramReceiver)
 	if !ok {
 		return nil, ErrUnavailable
@@ -478,13 +486,13 @@ func (c *ClientConn) ReceiveActivity(ctx context.Context) (*qcs1pb.Activity, err
 	if err != nil {
 		return nil, err
 	}
-	return ev.GetActivity(), nil
+	return ev.GetLiveState(), nil
 }
 
 // Close closes the underlying FrameConn.
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
-// DialQUIC opens a QUIC connection with ALPN "qcs1", datagrams enabled, and one bidi control stream.
+// DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
 func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
 	conn, err := quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), &quic.Config{
 		EnableDatagrams: true,
@@ -505,7 +513,7 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 	return NewClientConn(fc), conn, nil
 }
 
-// DialTCP opens a TLS/TCP connection with ALPN "qcs1".
+// DialTCP opens a TLS/TCP connection with ALPN "stream-sfu-v2".
 func DialTCP(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, error) {
 	d := &tls.Dialer{Config: CloneTLS(tlsCfg, ALPN)}
 	conn, err := d.DialContext(ctx, "tcp", addr)
@@ -515,7 +523,7 @@ func DialTCP(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn,
 	tc := conn.(*tls.Conn)
 	if tc.ConnectionState().NegotiatedProtocol != ALPN {
 		_ = tc.Close()
-		return nil, fmt.Errorf("qcs1: server negotiated %q, want %q", tc.ConnectionState().NegotiatedProtocol, ALPN)
+		return nil, fmt.Errorf("signalv2: server negotiated %q, want %q", tc.ConnectionState().NegotiatedProtocol, ALPN)
 	}
 	return NewClientConn(NewTCPConn(tc)), nil
 }

@@ -1,4 +1,4 @@
-package qcs1
+package signalv2
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/quic-go/quic-go"
@@ -32,9 +32,9 @@ type recListener struct {
 	mu         sync.Mutex
 	attached   []AttachedInfo
 	states     []CallSnapshot
-	directives []*qcs1pb.Directives
-	activities []*qcs1pb.Activity
-	closedCode qcs1pb.CloseCode
+	directives []*signalv2pb.Directives
+	activities []*signalv2pb.LiveState
+	closedCode signalv2pb.CloseCode
 	closed     bool
 }
 
@@ -50,19 +50,19 @@ func (l *recListener) OnStateChanged(s CallSnapshot) {
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnDirectives(d *qcs1pb.Directives) {
+func (l *recListener) OnDirectives(d *signalv2pb.Directives) {
 	l.mu.Lock()
 	l.directives = append(l.directives, d)
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnActivity(a *qcs1pb.Activity) {
+func (l *recListener) OnLiveState(a *signalv2pb.LiveState) {
 	l.mu.Lock()
 	l.activities = append(l.activities, a)
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnClosed(c qcs1pb.CloseCode) {
+func (l *recListener) OnClosed(c signalv2pb.CloseCode) {
 	l.mu.Lock()
 	l.closed = true
 	l.closedCode = c
@@ -117,14 +117,14 @@ func (f funcConnector) Connect(ctx context.Context, target string) (FrameConn, *
 	return f(ctx, target)
 }
 
-func sendEv(t *testing.T, fc FrameConn, ev *qcs1pb.SfuEvent) {
+func sendEv(t *testing.T, fc FrameConn, ev *signalv2pb.SfuEvent) {
 	t.Helper()
 	b, err := MarshalFrame(ev)
 	require.NoError(t, err)
 	require.NoError(t, fc.WriteFrame(context.Background(), b))
 }
 
-func readReq(t *testing.T, fc FrameConn) *qcs1pb.SfuRequest {
+func readReq(t *testing.T, fc FrameConn) *signalv2pb.SfuRequest {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -177,36 +177,34 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 
 	req := readReq(t, srvA)
 	require.Equal(t, []byte("jwt-1"), req.GetAttach().GetJoin().GetToken())
-	sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
 		SessionId:         "sess-1",
-		Resume:            []byte("res-1"),
+		ResumeToken:       []byte("res-1"),
 		SelfParticipantId: 1,
-		StateEpoch:        10,
-		StateVer:          1,
+		Epoch:             10,
+		StateVersion:      1,
 	}}})
 	require.NoError(t, <-joinDone)
 	require.Equal(t, StateAttached, cli.State())
 
 	// Chunked CallState snapshot commits atomically.
-	sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_CallState{CallState: &qcs1pb.CallState{
-		StateEpoch: 10, StateVer: 1, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
-		ParticipantCount: &qcs1pb.ParticipantCount{Total: 2},
-		Participants:     []*qcs1pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
+		ParticipantCount: &signalv2pb.ParticipantCount{Total: 2},
+		Participants:     []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
 	}}})
 	require.Equal(t, uint32(0), cli.Snapshot().Ver)
-	sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_CallState{CallState: &qcs1pb.CallState{
-		StateEpoch: 10, StateVer: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
-		Participants: []*qcs1pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
 	}}})
 	require.Eventually(t, func() bool { return len(cli.Snapshot().Participants) == 2 }, 2*time.Second, 5*time.Millisecond)
 
 	// Migrate to failing target rolls back to StateAttached on sfu-a.
-	sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Migrate{Migrate: &qcs1pb.Migrate{
-		Url: "sfu-bad", Resume: []byte("res-mig"), DeadlineMs: 1000,
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+		Url: "sfu-bad", ResumeToken: []byte("res-mig"), DeadlineMs: 1000,
 	}}})
-	// Activity still arrives on sfu-a after rollback, proving old link stayed alive!
-	sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Activity{Activity: &qcs1pb.Activity{
-		Seq: 1, DominantParticipantId: 2,
+	// LiveState still arrives on sfu-a after rollback, proving old link stayed alive!
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{
+		Seq: 1, DominantSpeakerId: 2,
 	}}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
@@ -216,8 +214,8 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 
 	// Migrate to healthy target completes make-before-break handover and closes old link.
 	failTarget = false
-	sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Migrate{Migrate: &qcs1pb.Migrate{
-		Url: "sfu-bad", Resume: []byte("res-mig2"), DeadlineMs: 2000,
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+		Url: "sfu-bad", ResumeToken: []byte("res-mig2"), DeadlineMs: 2000,
 	}}})
 	var srvB *pipeFrameConn
 	require.Eventually(t, func() bool {
@@ -228,16 +226,16 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	migReq := readReq(t, srvB)
 	require.Equal(t, []byte("res-mig2"), migReq.GetAttach().GetResume().GetToken())
-	require.Greater(t, migReq.GetAttach().GetGen(), uint32(1))
-	sendEv(t, srvB, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
-		SessionId: "sess-1", Resume: []byte("res-2"), SelfParticipantId: 1, StateEpoch: 20, StateVer: 1,
+	require.Greater(t, migReq.GetAttach().GetGeneration(), uint32(1))
+	sendEv(t, srvB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+		SessionId: "sess-1", ResumeToken: []byte("res-2"), SelfParticipantId: 1, Epoch: 20, StateVersion: 1,
 	}}})
 	oldClose := readReq(t, srvA)
-	require.Equal(t, qcs1pb.CloseCode_CLOSE_CODE_LEAVE, oldClose.GetClose().GetCode())
+	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, oldClose.GetClose().GetCode())
 
 	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join.
-	sendEv(t, srvB, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Close{Close: &qcs1pb.Close{
-		Code: qcs1pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
+	sendEv(t, srvB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+		Code: signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
 	}}})
 	var srvA2 *pipeFrameConn
 	require.Eventually(t, func() bool {
@@ -252,8 +250,8 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	refreshReq := readReq(t, srvA2)
 	require.NotNil(t, refreshReq.GetAttach().GetJoin())
-	sendEv(t, srvA2, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
-		SessionId: "sess-1", Resume: []byte("res-3"), SelfParticipantId: 1, StateEpoch: 30, StateVer: 1,
+	sendEv(t, srvA2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+		SessionId: "sess-1", ResumeToken: []byte("res-3"), SelfParticipantId: 1, Epoch: 30, StateVersion: 1,
 	}}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
@@ -304,14 +302,14 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	cc, err := DialWS(ctx, "ws://"+ln.Addr().String(), nil)
 	require.NoError(t, err)
 	defer cc.Close()
-	require.NoError(t, cc.SendRequest(ctx, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Close{Close: &qcs1pb.Close{Code: qcs1pb.CloseCode_CLOSE_CODE_LEAVE}}}))
+	require.NoError(t, cc.SendRequest(ctx, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE}}}))
 	raw, err := cc.FrameConn().ReadFrame(ctx)
 	require.NoError(t, err)
 	got, err := UnmarshalRequest(raw)
 	require.NoError(t, err)
-	require.Equal(t, qcs1pb.CloseCode_CLOSE_CODE_LEAVE, got.GetClose().GetCode())
+	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, got.GetClose().GetCode())
 
-	// TCP ALPN "qcs1" dial.
+	// TCP ALPN "stream-sfu-v2" dial.
 	tln, err := tls.Listen("tcp", "127.0.0.1:0", CloneTLS(srvTLS, ALPN))
 	require.NoError(t, err)
 	defer tln.Close()
@@ -329,7 +327,7 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	require.NoError(t, err)
 	_ = tcc.Close()
 
-	// QUIC ALPN "qcs1" dial.
+	// QUIC ALPN "stream-sfu-v2" dial.
 	qln, err := quic.ListenAddr("127.0.0.1:0", CloneTLS(srvTLS, ALPN), &quic.Config{EnableDatagrams: true})
 	require.NoError(t, err)
 	defer qln.Close()
@@ -349,30 +347,27 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 
 	// Exceeding maxPendingChunks discards the pending buffer cleanly.
 	for i := uint32(0); i < maxPendingChunks; i++ {
-		committed, _ := s.Apply(&qcs1pb.CallState{
-			StateEpoch: 1, StateVer: 1, IsSnapshot: true,
+		committed, _ := s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true,
 			ChunkIndex: i, MoreChunks: true,
 		})
 		require.False(t, committed)
 	}
-	committed, _ := s.Apply(&qcs1pb.CallState{
-		StateEpoch: 1, StateVer: 1, IsSnapshot: true,
+	committed, _ := s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true,
 		ChunkIndex: maxPendingChunks, MoreChunks: false,
 	})
 	require.False(t, committed)
 	require.Equal(t, uint32(0), s.Ver())
 
 	// Next chunk-0 snapshot commits normally after discard.
-	inMeta := &qcs1pb.ParticipantMeta{Name: "alice", Roles: []string{"user"}}
-	inTrack := &qcs1pb.Track{TrackId: 1, Muted: false}
-	committed, _ = s.Apply(&qcs1pb.CallState{
-		StateEpoch: 1, StateVer: 2, IsSnapshot: true,
-		Participants: []*qcs1pb.Participant{{
+	inMeta := &signalv2pb.ParticipantMetadata{Name: "alice", Roles: []string{"user"}}
+	inTrack := &signalv2pb.Track{TrackId: 1, Muted: false}
+	committed, _ = s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 2, IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{{
 			ParticipantId: 1,
 			UserId:        "u1",
 			SessionId:     "s1",
-			Tracks:        &qcs1pb.TrackList{Tracks: []*qcs1pb.Track{inTrack}},
-			Meta:          inMeta,
+			Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{inTrack}},
+			Metadata:      inMeta,
 		}},
 	})
 	require.True(t, committed)
@@ -382,36 +377,34 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	inTrack.Muted = true
 	p, ok := s.Participant(1)
 	require.True(t, ok)
-	require.Equal(t, "alice", p.Meta.Name)
+	require.Equal(t, "alice", p.Metadata.Name)
 	require.False(t, p.Tracks[0].Muted)
 
 	// Mutating views returned by Participant, ParticipantBySession, and Snapshot does not affect stored state.
-	p.Meta.Name = "mutated-read"
+	p.Metadata.Name = "mutated-read"
 	p.Tracks[0].Muted = true
 	p2, ok := s.ParticipantBySession("s1")
 	require.True(t, ok)
-	require.Equal(t, "alice", p2.Meta.Name)
+	require.Equal(t, "alice", p2.Metadata.Name)
 	require.False(t, p2.Tracks[0].Muted)
-	p2.Meta.Name = "mutated-session"
+	p2.Metadata.Name = "mutated-session"
 	snap := s.Snapshot()
 	require.Len(t, snap.Participants, 1)
-	require.Equal(t, "alice", snap.Participants[0].Meta.Name)
+	require.Equal(t, "alice", snap.Participants[0].Metadata.Name)
 
 	// Exceeding maxTrackedParticipants marks truncated and stops adding new entries,
 	// while still updating existing participants.
 	const batch = 250
 	for base := uint32(1); base <= maxTrackedParticipants+10; base += batch {
-		var ps []*qcs1pb.Participant
+		var ps []*signalv2pb.Participant
 		for i := range uint32(batch) {
 			id := base + i
 			if id > maxTrackedParticipants+10 {
 				break
 			}
-			ps = append(ps, &qcs1pb.Participant{ParticipantId: id, UserId: "u"})
+			ps = append(ps, &signalv2pb.Participant{ParticipantId: id, UserId: "u"})
 		}
-		committed, _ = s.Apply(&qcs1pb.CallState{
-			StateEpoch:   1,
-			StateVer:     3 + base,
+		committed, _ = s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 3 + base,
 			Participants: ps,
 		})
 		require.True(t, committed)
@@ -421,10 +414,8 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.Len(t, snap.Participants, maxTrackedParticipants)
 	_, exists := s.Participant(maxTrackedParticipants + 1)
 	require.False(t, exists)
-	committed, _ = s.Apply(&qcs1pb.CallState{
-		StateEpoch:   1,
-		StateVer:     maxTrackedParticipants + 100,
-		Participants: []*qcs1pb.Participant{{ParticipantId: 1, Backstage: true}},
+	committed, _ = s.Apply(&signalv2pb.CallState{Epoch: 1, Version: maxTrackedParticipants + 100,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 1, Backstage: true}},
 	})
 	require.True(t, committed)
 	updated, ok := s.Participant(1)
@@ -435,13 +426,13 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 func TestDefaultConnectorTargetValidation(t *testing.T) {
 	invalid := []string{
 		"",
-		"http://example.com:8080/qcs1",
-		"https://example.com/qcs1",
+		"http://example.com:8080/signalv2",
+		"https://example.com/signalv2",
 		"file:///etc/passwd",
 		"ftp://example.com:21",
 		"javascript://alert(1)",
 		"wss:///nohost",
-		"ws://:8080/qcs1",
+		"ws://:8080/signalv2",
 		"example.com",
 		":443",
 		"::1:443",
@@ -450,7 +441,7 @@ func TestDefaultConnectorTargetValidation(t *testing.T) {
 		"example.com:443 bad",
 	}
 	for _, tc := range invalid {
-		_, _, _, _, err := parseConnectorTarget(tc, "/qcs1")
+		_, _, _, _, err := parseConnectorTarget(tc, "/signal/v2")
 		require.Error(t, err, "expected error for %q", tc)
 	}
 
@@ -461,35 +452,35 @@ func TestDefaultConnectorTargetValidation(t *testing.T) {
 	require.Equal(t, "wss://[::1]:8443/custom", wsURL)
 	require.False(t, wsOnly)
 
-	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://[::1]:8443/qcs1", "/ignored")
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://[::1]:8443/signalv2", "/ignored")
 	require.NoError(t, err)
 	require.Equal(t, "[::1]:8443", hp)
 	require.Equal(t, "::1", host)
-	require.Equal(t, "wss://[::1]:8443/qcs1", wsURL)
+	require.Equal(t, "wss://[::1]:8443/signalv2", wsURL)
 	require.False(t, wsOnly)
 
-	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://sfu.example.com/qcs1", "/qcs1")
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://sfu.example.com/signalv2", "/signal/v2")
 	require.NoError(t, err)
 	require.Equal(t, "sfu.example.com:443", hp)
 	require.Equal(t, "sfu.example.com", host)
-	require.Equal(t, "wss://sfu.example.com/qcs1", wsURL)
+	require.Equal(t, "wss://sfu.example.com/signalv2", wsURL)
 	require.False(t, wsOnly)
 
-	hp, host, wsURL, wsOnly, err = parseConnectorTarget("ws://[::1]/qcs1", "/qcs1")
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("ws://[::1]/signalv2", "/signal/v2")
 	require.NoError(t, err)
 	require.Equal(t, "[::1]:80", hp)
 	require.Equal(t, "::1", host)
-	require.Equal(t, "ws://[::1]/qcs1", wsURL)
+	require.Equal(t, "ws://[::1]/signalv2", wsURL)
 	require.True(t, wsOnly)
 
 	// Migrate URL validation prevents non-ws/wss schemes and TLS downgrade.
 	require.True(t, isValidMigrateURL("wss://a:443", ""))
 	require.True(t, isValidMigrateURL("wss://a:443", "sfu-b"))
-	require.True(t, isValidMigrateURL("wss://a:443", "wss://[::1]:443/qcs1"))
-	require.True(t, isValidMigrateURL("ws://a:8080/qcs1", "ws://b:8080/qcs1"))
-	require.False(t, isValidMigrateURL("wss://a:443", "ws://b:8080/qcs1"))
-	require.False(t, isValidMigrateURL("a:443", "ws://b:8080/qcs1"))
-	require.False(t, isValidMigrateURL("wss://a:443", "http://b:8080/qcs1"))
+	require.True(t, isValidMigrateURL("wss://a:443", "wss://[::1]:443/signalv2"))
+	require.True(t, isValidMigrateURL("ws://a:8080/signalv2", "ws://b:8080/signalv2"))
+	require.False(t, isValidMigrateURL("wss://a:443", "ws://b:8080/signalv2"))
+	require.False(t, isValidMigrateURL("a:443", "ws://b:8080/signalv2"))
+	require.False(t, isValidMigrateURL("wss://a:443", "http://b:8080/signalv2"))
 	require.False(t, isValidMigrateURL("wss://a:443", "file:///etc/passwd"))
 }
 
@@ -516,7 +507,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		lis.mu.Lock()
 		require.Empty(t, lis.attached)
 		require.True(t, lis.closed)
-		require.Equal(t, qcs1pb.CloseCode_CLOSE_CODE_LEAVE, lis.closedCode)
+		require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, lis.closedCode)
 		lis.mu.Unlock()
 	})
 
@@ -541,8 +532,8 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 				lateCli = c
 				close(migStarted)
 				<-releaseMig
-				if b, err := MarshalFrame(&qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
-					SessionId: "sess-late", SelfParticipantId: 1, StateEpoch: 2, StateVer: 1,
+				if b, err := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+					SessionId: "sess-late", SelfParticipantId: 1, Epoch: 2, StateVersion: 1,
 				}}}); err == nil {
 					_ = s.WriteFrame(context.Background(), b)
 				}
@@ -555,13 +546,13 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		go func() { joinErr <- cli.Join(ctx) }()
 		srvA := <-srvACh
 		_ = readReq(t, srvA)
-		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
-			SessionId: "sess-1", Resume: []byte("r1"), SelfParticipantId: 1, StateEpoch: 1, StateVer: 1,
+		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1, StateVersion: 1,
 		}}})
 		require.NoError(t, <-joinErr)
 
-		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Migrate{Migrate: &qcs1pb.Migrate{
-			Url: "sfu-b", Resume: []byte("r2"), DeadlineMs: 2000,
+		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+			Url: "sfu-b", ResumeToken: []byte("r2"), DeadlineMs: 2000,
 		}}})
 		<-migStarted
 
@@ -610,8 +601,8 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 				lateCli = c
 				close(recStarted)
 				<-releaseRec
-				if b, err := MarshalFrame(&qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
-					SessionId: "sess-late-rec", SelfParticipantId: 1, StateEpoch: 2, StateVer: 1,
+				if b, err := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+					SessionId: "sess-late-rec", SelfParticipantId: 1, Epoch: 2, StateVersion: 1,
 				}}}); err == nil {
 					_ = s.WriteFrame(context.Background(), b)
 				}
@@ -624,14 +615,14 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		go func() { joinErr <- cli.Join(ctx) }()
 		srvA := <-srvACh
 		_ = readReq(t, srvA)
-		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
-			SessionId: "sess-1", Resume: []byte("r1"), SelfParticipantId: 1, StateEpoch: 1, StateVer: 1,
+		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1, StateVersion: 1,
 		}}})
 		require.NoError(t, <-joinErr)
 
 		// Trigger reconnect via DRAIN close code.
-		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Close{Close: &qcs1pb.Close{
-			Code: qcs1pb.CloseCode_CLOSE_CODE_DRAIN,
+		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+			Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN,
 		}}})
 		<-recStarted
 
