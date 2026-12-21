@@ -198,7 +198,10 @@ type Conn struct {
 	qc     *quic.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
-	out    chan *[]byte
+	slots  [outQueueCap][1 + MaxRTPDatagram]byte
+	lens   [outQueueCap]int
+	free   chan uint8
+	out    chan uint8
 	doneCh chan struct{}
 	once   sync.Once
 	wg     sync.WaitGroup
@@ -217,11 +220,16 @@ type Conn struct {
 // loops without closing qc.
 func NewConn(qc *quic.Conn) *Conn {
 	ctx, cancel := context.WithCancel(qc.Context())
+	free := make(chan uint8, outQueueCap)
+	for i := range uint8(outQueueCap) {
+		free <- i
+	}
 	c := &Conn{
 		qc:          qc,
 		ctx:         ctx,
 		cancel:      cancel,
-		out:         make(chan *[]byte, outQueueCap),
+		free:        free,
+		out:         make(chan uint8, outQueueCap),
 		doneCh:      make(chan struct{}),
 		stats:       newStatsGate(time.Now()),
 		ephemNotify: make(chan struct{}, 1),
@@ -296,15 +304,13 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 		return false
 	default:
 	}
-	bp := dgramPool.Get().(*[]byte)
-	d := AppendFlowDatagram((*bp)[:0], flow, pkt)
-	*bp = d
 	select {
-	case c.out <- bp:
+	case idx := <-c.free:
+		d := AppendFlowDatagram(c.slots[idx][:0], flow, pkt)
+		c.lens[idx] = len(d)
+		c.out <- idx
 		return true
 	default:
-		*bp = d[:0]
-		dgramPool.Put(bp)
 		return false
 	}
 }
@@ -343,10 +349,9 @@ func (c *Conn) writeLoop() {
 			return
 		case <-c.ctx.Done():
 			return
-		case bp := <-c.out:
-			_ = c.qc.SendDatagram(*bp)
-			*bp = (*bp)[:0]
-			dgramPool.Put(bp)
+		case idx := <-c.out:
+			_ = c.qc.SendDatagram(c.slots[idx][:c.lens[idx]])
+			c.free <- idx
 		}
 	}
 }

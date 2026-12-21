@@ -51,7 +51,7 @@ func (s *recordingSink) OnEphemeral(frame []byte) {
 	s.mu.Unlock()
 }
 
-func testQUICPair(t *testing.T) (*quic.Conn, *quic.Conn) {
+func testQUICPair(t testing.TB) (*quic.Conn, *quic.Conn) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -303,4 +303,38 @@ func TestEphemeralMailboxDoesNotBlockRTPAndDropsOldest(t *testing.T) {
 	require.Equal(t, []byte("first"), sink.frames[0])
 	require.Equal(t, []byte("latest"), sink.frames[1])
 	sink.mu.Unlock()
+}
+
+type nopSink struct{}
+
+func (nopSink) OnRTP([]byte)          {}
+func (nopSink) OnRTCP([]rtcp.Packet)  {}
+func (nopSink) OnStats(StatsSnapshot) {}
+
+func BenchmarkSendRTP(b *testing.B) {
+	srvQC, cliQC := testQUICPair(b)
+	srvConn := NewConn(srvQC)
+	defer srvConn.Close()
+	cliConn := NewConn(cliQC)
+	defer cliConn.Close()
+	srvConn.SetSink(nopSink{}, 1)
+
+	pkt := make([]byte, 12+160)
+	pkt[0] = 0x80
+	pkt[1] = DefaultPayloadType
+	b.ReportAllocs()
+	for b.Loop() {
+		cliConn.SendRTP(pkt)
+	}
+}
+
+func BenchmarkDispatchRTP(b *testing.B) {
+	c := &Conn{doneCh: make(chan struct{}), sink: nopSink{}}
+	pkt := make([]byte, 12+160)
+	pkt[0] = 0x80
+	pkt[1] = DefaultPayloadType
+	b.ReportAllocs()
+	for b.Loop() {
+		c.handleRTP(pkt)
+	}
 }

@@ -1,20 +1,24 @@
+// Lock ordering invariants (never acquire an earlier lock while holding a later one,
+// and never invoke user Listener or MediaSink callbacks while holding mu or store.mu):
+//
+//	liveMu -> mu
+//	lnk.pubSubMu -> mu
+//	mu is never held across store.mu, fc.WriteFrame/ReadFrame, or user callbacks.
+//
+// Reliable callbacks (OnAttached, OnDirectives, OnStateChanged/OnStateDelta, OnClosed)
+// are serialized by inDispatch/dispatchCond. OnConnectionStateChanged is drained outside
+// mu by flushTransitions (serialized by connFlushing) and always precedes OnClosed.
 package signalv2
 
 import (
 	"context"
-	"crypto/tls"
-	"errors"
 	"fmt"
-	"net"
-	"net/url"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"github.com/pion/rtcp"
-	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
@@ -111,6 +115,19 @@ type Listener interface {
 	OnClosed(code signalv2pb.CloseCode)
 }
 
+// DeltaListener is an optional Listener capability receiving O(Δ) CallStateDelta
+// updates instead of full CallSnapshot copies. When implemented, OnStateChanged
+// is skipped so delta-native consumers avoid full 10k-participant snapshot copies.
+type DeltaListener interface {
+	OnStateDelta(delta CallStateDelta)
+}
+
+// ConnectionStateListener is an optional Listener capability notified on every
+// ClientState FSM transition outside internal mutexes, always before OnClosed.
+type ConnectionStateListener interface {
+	OnConnectionStateChanged(from, to ClientState)
+}
+
 // NopListener is an embeddable no-op Listener implementation.
 type NopListener struct{}
 
@@ -120,144 +137,12 @@ func (NopListener) OnDirectives(*signalv2pb.Directives) {}
 func (NopListener) OnLiveState(*signalv2pb.LiveState)   {}
 func (NopListener) OnClosed(signalv2pb.CloseCode)       {}
 
-// DefaultConnector dials QUIC (ALPN "stream-sfu-v2"), then TLS/TCP (ALPN "stream-sfu-v2"),
-// then binary WSS (ALPN "http/1.1" on WSPath) on the same host:port.
-type DefaultConnector struct {
-	TLS    *tls.Config
-	WSPath string // default "/signal/v2"
+type stateTransition struct {
+	from, to ClientState
 }
 
-func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL string, wsOnly bool, err error) {
-	if target == "" {
-		return "", "", "", false, fmt.Errorf("%w: empty target", ErrInvalid)
-	}
-	if strings.Contains(target, "://") {
-		u, parseErr := url.Parse(target)
-		if parseErr != nil || u.Host == "" {
-			return "", "", "", false, fmt.Errorf("%w: invalid target URL %q", ErrInvalid, target)
-		}
-		scheme := strings.ToLower(u.Scheme)
-		if scheme != "ws" && scheme != "wss" {
-			return "", "", "", false, fmt.Errorf("%w: unsupported scheme %q", ErrInvalid, u.Scheme)
-		}
-		host = u.Hostname()
-		if host == "" {
-			return "", "", "", false, fmt.Errorf("%w: missing host in %q", ErrInvalid, target)
-		}
-		port := u.Port()
-		if port == "" {
-			if scheme == "ws" {
-				port = "80"
-			} else {
-				port = "443"
-			}
-		}
-		return net.JoinHostPort(host, port), host, target, scheme == "ws", nil
-	}
-	if strings.ContainsAny(target, " \t\r\n/?#\\") {
-		return "", "", "", false, fmt.Errorf("%w: invalid target host:port %q", ErrInvalid, target)
-	}
-	h, p, splitErr := net.SplitHostPort(target)
-	if splitErr != nil || h == "" || p == "" {
-		return "", "", "", false, fmt.Errorf("%w: invalid target host:port %q", ErrInvalid, target)
-	}
-	hostPort = net.JoinHostPort(h, p)
-	path := defaultWSPath
-	if path == "" {
-		path = "/signal/v2"
-	} else if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	return hostPort, h, "wss://" + hostPort + path, false, nil
-}
-
-func isValidMigrateURL(cfgURL, migURL string) bool {
-	if migURL == "" || !strings.Contains(migURL, "://") {
-		return true
-	}
-	u, err := url.Parse(migURL)
-	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return false
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "wss":
-		return true
-	case "ws":
-		return strings.HasPrefix(strings.ToLower(cfgURL), "ws://")
-	default:
-		return false
-	}
-}
-
-// Connect attempts QUIC, then TLS/TCP, then WSS fallback against target (host:port or ws/wss URL).
-func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	hostPort, host, wsURL, wsOnly, err := parseConnectorTarget(target, d.WSPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	tlsCfg := CloneTLS(d.TLS)
-	if tlsCfg.ServerName == "" && host != "" {
-		tlsCfg.ServerName = host
-	}
-
-	attemptTimeout := 2 * time.Second
-	wsTimeout := 5 * time.Second
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl) / 3; rem > 0 && rem < attemptTimeout {
-			attemptTimeout = rem
-		}
-		wsTimeout = 0
-	}
-
-	dialWS := func() (ReliableConn, *quicmedia.Conn, error) {
-		wCtx := ctx
-		var cancel context.CancelFunc
-		if wsTimeout > 0 {
-			wCtx, cancel = context.WithTimeout(ctx, wsTimeout)
-			defer cancel()
-		}
-		cc, wErr := DialWS(wCtx, wsURL, tlsCfg)
-		if wErr != nil {
-			return nil, nil, wErr
-		}
-		return cc.ReliableConn(), nil, nil
-	}
-
-	if wsOnly {
-		return dialWS()
-	}
-
-	qCtx, qCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
-	qCancel()
-	if err == nil {
-		return cc.ReliableConn(), qcMediaConn(qc), nil
-	}
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
-	}
-
-	tCtx, tCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, err = DialTCP(tCtx, hostPort, tlsCfg)
-	tCancel()
-	if err == nil {
-		return cc.ReliableConn(), nil, nil
-	}
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
-	}
-
-	return dialWS()
-}
-
-func qcMediaConn(qc *quic.Conn) *quicmedia.Conn {
-	if qc == nil || !qc.ConnectionState().SupportsDatagrams.Remote {
-		return nil
-	}
-	return quicmedia.NewConn(qc)
+func cloneCallState(cs *signalv2pb.CallState) *signalv2pb.CallState {
+	return proto.Clone(cs).(*signalv2pb.CallState)
 }
 
 // ClientConfig configures a high-level Signal v2 Client.
@@ -390,16 +275,21 @@ type Client struct {
 	cfg      ClientConfig
 	store    *CallStateStore
 	listener Listener
+	deltaLis DeltaListener
+	connLis  ConnectionStateListener
+	wantSnap bool
 
 	liveMu sync.Mutex // serializes LiveState seq comparison and OnLiveState delivery
 
-	mu               sync.Mutex
-	dispatchCond     *sync.Cond
-	inDispatch       bool
-	closedNotified   bool
-	closePending     bool
-	closePendingCode signalv2pb.CloseCode
-	closedDone       chan struct{}
+	mu                 sync.Mutex
+	dispatchCond       *sync.Cond
+	inDispatch         bool
+	closedNotified     bool
+	closePending       bool
+	closePendingCode   signalv2pb.CloseCode
+	closedDone         chan struct{}
+	connFlushing       bool
+	pendingTransitions []stateTransition
 
 	state          ClientState
 	gen            uint32
@@ -445,10 +335,15 @@ func NewClient(cfg ClientConfig) *Client {
 		l = NopListener{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	deltaLis, hasDelta := l.(DeltaListener)
+	connLis, _ := l.(ConnectionStateListener)
 	c := &Client{
 		cfg:        cfg,
 		store:      NewCallStateStore(),
 		listener:   l,
+		deltaLis:   deltaLis,
+		connLis:    connLis,
+		wantSnap:   hasStateSnapshotConsumer(l, hasDelta),
 		closedDone: make(chan struct{}),
 		state:      StateIdle,
 		activeURL:  cfg.URL,
@@ -460,13 +355,66 @@ func NewClient(cfg ClientConfig) *Client {
 	return c
 }
 
-func (c *Client) hasStateListener() bool {
-	switch c.listener.(type) {
+func hasStateSnapshotConsumer(l Listener, isDelta bool) bool {
+	if isDelta {
+		return false
+	}
+	switch l.(type) {
 	case nil, NopListener, *NopListener:
 		return false
 	default:
 		return true
 	}
+}
+
+func (c *Client) flushTransitions() {
+	if c.connLis == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.connFlushing || len(c.pendingTransitions) == 0 || c.closedNotified {
+		c.mu.Unlock()
+		return
+	}
+	c.connFlushing = true
+	for len(c.pendingTransitions) > 0 && !c.closedNotified {
+		t := c.pendingTransitions[0]
+		c.pendingTransitions = c.pendingTransitions[1:]
+		if len(c.pendingTransitions) == 0 {
+			c.pendingTransitions = c.pendingTransitions[:0]
+		}
+		c.mu.Unlock()
+		c.connLis.OnConnectionStateChanged(t.from, t.to)
+		c.mu.Lock()
+	}
+	c.connFlushing = false
+	c.mu.Unlock()
+}
+
+func (c *Client) dispatchCallState(lnk *clientLink, cs *signalv2pb.CallState) (committed, epochChanged bool) {
+	if !c.beginDispatch(lnk) {
+		return false, false
+	}
+	if c.deltaLis != nil {
+		var res ApplyResult
+		var delta CallStateDelta
+		res, epochChanged, delta = c.store.ApplyWithDelta(cs)
+		committed = res == ApplyCommitted
+		if committed {
+			c.backfillSubSessions(c.store.Epoch())
+			c.deltaLis.OnStateDelta(delta)
+		}
+	} else {
+		committed, epochChanged = c.store.Apply(cs)
+		if committed {
+			c.backfillSubSessions(c.store.Epoch())
+			if c.wantSnap {
+				c.listener.OnStateChanged(c.store.Snapshot())
+			}
+		}
+	}
+	c.endDispatch()
+	return committed, epochChanged
 }
 
 func (c *Client) beginDispatch(lnk *clientLink) bool {
@@ -486,14 +434,20 @@ func (c *Client) beginDispatch(lnk *clientLink) bool {
 func (c *Client) endDispatch() {
 	c.mu.Lock()
 	if c.closePending && !c.closedNotified {
-		c.closedNotified = true
 		code := c.closePendingCode
 		c.closePending = false
 		c.mu.Unlock()
-		c.listener.OnClosed(code)
+		c.flushTransitions()
 		c.mu.Lock()
+		if !c.closedNotified {
+			c.closedNotified = true
+			c.pendingTransitions = nil
+			c.mu.Unlock()
+			c.listener.OnClosed(code)
+			c.mu.Lock()
+			close(c.closedDone)
+		}
 		c.inDispatch = false
-		close(c.closedDone)
 		c.dispatchCond.Broadcast()
 		c.mu.Unlock()
 		return
@@ -526,13 +480,19 @@ func (c *Client) emitClose(code signalv2pb.CloseCode) {
 		}
 		return
 	}
-	c.closedNotified = true
 	c.inDispatch = true
 	c.mu.Unlock()
-	c.listener.OnClosed(code)
+	c.flushTransitions()
 	c.mu.Lock()
+	if !c.closedNotified {
+		c.closedNotified = true
+		c.pendingTransitions = nil
+		c.mu.Unlock()
+		c.listener.OnClosed(code)
+		c.mu.Lock()
+		close(c.closedDone)
+	}
 	c.inDispatch = false
-	close(c.closedDone)
 	c.dispatchCond.Broadcast()
 	c.mu.Unlock()
 }
@@ -596,7 +556,11 @@ func (c *Client) transitionLocked(to ClientState) bool {
 	if !validClientTransition(c.state, to) {
 		return false
 	}
+	from := c.state
 	c.state = to
+	if c.connLis != nil && from != to && !c.closedNotified {
+		c.pendingTransitions = append(c.pendingTransitions, stateTransition{from: from, to: to})
+	}
 	return true
 }
 
@@ -629,10 +593,11 @@ func (c *Client) Join(ctx context.Context) error {
 		c.mu.Unlock()
 		return ErrInvalid
 	}
-	c.state = StateConnecting
+	c.transitionLocked(StateConnecting)
 	c.attempt++
 	ownerAttempt := c.attempt
 	c.mu.Unlock()
+	c.flushTransitions()
 
 	joinCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -651,18 +616,6 @@ func (c *Client) Join(ctx context.Context) error {
 		return err
 	}
 	return nil
-}
-
-type closeErr struct{ code signalv2pb.CloseCode }
-
-func (e closeErr) Error() string { return "signalv2: closed with " + e.code.String() }
-
-func closeCodeAndAction(err error) (signalv2pb.CloseCode, CloseAction) {
-	var ce closeErr
-	if errors.As(err, &ce) {
-		return ce.code, ActionForCloseCode(ce.code)
-	}
-	return signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE, CloseRetryBackoff
 }
 
 func cloneTracks(tracks []*signalv2pb.Track) []*signalv2pb.Track {
@@ -691,126 +644,7 @@ func cloneSubs(subs []*signalv2pb.TrackSubscription) []*signalv2pb.TrackSubscrip
 	return out
 }
 
-func (c *Client) dialAndAttach(
-	ctx context.Context,
-	target string,
-	resumeTok []byte,
-	joinTok []byte,
-) (*clientLink, *signalv2pb.Attached, []*signalv2pb.CallState, bool, uint64, error) {
-	fc, mc, err := c.cfg.Connector.Connect(ctx, target)
-	if err != nil {
-		return nil, nil, nil, false, 0, err
-	}
-	lnk := &clientLink{fc: fc, media: mc, readDone: make(chan struct{})}
-	c.mu.Lock()
-	c.gen++
-	gen := c.gen
-	tracks := c.tracks
-	tracksRev := c.tracksRev
-	c.mu.Unlock()
-
-	var att *signalv2pb.Attach
-	if len(joinTok) > 0 || len(resumeTok) == 0 {
-		att = &signalv2pb.Attach{
-			Mode: &signalv2pb.Attach_Join{Join: &signalv2pb.Join{
-				Token:            joinTok,
-				CallCid:          c.cfg.CallCID,
-				UnifiedSessionId: c.cfg.UnifiedSessionID,
-				ClientDetails:    c.cfg.ClientDetails,
-			}},
-			Generation:      gen,
-			IncludeMetadata: c.cfg.IncludeMetadata,
-			E2Ee:            c.cfg.E2EE,
-			Codecs:          c.cfg.Codecs,
-			ActiveTracks:    tracks,
-		}
-	} else {
-		att = &signalv2pb.Attach{
-			Mode: &signalv2pb.Attach_Resume{Resume: &signalv2pb.Resume{
-				Token:        resumeTok,
-				Epoch:        c.store.Epoch(),
-				StateVersion: c.store.Version(),
-			}},
-			Generation:      gen,
-			IncludeMetadata: c.cfg.IncludeMetadata,
-			E2Ee:            c.cfg.E2EE,
-			Codecs:          c.cfg.Codecs,
-			ActiveTracks:    tracks,
-		}
-	}
-	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Attach{Attach: att}}
-	attached, staged, stagedOverflow, err := c.sendAttachAndWait(ctx, lnk, req)
-	if err != nil {
-		lnk.closeNonBlocking()
-		return nil, nil, nil, false, 0, err
-	}
-	return lnk, attached, staged, stagedOverflow, tracksRev, nil
-}
-
-const (
-	initialRxBufCap        = 4096
-	maxRetainedRx          = 8192
-	attachAttemptTimeout   = 10 * time.Second
-	defaultMigrateDeadline = 10 * time.Second
-	maxMigrateDeadline     = 30 * time.Second
-	initialMigrateBackoff  = 150 * time.Millisecond
-	maxMigrateBackoff      = 1200 * time.Millisecond
-	stableAttachDuration   = 5 * time.Second
-)
-
 var dummyAttachToken [2048]byte
-
-func trimRxBuf(b []byte) []byte {
-	if cap(b) > maxRetainedRx {
-		return make([]byte, 0, initialRxBufCap)
-	}
-	return b[:0]
-}
-
-func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) (*signalv2pb.Attached, []*signalv2pb.CallState, bool, error) {
-	var stackBuf [512]byte
-	raw, err := MarshalFrameInto(stackBuf[:0], req)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if err := lnk.fc.WriteFrame(ctx, raw); err != nil {
-		return nil, nil, false, err
-	}
-	rxBuf := make([]byte, 0, initialRxBufCap)
-	var staged []*signalv2pb.CallState
-	stagedBytes := 0
-	stagedOverflow := false
-	for {
-		b, err := lnk.fc.ReadFrame(ctx, trimRxBuf(rxBuf))
-		if err != nil {
-			return nil, nil, false, err
-		}
-		rxBuf = b
-		ev, err := UnmarshalEvent(b)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		switch p := ev.Payload.(type) {
-		case *signalv2pb.SfuEvent_Attached:
-			return p.Attached, staged, stagedOverflow, nil
-		case *signalv2pb.SfuEvent_Close:
-			return nil, nil, false, closeErr{code: p.Close.GetCode()}
-		case *signalv2pb.SfuEvent_CallState:
-			if p.CallState == nil || stagedOverflow {
-				continue
-			}
-			sz := p.CallState.SizeVT()
-			if len(staged) >= maxPendingChunks || stagedBytes+sz > maxPendingBytes {
-				staged = nil
-				stagedBytes = 0
-				stagedOverflow = true
-				continue
-			}
-			staged = append(staged, proto.Clone(p.CallState).(*signalv2pb.CallState))
-			stagedBytes += sz
-		}
-	}
-}
 
 func (c *Client) installLink(
 	lnk *clientLink,
@@ -862,6 +696,7 @@ func (c *Client) installLink(
 	c.transitionLocked(StateAttached)
 	prevEpoch := c.store.Epoch()
 	c.mu.Unlock()
+	c.flushTransitions()
 
 	cleanupAborted := func() {
 		lnk.closeNonBlocking()
@@ -902,17 +737,7 @@ func (c *Client) installLink(
 	}
 
 	for _, cs := range staged {
-		if !c.beginDispatch(lnk) {
-			cleanupAborted()
-			return nil, "", false
-		}
-		if committed, _ := c.store.Apply(cs); committed {
-			c.backfillSubSessions(att.Epoch)
-			if c.hasStateListener() {
-				c.listener.OnStateChanged(c.store.Snapshot())
-			}
-		}
-		c.endDispatch()
+		c.dispatchCallState(lnk, cs)
 	}
 
 	c.mu.Lock()
@@ -1200,17 +1025,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 		}
 		switch p := ev.Payload.(type) {
 		case *signalv2pb.SfuEvent_CallState:
-			if !c.beginDispatch(lnk) {
-				continue
-			}
-			committed, epochChanged := c.store.Apply(p.CallState)
-			if committed {
-				c.backfillSubSessions(c.store.Epoch())
-				if c.hasStateListener() {
-					c.listener.OnStateChanged(c.store.Snapshot())
-				}
-			}
-			c.endDispatch()
+			committed, epochChanged := c.dispatchCallState(lnk, p.CallState)
 			if committed && epochChanged {
 				c.mu.Lock()
 				c.subsNeedRemap = false
@@ -1265,392 +1080,6 @@ func (c *Client) readLoop(lnk *clientLink) {
 	}
 }
 
-func sameTargetHost(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	hpA, _, _, _, errA := parseConnectorTarget(a, "/signal/v2")
-	hpB, _, _, _, errB := parseConnectorTarget(b, "/signal/v2")
-	if errA != nil || errB != nil {
-		return strings.EqualFold(a, b)
-	}
-	return strings.EqualFold(hpA, hpB)
-}
-
-// handleMigrate starts make-before-break candidate dial+attach in a background
-// goroutine so the source readLoop continues processing KICKED/CALL_ENDED,
-// state updates, and token rotations while the candidate connects.
-// A newer valid Migrate supersedes any in-flight handover.
-func (c *Client) handleMigrate(oldLnk *clientLink, mig *signalv2pb.Migrate) {
-	c.mu.Lock()
-	if c.lnk != oldLnk || c.state == StateClosed {
-		c.mu.Unlock()
-		return
-	}
-	activeURL := c.activeURL
-	target := mig.Url
-	if target == "" {
-		target = activeURL
-	}
-	// Single upfront policy gate: reject invalid/downgraded URLs and blocked targets
-	// before disturbing any active handover.
-	if !isValidMigrateURL(activeURL, mig.Url) {
-		c.mu.Unlock()
-		return
-	}
-	if c.cfg.AllowMigrate != nil && !c.cfg.AllowMigrate(target) {
-		c.mu.Unlock()
-		return
-	}
-	var prevCancel context.CancelFunc
-	if c.state == StateHandover {
-		prevCancel = c.migCancel
-	} else if !c.transitionLocked(StateHandover) {
-		c.mu.Unlock()
-		return
-	}
-	c.handoverID++
-	hid := c.handoverID
-	c.handoverTarget = target
-	tok := mig.ResumeToken
-	if len(tok) == 0 {
-		tok = append([]byte(nil), c.resume...)
-	}
-	ownerAttempt := c.attempt
-	deadline := time.Duration(mig.DeadlineMs) * time.Millisecond
-	if deadline <= 0 {
-		deadline = defaultMigrateDeadline
-	} else if deadline > maxMigrateDeadline {
-		deadline = maxMigrateDeadline
-	}
-	mCtx, mCancel := context.WithTimeout(c.ctx, deadline)
-	c.migCancel = mCancel
-	c.wg.Add(1)
-	c.mu.Unlock()
-
-	if prevCancel != nil {
-		prevCancel()
-	}
-	go c.runMigrate(mCtx, mCancel, oldLnk, hid, activeURL, target, tok, ownerAttempt)
-}
-
-func (c *Client) runMigrate(
-	mCtx context.Context,
-	mCancel context.CancelFunc,
-	oldLnk *clientLink,
-	hid uint64,
-	activeURL string,
-	target string,
-	tok []byte,
-	ownerAttempt uint64,
-) {
-	defer c.wg.Done()
-	defer mCancel()
-
-	backoff := initialMigrateBackoff
-	needFresh := len(tok) == 0
-	var lastErr error
-	var terminalCode signalv2pb.CloseCode
-	isTerminal := false
-
-	for attempt := 0; mCtx.Err() == nil; attempt++ {
-		if attempt > 0 {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-mCtx.Done():
-				timer.Stop()
-				goto failed
-			case <-timer.C:
-			}
-			backoff = min(backoff*2, maxMigrateBackoff)
-		}
-
-		var joinTok []byte
-		var resumeTok []byte
-		if needFresh {
-			if c.cfg.Tokens == nil {
-				lastErr = ErrUnauthorized
-				break
-			}
-			var tokErr error
-			joinTok, tokErr = c.cfg.Tokens.Token(mCtx)
-			if tokErr != nil {
-				lastErr = tokErr
-				continue
-			}
-		} else {
-			resumeTok = tok
-		}
-
-		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(mCtx, target, resumeTok, joinTok)
-		if err == nil {
-			retired, oldSessionID, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, oldLnk, hid, ownerAttempt)
-			if !ok {
-				return
-			}
-			if retired != nil {
-				closeCode := signalv2pb.CloseCode_CLOSE_CODE_LEAVE
-				if att.SessionId != "" && att.SessionId == oldSessionID {
-					closeCode = signalv2pb.CloseCode_CLOSE_CODE_REPLACED
-				}
-				c.retireLink(retired, closeCode)
-			}
-			return
-		}
-		lastErr = err
-		if mCtx.Err() != nil {
-			break
-		}
-		code, action := closeCodeAndAction(err)
-		switch action {
-		case CloseTerminal:
-			terminalCode = code
-			isTerminal = true
-			goto failed
-		case CloseRefreshToken:
-			// On an approved target: RESUME_EXPIRED always falls back to cold Join;
-			// UNAUTHORIZED only sends a fresh JWT if same-host or AllowMigrate approved it.
-			allowFresh := code == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED ||
-				c.cfg.AllowMigrate != nil ||
-				sameTargetHost(activeURL, target)
-			if !allowFresh || c.cfg.Tokens == nil || needFresh {
-				goto failed
-			}
-			needFresh = true
-			attempt = -1 // retry immediately with fresh JWT (next iteration increments to 0)
-			continue
-		default:
-			// Transient error (Unavailable/CallFull/Drain/transport): retry until deadline.
-		}
-	}
-
-failed:
-	_ = lastErr
-	c.mu.Lock()
-	// Ignore outcome if superseded by a newer Migrate or already closed/installed.
-	if c.handoverID != hid || c.state != StateHandover {
-		c.mu.Unlock()
-		return
-	}
-	c.migCancel = nil
-	c.handoverTarget = ""
-	if !c.sourceDead {
-		if c.lnk == oldLnk {
-			c.transitionLocked(StateAttached)
-		}
-		c.mu.Unlock()
-		return
-	}
-	// Source link already died while handover was in flight:
-	// do not loop back to the dead source SFU; reconnect targeting `target` first.
-	c.sourceDead = false
-	if isTerminal {
-		c.mu.Unlock()
-		c.finishClose(terminalCode)
-		return
-	}
-	c.transitionLocked(StateReconnecting)
-	c.attempt++
-	recAttempt := c.attempt
-	resumeTok := append([]byte(nil), c.resume...)
-	if len(tok) > 0 && !needFresh {
-		resumeTok = append([]byte(nil), tok...)
-	}
-	c.mu.Unlock()
-
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || len(resumeTok) == 0, false, recAttempt)
-	if err == nil || c.ctx.Err() != nil || errors.Is(err, ErrClosed) {
-		return
-	}
-	code, _ := closeCodeAndAction(err)
-	c.finishClose(code)
-}
-
-func (c *Client) retireLink(retired *clientLink, code signalv2pb.CloseCode) {
-	closeCtx, cCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cCancel()
-	_ = c.sendReq(closeCtx, retired, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
-		Close: &signalv2pb.Close{Code: code},
-	}})
-	// Source readLoop remains the sole reader; wait briefly for it to drain and exit.
-	timer := time.NewTimer(200 * time.Millisecond)
-	select {
-	case <-retired.readDone:
-		timer.Stop()
-	case <-closeCtx.Done():
-		timer.Stop()
-	case <-timer.C:
-	}
-	retired.closeAll()
-}
-
-func (c *Client) attachWithRetry(
-	ctx context.Context,
-	primaryTarget string,
-	resumeTok []byte,
-	needFresh bool,
-	immediateFirst bool,
-	ownerAttempt uint64,
-) error {
-	c.mu.Lock()
-	backoff := c.backoff
-	if backoff <= 0 {
-		backoff = c.cfg.ReconnectBackoff
-	}
-	c.mu.Unlock()
-
-	entryURL := c.cfg.URL
-	hasAlt := entryURL != "" && entryURL != primaryTarget
-	primaryFailures := 0
-	useEntry := false
-
-	recordFailure := func() {
-		if !hasAlt {
-			return
-		}
-		if useEntry {
-			useEntry = false
-			return
-		}
-		primaryFailures++
-		if primaryFailures >= 2 {
-			useEntry = true
-		}
-	}
-
-	var lastErr error
-	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
-		if attempt > 0 || !immediateFirst {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-			backoff = min(backoff*2, c.cfg.MaxBackoff)
-			c.mu.Lock()
-			c.backoff = backoff
-			c.mu.Unlock()
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		target := primaryTarget
-		if hasAlt && useEntry {
-			target = entryURL
-		}
-		aCtx, aCancel := context.WithTimeout(ctx, attachAttemptTimeout)
-		if !needFresh {
-			newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(aCtx, target, resumeTok, nil)
-			if err == nil {
-				aCancel()
-				if _, _, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, nil, 0, ownerAttempt); !ok {
-					return ErrClosed
-				}
-				return nil
-			}
-			lastErr = err
-			code, action := closeCodeAndAction(err)
-			switch action {
-			case CloseTerminal:
-				aCancel()
-				return closeErr{code: code}
-			case CloseRefreshToken:
-				needFresh = true
-			default:
-				aCancel()
-				recordFailure()
-				continue
-			}
-		}
-		c.mu.Lock()
-		if c.state == StateReconnecting {
-			c.transitionLocked(StateConnecting)
-		}
-		c.mu.Unlock()
-		if c.cfg.Tokens == nil {
-			aCancel()
-			return ErrUnauthorized
-		}
-		tok, err := c.cfg.Tokens.Token(aCtx)
-		if err != nil {
-			aCancel()
-			lastErr = err
-			recordFailure()
-			continue
-		}
-		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(aCtx, target, nil, tok)
-		aCancel()
-		if err == nil {
-			if _, _, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, nil, 0, ownerAttempt); !ok {
-				return ErrClosed
-			}
-			return nil
-		}
-		lastErr = err
-		if code, action := closeCodeAndAction(err); action == CloseTerminal {
-			return closeErr{code: code}
-		}
-		recordFailure()
-	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return ErrUnavailable
-}
-
-func (c *Client) reconnect(initialCode signalv2pb.CloseCode) {
-	c.mu.Lock()
-	if c.state == StateClosed || c.state == StateReconnecting {
-		c.mu.Unlock()
-		return
-	}
-	// When the dying source SFU drops on a non-terminal error during an active
-	// handover, keep runMigrate running so the healthy target can finish attaching.
-	if c.state == StateHandover && !c.sourceDead && c.migCancel != nil {
-		old := c.lnk
-		c.lnk = nil
-		c.sourceDead = true
-		c.mu.Unlock()
-		if old != nil {
-			old.closeNonBlocking()
-		}
-		return
-	}
-	old := c.lnk
-	c.lnk = nil
-	migCancel := c.migCancel
-	c.migCancel = nil
-	c.handoverTarget = ""
-	c.sourceDead = false
-	c.transitionLocked(StateReconnecting)
-	c.attempt++
-	ownerAttempt := c.attempt
-	resumeTok := append([]byte(nil), c.resume...)
-	target := c.activeURL
-	stable := !c.attachedAt.IsZero() && time.Since(c.attachedAt) >= stableAttachDuration
-	if stable {
-		c.backoff = c.cfg.ReconnectBackoff
-	}
-	c.mu.Unlock()
-
-	if migCancel != nil {
-		migCancel()
-	}
-	if old != nil {
-		old.closeNonBlocking()
-	}
-
-	needFresh := ActionForCloseCode(initialCode) == CloseRefreshToken || len(resumeTok) == 0
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh, stable, ownerAttempt)
-	if err == nil || c.ctx.Err() != nil || errors.Is(err, ErrClosed) {
-		return
-	}
-	code, _ := closeCodeAndAction(err)
-	c.finishClose(code)
-}
-
 // Leave detaches the inbound sink, optionally sends a FINAL QST1 report on Flow 2
 // before stopping media, sends Close(LEAVE), waits briefly for the peer to close
 // the stream (up to 200ms), and shuts down without calling media.Wait() so it
@@ -1672,7 +1101,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		}
 		return nil
 	}
-	c.state = StateClosed
+	c.transitionLocked(StateClosed)
 	lnk := c.lnk
 	c.lnk = nil
 	c.mediaSink = nil
@@ -1732,7 +1161,7 @@ func (c *Client) finishClose(code signalv2pb.CloseCode) {
 		c.emitClose(code)
 		return
 	}
-	c.state = StateClosed
+	c.transitionLocked(StateClosed)
 	lnk := c.lnk
 	c.lnk = nil
 	c.mediaSink = nil

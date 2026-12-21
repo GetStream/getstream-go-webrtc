@@ -91,6 +91,22 @@ type CallSnapshot struct {
 	Participants []ParticipantView
 }
 
+// CallStateDelta describes the atomic O(Δ) change produced by a committed CallState.
+// Participants contain only entries added or updated in this commit (immutable COW
+// records). Callers must not mutate the returned slices or protobuf pointers.
+type CallStateDelta struct {
+	Epoch        uint32
+	Version      uint32
+	IsSnapshot   bool
+	Truncated    bool
+	Total        uint32
+	Anonymous    uint32
+	PinsChanged  bool
+	Pins         []uint32
+	Participants []ParticipantView
+	RemovedIDs   []uint32
+}
+
 // CallStateStore applies chunked CallState snapshots and deltas atomically.
 type CallStateStore struct {
 	mu sync.RWMutex
@@ -109,9 +125,13 @@ type CallStateStore struct {
 	inbound      map[uint32]InboundTrackView
 	bySSRC       map[uint32]TrackRoute
 
-	// Copy-on-write cached immutable snapshot, rebuilt lazily after a write.
-	snapDirty bool
-	snapCache CallSnapshot
+	// Copy-on-write cached immutable snapshot, patched incrementally for small deltas.
+	snapDirty    bool
+	snapRebuild  bool
+	pinsDirty    bool
+	snapDirtyIDs []uint32
+	snapIdx      map[uint32]int
+	snapCache    CallSnapshot
 
 	// Partial multi-chunk accumulation buffer.
 	hasPending  bool
@@ -126,10 +146,11 @@ type CallStateStore struct {
 // NewCallStateStore creates an empty CallStateStore.
 func NewCallStateStore() *CallStateStore {
 	return &CallStateStore{
-		byID:      make(map[uint32]ParticipantView),
-		inbound:   make(map[uint32]InboundTrackView),
-		bySSRC:    make(map[uint32]TrackRoute),
-		snapDirty: true,
+		byID:        make(map[uint32]ParticipantView),
+		inbound:     make(map[uint32]InboundTrackView),
+		bySSRC:      make(map[uint32]TrackRoute),
+		snapDirty:   true,
+		snapRebuild: true,
 	}
 }
 
@@ -226,6 +247,9 @@ func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, up
 		s.epoch = epoch
 		s.inboundEpoch = epoch
 		s.snapDirty = true
+		s.snapRebuild = true
+		s.pinsDirty = true
+		s.snapDirtyIDs = s.snapDirtyIDs[:0]
 		routesDirty = true
 	} else {
 		if sessionChanged {
@@ -358,11 +382,27 @@ func (s *CallStateStore) ParticipantBySession(sessionID string) (ParticipantView
 	return ParticipantView{}, false
 }
 
+// ForEachParticipant iterates over committed immutable ParticipantView records
+// under a read lock with zero allocations. Returning false stops iteration early.
+// Callers must not mutate the view or call mutating store methods inside fn.
+func (s *CallStateStore) ForEachParticipant(fn func(ParticipantView) bool) {
+	if fn == nil {
+		return
+	}
+	s.mu.RLock()
+	for _, p := range s.byID {
+		if !fn(p) {
+			break
+		}
+	}
+	s.mu.RUnlock()
+}
+
 // Snapshot returns an immutable copy-on-write view of the currently committed
 // call state. Repeated reads with no intervening write perform zero allocations;
-// reads after a delta perform a single slice copy without cloning unchanged
-// participant protobuf records. Callers must not mutate the returned slice or
-// protobuf pointers.
+// reads after a small delta copy the cached slice and patch only modified entries
+// without iterating the map or cloning participant protobuf records. Callers must
+// not mutate the returned slice or protobuf pointers.
 func (s *CallStateStore) Snapshot() CallSnapshot {
 	s.mu.RLock()
 	if !s.snapDirty {
@@ -378,15 +418,46 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 		return s.snapCache
 	}
 	var parts []ParticipantView
-	if len(s.byID) > 0 {
-		parts = make([]ParticipantView, 0, len(s.byID))
-		for _, p := range s.byID {
-			parts = append(parts, p)
+	if s.snapRebuild || s.snapIdx == nil {
+		if len(s.byID) > 0 {
+			parts = make([]ParticipantView, 0, len(s.byID))
+			idx := make(map[uint32]int, len(s.byID))
+			for id, p := range s.byID {
+				idx[id] = len(parts)
+				parts = append(parts, p)
+			}
+			s.snapIdx = idx
+		} else {
+			s.snapIdx = nil
 		}
+		s.snapRebuild = false
+		s.snapDirtyIDs = s.snapDirtyIDs[:0]
+	} else {
+		old := s.snapCache.Participants
+		parts = make([]ParticipantView, len(old), len(old)+len(s.snapDirtyIDs))
+		copy(parts, old)
+		for _, id := range s.snapDirtyIDs {
+			p, ok := s.byID[id]
+			if !ok {
+				continue
+			}
+			if idx, exists := s.snapIdx[id]; exists {
+				parts[idx] = p
+			} else {
+				s.snapIdx[id] = len(parts)
+				parts = append(parts, p)
+			}
+		}
+		s.snapDirtyIDs = s.snapDirtyIDs[:0]
 	}
-	var pins []uint32
-	if len(s.pins) > 0 {
-		pins = append([]uint32(nil), s.pins...)
+	pins := s.snapCache.Pins
+	if s.pinsDirty {
+		if len(s.pins) > 0 {
+			pins = append([]uint32(nil), s.pins...)
+		} else {
+			pins = nil
+		}
+		s.pinsDirty = false
 	}
 	s.snapCache = CallSnapshot{
 		Epoch:        s.epoch,
@@ -405,15 +476,26 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 // Chunk sequences start at chunk_index == 0 (discarding any older partial
 // buffer) and commit atomically when more_chunks == false.
 func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochChanged bool) {
-	res, changed := s.ApplyWithResult(cs)
+	res, changed, _ := s.apply(cs, false)
 	return res == ApplyCommitted, changed
 }
 
 // ApplyWithResult ingests one CallState frame and distinguishes incomplete,
 // committed, rejected, and resync-needed outcomes.
 func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult, bool) {
+	res, changed, _ := s.apply(cs, false)
+	return res, changed
+}
+
+// ApplyWithDelta ingests one CallState frame and, when committed, returns the
+// O(Δ) CallStateDelta containing only added/updated/removed participants and metadata.
+func (s *CallStateStore) ApplyWithDelta(cs *signalv2pb.CallState) (ApplyResult, bool, CallStateDelta) {
+	return s.apply(cs, true)
+}
+
+func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyResult, bool, CallStateDelta) {
 	if cs == nil || cs.Epoch == 0 {
-		return ApplyRejected, false
+		return ApplyRejected, false, CallStateDelta{}
 	}
 	chunkBytes := cs.SizeVT()
 	s.mu.Lock()
@@ -425,7 +507,7 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 		s.clearPendingLocked()
 		if chunkBytes > maxPendingBytes {
 			s.needsResync = true
-			return ApplyResyncNeeded, false
+			return ApplyResyncNeeded, false, CallStateDelta{}
 		}
 		if cs.MoreChunks {
 			cloned := proto.Clone(cs).(*signalv2pb.CallState)
@@ -436,7 +518,7 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 			s.pendNextIdx = 1
 			s.pendBytes = chunkBytes
 			s.pendChunks = append(s.pendChunks[:0], cloned)
-			return ApplyIncomplete, false
+			return ApplyIncomplete, false, CallStateDelta{}
 		}
 		singleChunk[0] = cs
 		chunks = singleChunk[:]
@@ -450,14 +532,14 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 			s.pendBytes+chunkBytes > maxPendingBytes {
 			s.clearPendingLocked()
 			s.needsResync = true
-			return ApplyResyncNeeded, false
+			return ApplyResyncNeeded, false, CallStateDelta{}
 		}
 		if cs.MoreChunks {
 			cloned := proto.Clone(cs).(*signalv2pb.CallState)
 			s.pendNextIdx++
 			s.pendBytes += chunkBytes
 			s.pendChunks = append(s.pendChunks, cloned)
-			return ApplyIncomplete, false
+			return ApplyIncomplete, false, CallStateDelta{}
 		}
 		chunks = append(s.pendChunks, cs)
 		s.hasPending = false
@@ -473,7 +555,7 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 	if cs.IsSnapshot {
 		// Reject lower-version snapshots in the same epoch; preserve == for view updates.
 		if !epochChanged && s.hasSnapshot && cs.Version < s.ver {
-			return ApplyRejected, false
+			return ApplyRejected, false, CallStateDelta{}
 		}
 		s.byID = make(map[uint32]ParticipantView)
 		s.pins = nil
@@ -482,17 +564,20 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 		s.truncated = false
 		s.hasSnapshot = true
 		s.needsResync = false
+		s.snapRebuild = true
+		s.pinsDirty = true
+		s.snapDirtyIDs = s.snapDirtyIDs[:0]
 	} else {
 		if epochChanged {
 			// Delta from a new epoch without a fresh snapshot: wait for snapshot.
-			return ApplyResyncNeeded, true
+			return ApplyResyncNeeded, true, CallStateDelta{}
 		}
 		if !s.hasSnapshot || s.needsResync {
-			return ApplyResyncNeeded, false
+			return ApplyResyncNeeded, false, CallStateDelta{}
 		}
 		if cs.Version <= s.ver {
 			// Stale delta (including version=0 rollback): ignore.
-			return ApplyRejected, false
+			return ApplyRejected, false, CallStateDelta{}
 		}
 	}
 
@@ -507,6 +592,16 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 		s.inboundEpoch = cs.Epoch
 		routesDirty = true
 	}
+
+	var delta CallStateDelta
+	var deltaIdx map[uint32]int
+	if wantDelta {
+		delta.Epoch = cs.Epoch
+		delta.Version = cs.Version
+		delta.IsSnapshot = cs.IsSnapshot
+	}
+	const maxSmallDirtyIDs = 64
+
 	for _, ch := range chunks {
 		if ch.Truncated {
 			s.truncated = true
@@ -526,12 +621,24 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 				}
 				s.pins = append([]uint32(nil), ids...)
 			}
+			s.pinsDirty = true
+			if wantDelta {
+				delta.PinsChanged = true
+				delta.Pins = s.pins
+			}
 		}
 		for _, id := range ch.RemovedParticipantIds {
-			if prev, ok := s.byID[id]; ok && len(prev.Tracks) > 0 {
-				routesDirty = true
+			if prev, ok := s.byID[id]; ok {
+				if len(prev.Tracks) > 0 {
+					routesDirty = true
+				}
+				delete(s.byID, id)
+				s.snapRebuild = true
+				s.snapDirtyIDs = s.snapDirtyIDs[:0]
+				if wantDelta {
+					delta.RemovedIDs = append(delta.RemovedIDs, id)
+				}
 			}
-			delete(s.byID, id)
 		}
 		for _, p := range ch.Participants {
 			if p == nil || p.ParticipantId == 0 {
@@ -600,12 +707,55 @@ func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult,
 				}
 			}
 			s.byID[p.ParticipantId] = cur
+			if !s.snapRebuild {
+				if len(s.snapDirtyIDs) >= maxSmallDirtyIDs {
+					s.snapRebuild = true
+					s.snapDirtyIDs = s.snapDirtyIDs[:0]
+				} else {
+					s.snapDirtyIDs = append(s.snapDirtyIDs, p.ParticipantId)
+				}
+			}
+			if wantDelta {
+				if deltaIdx != nil {
+					if idx, seen := deltaIdx[p.ParticipantId]; seen {
+						delta.Participants[idx] = cur
+						continue
+					}
+				} else if len(delta.Participants) > 0 {
+					found := false
+					for i := range delta.Participants {
+						if delta.Participants[i].ParticipantID == p.ParticipantId {
+							delta.Participants[i] = cur
+							found = true
+							break
+						}
+					}
+					if found {
+						continue
+					}
+					if len(delta.Participants) >= 8 {
+						deltaIdx = make(map[uint32]int, len(delta.Participants)*2)
+						for i := range delta.Participants {
+							deltaIdx[delta.Participants[i].ParticipantID] = i
+						}
+					}
+				}
+				if deltaIdx != nil {
+					deltaIdx[p.ParticipantId] = len(delta.Participants)
+				}
+				delta.Participants = append(delta.Participants, cur)
+			}
 		}
+	}
+	if wantDelta {
+		delta.Truncated = s.truncated
+		delta.Total = s.total
+		delta.Anonymous = s.anonymous
 	}
 	if routesDirty {
 		s.rebuildSSRCIndexLocked()
 	}
-	return ApplyCommitted, epochChanged
+	return ApplyCommitted, epochChanged, delta
 }
 
 func (s *CallStateStore) rebuildSSRCIndexLocked() {

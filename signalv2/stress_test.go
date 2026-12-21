@@ -991,3 +991,260 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 		}, dials)
 	})
 }
+
+type deltaAndConnListener struct {
+	NopListener
+	mu          sync.Mutex
+	deltas      []CallStateDelta
+	fullSnaps   int
+	transitions []stateTransition
+	closed      bool
+	afterClose  bool
+	events      []string
+}
+
+func (l *deltaAndConnListener) OnStateChanged(CallSnapshot) {
+	l.mu.Lock()
+	l.fullSnaps++
+	l.mu.Unlock()
+}
+
+func (l *deltaAndConnListener) OnStateDelta(d CallStateDelta) {
+	l.mu.Lock()
+	if l.closed {
+		l.afterClose = true
+	}
+	l.deltas = append(l.deltas, d)
+	l.events = append(l.events, "delta")
+	l.mu.Unlock()
+}
+
+func (l *deltaAndConnListener) OnConnectionStateChanged(from, to ClientState) {
+	l.mu.Lock()
+	if l.closed {
+		l.afterClose = true
+	}
+	l.transitions = append(l.transitions, stateTransition{from: from, to: to})
+	l.events = append(l.events, fmt.Sprintf("%s->%s", from, to))
+	l.mu.Unlock()
+}
+
+func (l *deltaAndConnListener) OnClosed(signalv2pb.CloseCode) {
+	l.mu.Lock()
+	l.closed = true
+	l.events = append(l.events, "closed")
+	l.mu.Unlock()
+}
+
+func TestDeltaListenerAndForEachParticipant(t *testing.T) {
+	lis := &deltaAndConnListener{}
+	c1, s1 := newPipePair()
+	cli := NewClient(ClientConfig{
+		URL:      "wss://sfu-a.example/signal/v2",
+		Tokens:   staticToken("jwt"),
+		Listener: lis,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return c1, nil, nil
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	go func() {
+		_ = readMockReq(t, s1)
+		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+		}})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+
+	// 1. Initial snapshot.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		CallState: &signalv2pb.CallState{
+			Epoch: 1, Version: 1, IsSnapshot: true,
+			ParticipantCount: &signalv2pb.ParticipantCount{Total: 2},
+			Participants: []*signalv2pb.Participant{
+				{ParticipantId: 1, UserId: "alice", SessionId: "sa"},
+				{ParticipantId: 2, UserId: "bob", SessionId: "sb"},
+			},
+		},
+	}})
+	// 2. 1-peer upsert + pins change (must deliver O(Δ) with only participant 2).
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		CallState: &signalv2pb.CallState{
+			Epoch: 1, Version: 2,
+			Pins:         &signalv2pb.PinList{ParticipantIds: []uint32{2}},
+			Participants: []*signalv2pb.Participant{{ParticipantId: 2, Backstage: true}},
+		},
+	}})
+	// 3. Removal of participant 1.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		CallState: &signalv2pb.CallState{
+			Epoch:                 1,
+			Version:               3,
+			ParticipantCount:      &signalv2pb.ParticipantCount{Total: 1},
+			RemovedParticipantIds: []uint32{1, 999}, // 999 does not exist, ignored
+		},
+	}})
+	// 4. Epoch reset snapshot.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		CallState: &signalv2pb.CallState{
+			Epoch: 2, Version: 1, IsSnapshot: true,
+			Participants: []*signalv2pb.Participant{{ParticipantId: 10, UserId: "carol", SessionId: "sc"}},
+		},
+	}})
+
+	require.Eventually(t, func() bool {
+		lis.mu.Lock()
+		defer lis.mu.Unlock()
+		return len(lis.deltas) == 4
+	}, 2*time.Second, 5*time.Millisecond)
+
+	lis.mu.Lock()
+	require.Equal(t, 0, lis.fullSnaps, "DeltaListener must skip full OnStateChanged snapshots")
+	require.True(t, lis.deltas[0].IsSnapshot)
+	require.Len(t, lis.deltas[0].Participants, 2)
+	require.False(t, lis.deltas[1].IsSnapshot)
+	require.Len(t, lis.deltas[1].Participants, 1)
+	require.Equal(t, uint32(2), lis.deltas[1].Participants[0].ParticipantID)
+	require.True(t, lis.deltas[1].Participants[0].Backstage)
+	require.True(t, lis.deltas[1].PinsChanged)
+	require.Equal(t, []uint32{2}, lis.deltas[1].Pins)
+	require.Equal(t, []uint32{1}, lis.deltas[2].RemovedIDs)
+	require.Empty(t, lis.deltas[2].Participants)
+	require.Equal(t, uint32(2), lis.deltas[3].Epoch)
+	require.True(t, lis.deltas[3].IsSnapshot)
+	require.Len(t, lis.deltas[3].Participants, 1)
+	lis.mu.Unlock()
+
+	// ForEachParticipant early stop check.
+	seen := 0
+	cli.store.ForEachParticipant(func(p ParticipantView) bool {
+		seen++
+		require.Equal(t, uint32(10), p.ParticipantID)
+		return false
+	})
+	require.Equal(t, 1, seen)
+}
+
+func TestConnectionStateListenerAndNetworkChanged(t *testing.T) {
+	lis := &deltaAndConnListener{}
+	c1, s1 := newPipePair()
+	c2, s2 := newPipePair()
+	var dials atomic.Int32
+	bStarted := make(chan struct{})
+	releaseB := make(chan struct{})
+	cli := NewClient(ClientConfig{
+		URL:      "wss://sfu-a.example/signal/v2",
+		Tokens:   staticToken("jwt"),
+		Listener: lis,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			if dials.Add(1) == 1 {
+				return c1, nil, nil
+			}
+			close(bStarted)
+			<-releaseB
+			return c2, nil, nil
+		}),
+	})
+
+	// No-op in StateIdle.
+	require.NoError(t, cli.NetworkChanged(context.Background()))
+	require.Equal(t, StateIdle, cli.State())
+
+	go func() {
+		_ = readMockReq(t, s1)
+		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+		}})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+
+	// NetworkChanged triggers live make-before-break handover on activeURL.
+	require.NoError(t, cli.NetworkChanged(context.Background()))
+	<-bStarted
+	// Second NetworkChanged while already in StateHandover is a clean no-op.
+	require.NoError(t, cli.NetworkChanged(context.Background()))
+	require.Equal(t, int32(2), dials.Load())
+	close(releaseB)
+
+	req2 := readMockReq(t, s2)
+	require.Equal(t, []byte("r1"), req2.GetAttach().GetResume().GetToken())
+	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 1, StateVersion: 1},
+	}})
+	oldClose := readMockReq(t, s1)
+	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
+	require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, cli.Leave(context.Background(), nil))
+	require.ErrorIs(t, cli.NetworkChanged(context.Background()), ErrClosed)
+
+	lis.mu.Lock()
+	defer lis.mu.Unlock()
+	require.False(t, lis.afterClose, "callback fired after OnClosed: %v", lis.events)
+	require.Equal(t, []stateTransition{
+		{StateIdle, StateConnecting},
+		{StateConnecting, StateAttached},
+		{StateAttached, StateHandover},
+		{StateHandover, StateAttached},
+		{StateAttached, StateClosed},
+	}, lis.transitions)
+	require.Equal(t, "closed", lis.events[len(lis.events)-1])
+}
+
+func seedStore10k() *CallStateStore {
+	s := NewCallStateStore()
+	parts := make([]*signalv2pb.Participant, 10000)
+	for i := range parts {
+		id := uint32(i + 1)
+		parts[i] = &signalv2pb.Participant{
+			ParticipantId: id,
+			UserId:        fmt.Sprintf("u%d", id),
+			SessionId:     fmt.Sprintf("s%d", id),
+			Metadata:      &signalv2pb.ParticipantMetadata{Name: fmt.Sprintf("user-%d", id)},
+		}
+	}
+	s.Apply(&signalv2pb.CallState{
+		Epoch:        1,
+		Version:      1,
+		IsSnapshot:   true,
+		Participants: parts,
+	})
+	_ = s.Snapshot()
+	return s
+}
+
+func BenchmarkForEachParticipant(b *testing.B) {
+	s := seedStore10k()
+	b.ReportAllocs()
+	for b.Loop() {
+		n := 0
+		s.ForEachParticipant(func(ParticipantView) bool {
+			n++
+			return true
+		})
+		if n != 10000 {
+			b.Fatalf("unexpected count: %d", n)
+		}
+	}
+}
+
+func BenchmarkOnStateDelta10k(b *testing.B) {
+	s := seedStore10k()
+	ver := uint32(2)
+	b.ReportAllocs()
+	for b.Loop() {
+		res, _, delta := s.ApplyWithDelta(&signalv2pb.CallState{
+			Epoch:   1,
+			Version: ver,
+			Participants: []*signalv2pb.Participant{{
+				ParticipantId: 1,
+				Backstage:     ver&1 == 0,
+			}},
+		})
+		ver++
+		if res != ApplyCommitted || len(delta.Participants) != 1 {
+			b.Fatalf("unexpected delta: res=%v len=%d", res, len(delta.Participants))
+		}
+	}
+}
