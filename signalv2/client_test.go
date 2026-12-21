@@ -240,7 +240,7 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 		SessionId: "sess-1", ResumeToken: []byte("res-2"), SelfParticipantId: 1, Epoch: 20, StateVersion: 1,
 	}}})
 	oldClose := readReq(t, srvA)
-	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, oldClose.GetClose().GetCode())
+	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
 
 	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join on the active
 	// post-migration target ("sfu-bad"), not the retired source ("sfu-a").
@@ -1214,9 +1214,12 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 		CallCID: "call-1",
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			mu.Lock()
+			defer mu.Unlock()
+			if idx >= len(conns) {
+				return nil, nil, ErrUnavailable
+			}
 			c := conns[idx]
 			idx++
-			mu.Unlock()
 			return c, nil, nil
 		}),
 		Tokens:   staticToken("jwt"),

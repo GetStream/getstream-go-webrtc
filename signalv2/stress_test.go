@@ -654,3 +654,340 @@ func BenchmarkSnapshot10k(b *testing.B) {
 		}
 	})
 }
+
+func TestMigrationResilienceUpgrades(t *testing.T) {
+	t.Run("SourceDropMidHandoverCompletesTarget", func(t *testing.T) {
+		cA, sA := newPipePair()
+		cB, sB := newPipePair()
+		bDialing := make(chan struct{})
+		releaseB := make(chan struct{})
+		cli := NewClient(ClientConfig{
+			URL:      "wss://entry.example/signal/v2",
+			Tokens:   staticToken("jwt"),
+			Listener: NopListener{},
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				switch target {
+				case "wss://entry.example/signal/v2":
+					return cA, nil, nil
+				case "wss://sfu-b.example/signal/v2":
+					close(bDialing)
+					<-releaseB
+					return cB, nil, nil
+				default:
+					return nil, nil, ErrUnavailable
+				}
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+			}})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 3000},
+		}})
+		<-bDialing
+		// Source sends DRAIN / drops while SFU-B dial is still in flight; handover MUST continue.
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+			Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN},
+		}})
+		_ = sA.Close()
+		require.Eventually(t, func() bool {
+			cli.mu.Lock()
+			defer cli.mu.Unlock()
+			return cli.sourceDead && cli.state == StateHandover
+		}, 2*time.Second, 5*time.Millisecond)
+
+		close(releaseB)
+		reqB := readMockReq(t, sB)
+		require.Equal(t, []byte("rb"), reqB.GetAttach().GetResume().GetToken())
+		sendMockEv(t, sB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 2, StateVersion: 1},
+		}})
+		require.Eventually(t, func() bool {
+			return cli.State() == StateAttached && cli.store.Epoch() == 2
+		}, 2*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("SourceDropThenTargetFailReconnectsTargetThenEntry", func(t *testing.T) {
+		var mu sync.Mutex
+		var dials []string
+		cA, sA := newPipePair()
+		cEntry, sEntry := newPipePair()
+		entryUsed := false
+		cli := NewClient(ClientConfig{
+			URL:              "wss://entry.example/signal/v2",
+			Tokens:           staticToken("jwt"),
+			Listener:         NopListener{},
+			ReconnectBackoff: 10 * time.Millisecond,
+			MaxBackoff:       20 * time.Millisecond,
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				mu.Lock()
+				dials = append(dials, target)
+				mu.Unlock()
+				if target == "wss://entry.example/signal/v2" {
+					if !entryUsed {
+						entryUsed = true
+						return cA, nil, nil
+					}
+					return cEntry, nil, nil
+				}
+				return nil, nil, ErrUnavailable
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+			}})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://dead-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 120},
+		}})
+		// Drop source while handover to dead-b is retrying.
+		require.Eventually(t, func() bool { return cli.State() == StateHandover }, time.Second, 5*time.Millisecond)
+		_ = cA.Close()
+		_ = sA.Close()
+
+		// After dead-b handover expires, reconnect tries dead-b (twice) then falls back to entry.example.
+		reqEntry := readMockReq(t, sEntry)
+		require.NotNil(t, reqEntry.GetAttach())
+		sendMockEv(t, sEntry, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 1, StateVersion: 1},
+		}})
+		require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
+		mu.Lock()
+		// Must have retried dead-b before falling back to entry.example.
+		deadCount := 0
+		for _, d := range dials {
+			if d == "wss://dead-b.example/signal/v2" {
+				deadCount++
+			}
+		}
+		mu.Unlock()
+		require.GreaterOrEqual(t, deadCount, 3)
+	})
+
+	t.Run("TransientMigrateFailureRetriesWithinDeadline", func(t *testing.T) {
+		cA, sA := newPipePair()
+		cB, sB := newPipePair()
+		var bAttempts atomic.Int32
+		cli := NewClient(ClientConfig{
+			URL:      "wss://sfu-a.example/signal/v2",
+			Tokens:   staticToken("jwt"),
+			Listener: NopListener{},
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				if target == "wss://sfu-a.example/signal/v2" {
+					return cA, nil, nil
+				}
+				if bAttempts.Add(1) == 1 {
+					return nil, nil, ErrUnavailable
+				}
+				return cB, nil, nil
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+			}})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 2000},
+		}})
+		reqB := readMockReq(t, sB)
+		require.Equal(t, []byte("rb"), reqB.GetAttach().GetResume().GetToken())
+		sendMockEv(t, sB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 1, StateVersion: 1},
+		}})
+		oldClose := readMockReq(t, sA)
+		require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
+		require.Equal(t, int32(2), bAttempts.Load())
+	})
+
+	t.Run("SecondMigrateSupersedesStalledHandover", func(t *testing.T) {
+		cA, sA := newPipePair()
+		cC, sC := newPipePair()
+		bStarted := make(chan struct{})
+		bCanceled := make(chan struct{})
+		cli := NewClient(ClientConfig{
+			URL:      "wss://sfu-a.example/signal/v2",
+			Tokens:   staticToken("jwt"),
+			Listener: NopListener{},
+			Connector: funcConnector(func(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				switch target {
+				case "wss://sfu-a.example/signal/v2":
+					return cA, nil, nil
+				case "wss://sfu-b.example/signal/v2":
+					close(bStarted)
+					<-ctx.Done()
+					close(bCanceled)
+					return nil, nil, ctx.Err()
+				case "wss://sfu-c.example/signal/v2":
+					return cC, nil, nil
+				default:
+					return nil, nil, ErrUnavailable
+				}
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+			}})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 10000},
+		}})
+		<-bStarted
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-c.example/signal/v2", ResumeToken: []byte("rc"), DeadlineMs: 5000},
+		}})
+		select {
+		case <-bCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled sfu-b handover was not canceled by superseding sfu-c Migrate")
+		}
+		reqC := readMockReq(t, sC)
+		require.Equal(t, []byte("rc"), reqC.GetAttach().GetResume().GetToken())
+		sendMockEv(t, sC, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r3"), Epoch: 1, StateVersion: 1},
+		}})
+		oldClose := readMockReq(t, sA)
+		require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
+		require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("CrossSFUResumeExpiredColdJoinAndCloseLeave", func(t *testing.T) {
+		cA, sA := newPipePair()
+		cB1, sB1 := newPipePair()
+		cB2, sB2 := newPipePair()
+		var bIdx atomic.Int32
+		var tokCalls atomic.Int32
+		// Explicitly AllowMigrate == nil: RESUME_EXPIRED must still cold-Join on SFU-B!
+		cli := NewClient(ClientConfig{
+			URL: "wss://sfu-a.example/signal/v2",
+			Tokens: funcToken(func(context.Context) ([]byte, error) {
+				return []byte(fmt.Sprintf("jwt-%d", tokCalls.Add(1))), nil
+			}),
+			Listener: NopListener{},
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				if target == "wss://sfu-a.example/signal/v2" {
+					return cA, nil, nil
+				}
+				if bIdx.Add(1) == 1 {
+					return cB1, nil, nil
+				}
+				return cB2, nil, nil
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+				Attached: &signalv2pb.Attached{SessionId: "sess-old", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+			}})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb-expired"), DeadlineMs: 3000},
+		}})
+		reqB1 := readMockReq(t, sB1)
+		require.Equal(t, []byte("rb-expired"), reqB1.GetAttach().GetResume().GetToken())
+		sendMockEv(t, sB1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+			Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
+		}})
+		reqB2 := readMockReq(t, sB2)
+		require.Equal(t, []byte("jwt-2"), reqB2.GetAttach().GetJoin().GetToken())
+		// Different session ID ("sess-new" != "sess-old") must retire old link with Close(LEAVE).
+		sendMockEv(t, sB2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "sess-new", ResumeToken: []byte("r2"), Epoch: 2, StateVersion: 1},
+		}})
+		oldClose := readMockReq(t, sA)
+		require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, oldClose.GetClose().GetCode())
+	})
+
+	t.Run("HardDeadActiveURLFallsBackToEntryURL", func(t *testing.T) {
+		var mu sync.Mutex
+		var dials []string
+		cEntry1, sEntry1 := newPipePair()
+		cB, sB := newPipePair()
+		cEntry2, sEntry2 := newPipePair()
+		var entryIdx atomic.Int32
+		var bIdx atomic.Int32
+		cli := NewClient(ClientConfig{
+			URL:              "wss://entry.example/signal/v2",
+			Tokens:           staticToken("jwt"),
+			Listener:         NopListener{},
+			ReconnectBackoff: 10 * time.Millisecond,
+			MaxBackoff:       20 * time.Millisecond,
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				mu.Lock()
+				dials = append(dials, target)
+				mu.Unlock()
+				if target == "wss://entry.example/signal/v2" {
+					if entryIdx.Add(1) == 1 {
+						return cEntry1, nil, nil
+					}
+					return cEntry2, nil, nil
+				}
+				if bIdx.Add(1) == 1 {
+					return cB, nil, nil
+				}
+				return nil, nil, ErrUnavailable
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+		go func() {
+			_ = readMockReq(t, sEntry1)
+			sendMockEv(t, sEntry1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
+			}})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		// Migrate to SFU-B first so activeURL becomes sfu-b.
+		sendMockEv(t, sEntry1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 2000},
+		}})
+		_ = readMockReq(t, sB)
+		sendMockEv(t, sB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 1, StateVersion: 1},
+		}})
+		_ = readMockReq(t, sEntry1)
+
+		// Now SFU-B hard-crashes; reconnect tries sfu-b twice, then alternates to entry.example and recovers!
+		_ = cB.Close()
+		_ = sB.Close()
+		reqRec := readMockReq(t, sEntry2)
+		require.NotNil(t, reqRec.GetAttach().GetResume())
+		sendMockEv(t, sEntry2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r3"), Epoch: 1, StateVersion: 1},
+		}})
+		require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		// Expected order: entry (join), sfu-b (mig), sfu-b (rec1), sfu-b (rec2), entry (fallback).
+		require.Equal(t, []string{
+			"wss://entry.example/signal/v2",
+			"wss://sfu-b.example/signal/v2",
+			"wss://sfu-b.example/signal/v2",
+			"wss://sfu-b.example/signal/v2",
+			"wss://entry.example/signal/v2",
+		}, dials)
+	})
+}
