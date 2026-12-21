@@ -13,7 +13,7 @@ func FuzzWireAndActivity(f *testing.F) {
 	f.Add([]byte{}, uint32(0), uint8(0), false, uint8(0))
 	f.Add([]byte{0xff, 0xff, 0xff}, uint32((1<<24)-1), uint8(2), true, uint8(15))
 	f.Fuzz(func(t *testing.T, data []byte, pid uint32, q uint8, speaking bool, level uint8) {
-		_, _ = ReadVarintFrame(bufio.NewReader(bytes.NewReader(data)))
+		_, _ = ReadVarintFrame(bufio.NewReader(bytes.NewReader(data)), nil)
 		_, _ = UnmarshalRequest(data)
 		_, _ = UnmarshalEvent(data)
 

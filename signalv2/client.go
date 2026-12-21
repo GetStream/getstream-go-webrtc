@@ -567,19 +567,34 @@ func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []b
 	return lnk, att, nil
 }
 
+const (
+	initialRxBufCap = 4096
+	maxRetainedRx   = 8192
+)
+
+func trimRxBuf(b []byte) []byte {
+	if cap(b) > maxRetainedRx {
+		return make([]byte, 0, initialRxBufCap)
+	}
+	return b[:0]
+}
+
 func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) (*signalv2pb.Attached, error) {
-	raw, err := MarshalFrame(req)
+	var stackBuf [512]byte
+	raw, err := MarshalFrameInto(stackBuf[:0], req)
 	if err != nil {
 		return nil, err
 	}
 	if err := lnk.fc.WriteFrame(ctx, raw); err != nil {
 		return nil, err
 	}
+	rxBuf := make([]byte, 0, initialRxBufCap)
 	for {
-		b, err := lnk.fc.ReadFrame(ctx)
+		b, err := lnk.fc.ReadFrame(ctx, trimRxBuf(rxBuf))
 		if err != nil {
 			return nil, err
 		}
+		rxBuf = b
 		ev, err := UnmarshalEvent(b)
 		if err != nil {
 			return nil, err
@@ -672,7 +687,8 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 }
 
 func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) error {
-	raw, err := MarshalFrame(req)
+	var stackBuf [512]byte
+	raw, err := MarshalFrameInto(stackBuf[:0], req)
 	if err != nil {
 		return err
 	}
@@ -682,8 +698,9 @@ func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *signalv2pb.S
 func (c *Client) readLoop(lnk *clientLink) {
 	defer c.wg.Done()
 	defer close(lnk.readDone)
+	rxBuf := make([]byte, 0, initialRxBufCap)
 	for {
-		b, err := lnk.fc.ReadFrame(c.ctx)
+		b, err := lnk.fc.ReadFrame(c.ctx, trimRxBuf(rxBuf))
 		if err != nil {
 			c.mu.Lock()
 			isCurrent := c.lnk == lnk && c.state != StateClosed
@@ -694,6 +711,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 			c.reconnect(signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
 			return
 		}
+		rxBuf = b
 		ev, err := UnmarshalEvent(b)
 		if err != nil {
 			continue
@@ -812,8 +830,9 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *signalv2pb.Migrate) bool
 			Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
 		}})
 		// Drain until the SFU closes the stream after processing LEAVE (sole reader).
+		var drainBuf [512]byte
 		for {
-			if _, err := retired.fc.ReadFrame(closeCtx); err != nil {
+			if _, err := retired.fc.ReadFrame(closeCtx, drainBuf[:0]); err != nil {
 				break
 			}
 		}

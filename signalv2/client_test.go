@@ -1,6 +1,8 @@
 package signalv2
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -83,10 +85,12 @@ func newPipePair() (*pipeFrameConn, *pipeFrameConn) {
 		&pipeFrameConn{in: a2b, out: b2a, off: make(chan struct{})}
 }
 
-func (p *pipeFrameConn) ReadFrame(ctx context.Context) ([]byte, error) {
+func (p *pipeFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	select {
 	case b := <-p.in:
-		return b, nil
+		out := reuseOrGrow(dst, len(b))
+		copy(out, b)
+		return out, nil
 	case <-p.off:
 		return nil, ErrClosed
 	case <-ctx.Done():
@@ -128,7 +132,7 @@ func readReq(t *testing.T, fc ReliableConn) *signalv2pb.SfuRequest {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	b, err := fc.ReadFrame(ctx)
+	b, err := fc.ReadFrame(ctx, nil)
 	require.NoError(t, err)
 	req, err := UnmarshalRequest(b)
 	require.NoError(t, err)
@@ -305,7 +309,7 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	require.NoError(t, err)
 	defer cc.Close()
 	require.NoError(t, cc.SendRequest(ctx, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE}}}))
-	raw, err := cc.ReliableConn().ReadFrame(ctx)
+	raw, err := cc.ReliableConn().ReadFrame(ctx, nil)
 	require.NoError(t, err)
 	got, err := UnmarshalRequest(raw)
 	require.NoError(t, err)
@@ -675,7 +679,7 @@ func TestGobwasWSControlFrameCapAndReadDeadlineReset(t *testing.T) {
 	cc, err := DialWS(ctx, "ws://"+ln.Addr().String(), nil)
 	require.NoError(t, err)
 	defer cc.Close()
-	_, err = cc.ReliableConn().ReadFrame(ctx)
+	_, err = cc.ReliableConn().ReadFrame(ctx, nil)
 	require.ErrorContains(t, err, "control frames")
 
 	// WithReadDeadline clears poisoned deadline after timeout so a subsequent read succeeds.
@@ -709,6 +713,38 @@ func BenchmarkWriteVarintFrame(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := WriteVarintFrame(discardWriter{}, payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadVarintFrame(b *testing.B) {
+	var wire bytes.Buffer
+	if err := WriteVarintFrame(&wire, make([]byte, 200)); err != nil {
+		b.Fatal(err)
+	}
+	raw := wire.Bytes()
+	sr := bytes.NewReader(raw)
+	br := bufio.NewReaderSize(sr, 4096)
+	dst := make([]byte, 0, 512)
+	b.ReportAllocs()
+	for b.Loop() {
+		sr.Reset(raw)
+		br.Reset(sr)
+		if _, err := ReadVarintFrame(br, dst[:0]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkMarshalFrameInto(b *testing.B) {
+	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
+		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
+	}}
+	var dst [256]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := MarshalFrameInto(dst[:0], req); err != nil {
 			b.Fatal(err)
 		}
 	}

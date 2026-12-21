@@ -179,3 +179,22 @@ func BenchmarkAppendStatsReportStack(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkValidRED(b *testing.B) {
+	// 12 B RTP header + 1x 4 B redundant block hdr + 1 B primary hdr + 20 B red + 20 B primary.
+	pkt := make([]byte, 12+4+1+20+20)
+	pkt[0] = 0x80
+	pkt[1] = REDPayloadType
+	pkt[12] = 0x80 | DefaultPayloadType
+	pkt[15] = 20
+	pkt[16] = DefaultPayloadType
+	if !ValidRED(pkt) {
+		b.Fatal("expected valid RED packet")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if !ValidRED(pkt) {
+			b.Fatal("unexpected invalid RED packet")
+		}
+	}
+}

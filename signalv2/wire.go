@@ -65,8 +65,9 @@ var (
 // and control messages (Attach, Attached, CallState, Publish, Subscribe,
 // Directives, Migrate, Close). Backed by QUIC stream 0, varint TLS/TCP, binary
 // WebSocket, WebTransport, or an in-memory test pipe.
+// ReadFrame reuses dst[:0] when large enough for zero-alloc steady-state reads.
 type ReliableConn interface {
-	ReadFrame(ctx context.Context) ([]byte, error)
+	ReadFrame(ctx context.Context, dst []byte) ([]byte, error)
 	WriteFrame(ctx context.Context, frame []byte) error
 	Close() error
 }
@@ -80,8 +81,9 @@ type EphemeralSender interface {
 
 // EphemeralReceiver is an optional unreliable, drop-oldest channel for receiving
 // best-effort messages (e.g., LiveState) on QUIC FlowEphemeral / WebTransport.
+// ReceiveDatagram reuses dst[:0] when large enough for zero-alloc steady-state reads.
 type EphemeralReceiver interface {
-	ReceiveDatagram(ctx context.Context) ([]byte, error)
+	ReceiveDatagram(ctx context.Context, dst []byte) ([]byte, error)
 }
 
 // CloseAction classifies how a client should react to a CloseCode.
@@ -162,8 +164,16 @@ func WriteVarintFrame(w io.Writer, payload []byte) error {
 	return err
 }
 
-// ReadVarintFrame reads one bounded uvarint length-prefixed frame from r.
-func ReadVarintFrame(r *bufio.Reader) ([]byte, error) {
+func reuseOrGrow(dst []byte, n int) []byte {
+	if cap(dst) >= n {
+		return dst[:n]
+	}
+	return make([]byte, n)
+}
+
+// ReadVarintFrame reads one bounded uvarint length-prefixed frame from r into dst[:0],
+// reusing dst when its capacity is sufficient.
+func ReadVarintFrame(r *bufio.Reader, dst []byte) ([]byte, error) {
 	n, err := binary.ReadUvarint(r)
 	if err != nil {
 		return nil, err
@@ -171,11 +181,33 @@ func ReadVarintFrame(r *bufio.Reader) ([]byte, error) {
 	if n == 0 || n > MaxMessageBytes {
 		return nil, fmt.Errorf("signalv2: invalid frame length %d", n)
 	}
-	buf := make([]byte, n)
+	buf := reuseOrGrow(dst, int(n))
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// MarshalFrameInto marshals a vtproto message into dst[:0], reusing dst when its
+// capacity is sufficient, and enforces MaxMessageBytes.
+func MarshalFrameInto(dst []byte, m interface {
+	SizeVT() int
+	MarshalToSizedBufferVT([]byte) (int, error)
+},
+) ([]byte, error) {
+	sz := m.SizeVT()
+	if sz == 0 || sz > MaxMessageBytes {
+		return nil, fmt.Errorf("signalv2: message size %d out of range", sz)
+	}
+	buf := reuseOrGrow(dst, sz)
+	n, err := m.MarshalToSizedBufferVT(buf)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 || n > MaxMessageBytes {
+		return nil, fmt.Errorf("signalv2: message size %d out of range", n)
+	}
+	return buf[:n], nil
 }
 
 // MarshalFrame marshals a vtproto message and enforces MaxMessageBytes.
@@ -296,12 +328,12 @@ func NewQUICStreamConn(stream *quic.Stream, dgram EphemeralSender, onClose func(
 func (c *quicStreamConn) Transport() string    { return "quic" }
 func (c *quicStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
 
-func (c *quicStreamConn) ReadFrame(ctx context.Context) ([]byte, error) {
+func (c *quicStreamConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	return WithReadDeadline(
 		ctx,
 		c.stream.SetReadDeadline,
 		func() { _ = c.stream.SetReadDeadline(time.Time{}) },
-		func() ([]byte, error) { return ReadVarintFrame(c.r) },
+		func() ([]byte, error) { return ReadVarintFrame(c.r, dst) },
 	)
 }
 
@@ -341,12 +373,12 @@ func NewTCPConn(conn *tls.Conn) ReliableConn {
 func (c *tcpFrameConn) Transport() string    { return "tcp" }
 func (c *tcpFrameConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
-func (c *tcpFrameConn) ReadFrame(ctx context.Context) ([]byte, error) {
+func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	return WithReadDeadline(
 		ctx,
 		c.conn.SetReadDeadline,
 		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
-		func() ([]byte, error) { return ReadVarintFrame(c.r) },
+		func() ([]byte, error) { return ReadVarintFrame(c.r, dst) },
 	)
 }
 
@@ -381,7 +413,7 @@ func NewGobwasWSConn(conn net.Conn, br *bufio.Reader) ReliableConn {
 func (c *gobwasWSConn) Transport() string    { return "ws" }
 func (c *gobwasWSConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
-func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
+func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	return WithReadDeadline(
 		ctx,
 		c.conn.SetReadDeadline,
@@ -423,7 +455,7 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
 				if hdr.OpCode != ws.OpBinary || !hdr.Fin {
 					return nil, fmt.Errorf("signalv2: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
 				}
-				buf := make([]byte, hdr.Length)
+				buf := reuseOrGrow(dst, int(hdr.Length))
 				if _, err := io.ReadFull(rd, buf); err != nil {
 					return nil, err
 				}
@@ -446,9 +478,12 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 
 func (c *gobwasWSConn) Close() error { return c.conn.Close() }
 
-// ClientConn wraps a client-side ReliableConn with typed SfuRequest/SfuEvent helpers.
+// ClientConn wraps a client-side ReliableConn with typed SfuRequest/SfuEvent helpers
+// and reusable scratch buffers for zero-alloc steady-state reads and writes.
 type ClientConn struct {
-	fc ReliableConn
+	fc    ReliableConn
+	rxBuf []byte
+	txBuf []byte
 }
 
 // NewClientConn wraps fc as a typed ClientConn.
@@ -457,34 +492,37 @@ func NewClientConn(fc ReliableConn) *ClientConn { return &ClientConn{fc: fc} }
 // ReliableConn returns the underlying ReliableConn.
 func (c *ClientConn) ReliableConn() ReliableConn { return c.fc }
 
-// SendRequest marshals and writes req.
+// SendRequest marshals and writes req using c.txBuf when large enough.
 func (c *ClientConn) SendRequest(ctx context.Context, req *signalv2pb.SfuRequest) error {
-	b, err := MarshalFrame(req)
+	b, err := MarshalFrameInto(c.txBuf[:0], req)
 	if err != nil {
 		return err
 	}
+	c.txBuf = b[:0]
 	return c.fc.WriteFrame(ctx, b)
 }
 
-// ReadEvent reads and unmarshals the next reliable SfuEvent.
+// ReadEvent reads and unmarshals the next reliable SfuEvent, reusing c.rxBuf.
 func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error) {
-	b, err := c.fc.ReadFrame(ctx)
+	b, err := c.fc.ReadFrame(ctx, c.rxBuf[:0])
 	if err != nil {
 		return nil, err
 	}
+	c.rxBuf = b[:0]
 	return UnmarshalEvent(b)
 }
 
-// ReceiveActivity reads one unreliable LiveState event when supported.
+// ReceiveActivity reads one unreliable LiveState event when supported, reusing c.rxBuf.
 func (c *ClientConn) ReceiveActivity(ctx context.Context) (*signalv2pb.LiveState, error) {
 	dr, ok := c.fc.(EphemeralReceiver)
 	if !ok {
 		return nil, ErrUnavailable
 	}
-	b, err := dr.ReceiveDatagram(ctx)
+	b, err := dr.ReceiveDatagram(ctx, c.rxBuf[:0])
 	if err != nil {
 		return nil, err
 	}
+	c.rxBuf = b[:0]
 	ev, err := UnmarshalEvent(b)
 	if err != nil {
 		return nil, err
