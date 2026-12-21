@@ -90,6 +90,9 @@ func (s *FlowDatagramSender) start() {
 }
 
 func (s *FlowDatagramSender) pump() {
+	if s.flow > quicvarint.Max {
+		return
+	}
 	ctx := s.ctx
 	if ctx == nil {
 		ctx = s.conn.Context()
@@ -124,6 +127,9 @@ func (s *FlowDatagramSender) pump() {
 // SendDatagram queues one unreliable flow-prefixed datagram without blocking,
 // overwriting any unsent older frame (drop-oldest).
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
+	if s.flow > quicvarint.Max {
+		return ErrInvalidFlow
+	}
 	ctx := s.ctx
 	if ctx == nil {
 		ctx = s.conn.Context()
@@ -299,8 +305,13 @@ func (c *Conn) SendStats(r StatsReport) error {
 }
 
 func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
+	if flow > quicvarint.Max {
+		return false
+	}
 	select {
 	case <-c.doneCh:
+		return false
+	case <-c.ctx.Done():
 		return false
 	default:
 	}

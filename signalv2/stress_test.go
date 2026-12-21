@@ -109,6 +109,7 @@ func (s *stressMediaSink) OnStats(quicmedia.StatsSnapshot) {}
 func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 	baseGoroutines := runtime.NumGoroutine()
 	const iterations = 40
+	var anyRTPSent, anyStatsOK, anyRTPFired atomic.Bool
 
 	for i := range iterations {
 		leaveAt := i % 5
@@ -116,6 +117,42 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 		ms := &stressMediaSink{leaveOnRTP: leaveAt == 0}
 
 		c1, s1 := newPipePair()
+		var srvQC, cliQC *quic.Conn
+		var cliMC, srvMC *quicmedia.Conn
+		var cleanupQUIC func()
+		if leaveAt == 0 {
+			srvTLS, cliTLS := testQUICCert(t)
+			qln, qErr := quic.ListenAddr("127.0.0.1:0", srvTLS, &quic.Config{EnableDatagrams: true})
+			require.NoError(t, qErr)
+			srvQCCh := make(chan *quic.Conn, 1)
+			go func() {
+				c, aErr := qln.Accept(context.Background())
+				if aErr == nil {
+					srvQCCh <- c
+				}
+			}()
+			qCtx, qCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			cliQC, qErr = quic.DialAddr(qCtx, qln.Addr().String(), cliTLS, &quic.Config{EnableDatagrams: true})
+			qCancel()
+			require.NoError(t, qErr)
+			srvQC = <-srvQCCh
+			cliMC = quicmedia.NewConn(cliQC)
+			srvMC = quicmedia.NewConn(srvQC)
+			cleanupQUIC = func() {
+				srvMC.Stop()
+				cliMC.Stop()
+				_ = cliQC.CloseWithError(0, "done")
+				_ = srvQC.CloseWithError(0, "done")
+				_ = qln.Close()
+				srvMC.Wait()
+				cliMC.Wait()
+			}
+		}
+		var rtpSent, statsOK atomic.Bool
+		var rtpFired atomic.Bool
+		if leaveAt == 0 {
+			ms.cli.Store(nil)
+		}
 		cli := NewClient(ClientConfig{
 			URL:              "sfu-storm",
 			Tokens:           staticToken("jwt"),
@@ -124,7 +161,7 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 			MaxBackoff:       10 * time.Millisecond,
 			MaxRetries:       1,
 			Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
-				return c1, nil, nil
+				return c1, cliMC, nil
 			}),
 		})
 		lis.cli.Store(cli)
@@ -187,8 +224,20 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_ = cli.SendRTP(make([]byte, 20))
-			_ = cli.SendStats(quicmedia.StatsReport{Seq: 1})
+			pkt := make([]byte, 20)
+			pkt[0] = 0x80
+			pkt[1] = quicmedia.DefaultPayloadType
+			if cli.SendRTP(pkt) {
+				rtpSent.Store(true)
+			}
+			if cli.SendStats(quicmedia.StatsReport{Seq: 1}) == nil {
+				statsOK.Store(true)
+			}
+			if srvQC != nil {
+				if err := srvQC.SendDatagram(quicmedia.AppendFlowDatagram(nil, quicmedia.FlowRTP, pkt)); err == nil {
+					rtpFired.Store(true)
+				}
+			}
 			if i%3 == 0 {
 				_ = cli.Leave(context.Background(), nil)
 			}
@@ -208,7 +257,19 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("iteration %d (leaveAt=%d) deadlocked", i, leaveAt)
 		}
+		if rtpSent.Load() {
+			anyRTPSent.Store(true)
+		}
+		if statsOK.Load() {
+			anyStatsOK.Store(true)
+		}
+		if rtpFired.Load() {
+			anyRTPFired.Store(true)
+		}
 
+		if cleanupQUIC != nil {
+			cleanupQUIC()
+		}
 		lis.mu.Lock()
 		require.False(t, lis.afterClose, "iter %d: callback fired after OnClosed", i)
 		require.Equal(t, 1, lis.closedCnt, "iter %d: expected OnClosed once", i)
@@ -216,6 +277,7 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 		lis.mu.Unlock()
 	}
 
+	require.True(t, anyRTPSent.Load() || anyStatsOK.Load() || anyRTPFired.Load(), "expected working media path to be exercised")
 	require.Eventually(t, func() bool {
 		return runtime.NumGoroutine() <= baseGoroutines+12
 	}, 2*time.Second, 25*time.Millisecond, "goroutine count grew excessively: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
@@ -276,7 +338,11 @@ func TestStressMigrateAndReconnectChaos(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("stalled migration candidate was not canceled by source KICKED")
 		}
-		require.Eventually(t, func() bool { return cli.State() == StateClosed }, 2*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool {
+			lis.mu.Lock()
+			defer lis.mu.Unlock()
+			return cli.State() == StateClosed && lis.closedCnt == 1
+		}, 2*time.Second, 5*time.Millisecond)
 		lis.mu.Lock()
 		require.False(t, lis.afterClose)
 		require.Equal(t, 1, lis.closedCnt)
@@ -288,6 +354,7 @@ func TestStressMigrateAndReconnectChaos(t *testing.T) {
 		srvs := make(map[string]*pipeFrameConn)
 		var failB atomic.Bool
 		failB.Store(true)
+		bFailedDial := make(chan struct{}, 1)
 		var tokCalls atomic.Int32
 		lis := &stressListener{}
 		cli := NewClient(ClientConfig{
@@ -304,6 +371,10 @@ func TestStressMigrateAndReconnectChaos(t *testing.T) {
 			MaxBackoff:       20 * time.Millisecond,
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				if target == "wss://sfu-b.example/signal/v2" && failB.Load() {
+					select {
+					case bFailedDial <- struct{}{}:
+					default:
+					}
 					return nil, nil, ErrUnavailable
 				}
 				c, s := newPipePair()
@@ -349,6 +420,11 @@ func TestStressMigrateAndReconnectChaos(t *testing.T) {
 		sendMockEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
 			Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", DeadlineMs: 500},
 		}})
+		select {
+		case <-bFailedDial:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected failing sfu-b dial before rollback")
+		}
 		require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
 
 		// Now allow sfu-b and migrate cleanly into epoch 2 with Bob remapped to ParticipantId 99.
@@ -513,9 +589,15 @@ func TestStressMediaVsSlowEphemeralBackpressure(t *testing.T) {
 	elapsed := time.Since(start)
 	require.Less(t, elapsed, time.Second, "RTP stalled behind slow OnLiveState: %v", elapsed)
 
+	require.Eventually(t, func() bool {
+		lis.mu.Lock()
+		defer lis.mu.Unlock()
+		return lis.count >= 1
+	}, 2*time.Second, 5*time.Millisecond, "expected at least one LiveState delivery")
 	lis.mu.Lock()
 	require.False(t, lis.bad, "received seq==0 or out-of-order LiveState")
 	// 2,000 frames sent in milliseconds while handler sleeps 5ms each: must have coalesced heavily.
+	require.GreaterOrEqual(t, lis.count, 1)
 	require.Less(t, lis.count, 400, "expected drop-oldest coalescing, got %d callbacks", lis.count)
 	lis.mu.Unlock()
 	_ = cli.Leave(context.Background(), nil)

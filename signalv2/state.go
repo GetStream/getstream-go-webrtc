@@ -154,6 +154,14 @@ func NewCallStateStore() *CallStateStore {
 	}
 }
 
+// Cursor returns the committed (state_epoch, state_version) atomically.
+func (s *CallStateStore) Cursor() (epoch, version uint32) {
+	s.mu.RLock()
+	epoch, version = s.epoch, s.ver
+	s.mu.RUnlock()
+	return epoch, version
+}
+
 // Epoch returns the committed state_epoch.
 func (s *CallStateStore) Epoch() uint32 {
 	s.mu.RLock()
@@ -265,6 +273,7 @@ func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, up
 			}
 			if s.epoch == 0 {
 				s.epoch = epoch
+				s.snapDirty = true
 			}
 			s.inboundEpoch = epoch
 		}
@@ -334,6 +343,9 @@ func (s *CallStateStore) applyInboundLocked(upd *signalv2pb.InboundTracks) bool 
 			}
 			continue
 		}
+		if tr.ParticipantId > maxParticipantID {
+			continue
+		}
 		prev, exists := s.inbound[tr.ReceiverId]
 		if !exists && len(s.inbound) >= maxTrackedReceivers {
 			continue
@@ -382,20 +394,20 @@ func (s *CallStateStore) ParticipantBySession(sessionID string) (ParticipantView
 	return ParticipantView{}, false
 }
 
-// ForEachParticipant iterates over committed immutable ParticipantView records
-// under a read lock with zero allocations. Returning false stops iteration early.
-// Callers must not mutate the view or call mutating store methods inside fn.
+// ForEachParticipant iterates over an immutable snapshot of committed
+// ParticipantView records without holding any lock during fn, so callbacks may
+// safely call store readers (including Snapshot). Returning false stops early.
+// Callers must not mutate the view.
 func (s *CallStateStore) ForEachParticipant(fn func(ParticipantView) bool) {
 	if fn == nil {
 		return
 	}
-	s.mu.RLock()
-	for _, p := range s.byID {
+	snap := s.Snapshot()
+	for _, p := range snap.Participants {
 		if !fn(p) {
 			break
 		}
 	}
-	s.mu.RUnlock()
 }
 
 // Snapshot returns an immutable copy-on-write view of the currently committed
@@ -432,6 +444,9 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 		}
 		s.snapRebuild = false
 		s.snapDirtyIDs = s.snapDirtyIDs[:0]
+	} else if len(s.snapDirtyIDs) == 0 {
+		// Pins-only or count-only delta: reuse immutable participant slice without copying.
+		parts = s.snapCache.Participants
 	} else {
 		old := s.snapCache.Participants
 		parts = make([]ParticipantView, len(old), len(old)+len(s.snapDirtyIDs))
@@ -599,6 +614,10 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 		delta.Epoch = cs.Epoch
 		delta.Version = cs.Version
 		delta.IsSnapshot = cs.IsSnapshot
+		if cs.IsSnapshot {
+			// A snapshot replaces pins unconditionally, including clearing when Pins is omitted.
+			delta.PinsChanged = true
+		}
 	}
 	const maxSmallDirtyIDs = 64
 
@@ -628,6 +647,9 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			}
 		}
 		for _, id := range ch.RemovedParticipantIds {
+			if id == 0 || id > maxParticipantID {
+				continue
+			}
 			if prev, ok := s.byID[id]; ok {
 				if len(prev.Tracks) > 0 {
 					routesDirty = true
@@ -641,7 +663,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			}
 		}
 		for _, p := range ch.Participants {
-			if p == nil || p.ParticipantId == 0 {
+			if p == nil || p.ParticipantId == 0 || p.ParticipantId > maxParticipantID {
 				continue
 			}
 			cur, exists := s.byID[p.ParticipantId]
@@ -675,14 +697,39 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 					tracks := make([]*signalv2pb.Track, len(inTracks))
 					for i, tr := range inTracks {
 						if tr != nil {
-							cp := proto.Clone(tr).(*signalv2pb.Track)
-							if len(cp.Encodings) > maxTrackEncodings {
-								cp.Encodings = cp.Encodings[:maxTrackEncodings]
-								s.truncated = true
+							cp := &signalv2pb.Track{
+								TrackId:   tr.TrackId,
+								TrackType: tr.TrackType,
+								Muted:     tr.Muted,
+								Paused:    tr.Paused,
 							}
-							if len(cp.Layers) > maxTrackLayers {
-								cp.Layers = cp.Layers[:maxTrackLayers]
-								s.truncated = true
+							if len(tr.Encodings) > 0 {
+								inEnc := tr.Encodings
+								if len(inEnc) > maxTrackEncodings {
+									inEnc = inEnc[:maxTrackEncodings]
+									s.truncated = true
+								}
+								encs := make([]*signalv2pb.Encoding, len(inEnc))
+								for j, enc := range inEnc {
+									if enc != nil {
+										encs[j] = proto.Clone(enc).(*signalv2pb.Encoding)
+									}
+								}
+								cp.Encodings = encs
+							}
+							if len(tr.Layers) > 0 {
+								inLayers := tr.Layers
+								if len(inLayers) > maxTrackLayers {
+									inLayers = inLayers[:maxTrackLayers]
+									s.truncated = true
+								}
+								layers := make([]*signalv2pb.Layer, len(inLayers))
+								for j, l := range inLayers {
+									if l != nil {
+										layers[j] = proto.Clone(l).(*signalv2pb.Layer)
+									}
+								}
+								cp.Layers = layers
 							}
 							tracks[i] = cp
 						}
@@ -694,14 +741,29 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 				if isEmptyMetadata(p.Metadata) {
 					cur.Metadata = nil
 				} else {
-					cp := proto.Clone(p.Metadata).(*signalv2pb.ParticipantMetadata)
-					if len(cp.Roles) > maxMetadataRoles {
-						cp.Roles = cp.Roles[:maxMetadataRoles]
-						s.truncated = true
+					cp := &signalv2pb.ParticipantMetadata{
+						Name:                  p.Metadata.Name,
+						Image:                 p.Metadata.Image,
+						JoinedAtOffsetSeconds: p.Metadata.JoinedAtOffsetSeconds,
 					}
-					if len(cp.Custom) > maxMetadataCustomBytes {
-						cp.Custom = nil
-						s.truncated = true
+					if len(p.Metadata.Roles) > 0 {
+						inRoles := p.Metadata.Roles
+						if len(inRoles) > maxMetadataRoles {
+							inRoles = inRoles[:maxMetadataRoles]
+							s.truncated = true
+						}
+						roles := make([]string, len(inRoles))
+						copy(roles, inRoles)
+						cp.Roles = roles
+					}
+					if len(p.Metadata.Custom) > 0 {
+						if len(p.Metadata.Custom) > maxMetadataCustomBytes {
+							s.truncated = true
+						} else {
+							custom := make([]byte, len(p.Metadata.Custom))
+							copy(custom, p.Metadata.Custom)
+							cp.Custom = custom
+						}
 					}
 					cur.Metadata = cp
 				}
@@ -748,6 +810,25 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 		}
 	}
 	if wantDelta {
+		// Coalesce same-commit upsert+remove against final membership.
+		if len(delta.RemovedIDs) > 0 && len(delta.Participants) > 0 {
+			n := 0
+			for _, pv := range delta.Participants {
+				if _, ok := s.byID[pv.ParticipantID]; ok {
+					delta.Participants[n] = pv
+					n++
+				}
+			}
+			delta.Participants = delta.Participants[:n]
+			m := 0
+			for _, id := range delta.RemovedIDs {
+				if _, ok := s.byID[id]; !ok {
+					delta.RemovedIDs[m] = id
+					m++
+				}
+			}
+			delta.RemovedIDs = delta.RemovedIDs[:m]
+		}
 		delta.Truncated = s.truncated
 		delta.Total = s.total
 		delta.Anonymous = s.anonymous

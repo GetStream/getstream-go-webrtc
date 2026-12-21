@@ -79,7 +79,17 @@ func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL s
 }
 
 func isValidMigrateURL(activeURL, migURL string) bool {
-	if migURL == "" || !strings.Contains(migURL, "://") {
+	if migURL == "" {
+		return true
+	}
+	if !strings.Contains(migURL, "://") {
+		if strings.ContainsAny(migURL, " \t\r\n/?#\\") {
+			return false
+		}
+		if strings.Contains(migURL, ":") {
+			_, _, _, _, err := parseConnectorTarget(migURL, "/signal/v2")
+			return err == nil
+		}
 		return true
 	}
 	u, err := url.Parse(migURL)
@@ -238,6 +248,13 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *signalv2pb.Migrate) {
 	c.startHandover(oldLnk, mig, true)
 }
 
+func (c *Client) isClosedOrLostOwnership(ownerAttempt uint64) bool {
+	c.mu.Lock()
+	lost := c.state == StateClosed || c.attempt != ownerAttempt
+	c.mu.Unlock()
+	return lost
+}
+
 func (c *Client) startHandover(oldLnk *clientLink, mig *signalv2pb.Migrate, supersede bool) {
 	c.mu.Lock()
 	if c.lnk != oldLnk || c.state == StateClosed {
@@ -245,17 +262,40 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *signalv2pb.Migrate, supe
 		return
 	}
 	activeURL := c.activeURL
+	seenHID := c.handoverID
 	target := mig.Url
 	if target == "" {
 		target = activeURL
 	}
-	// Single upfront policy gate: reject invalid/downgraded URLs and blocked targets
-	// before disturbing any active handover.
+	// Single upfront policy gate: reject invalid/downgraded URLs before disturbing any active handover.
 	if !isValidMigrateURL(activeURL, mig.Url) {
 		c.mu.Unlock()
 		return
 	}
-	if c.cfg.AllowMigrate != nil && !c.cfg.AllowMigrate(target) {
+	if mig.Url != "" && !strings.Contains(mig.Url, "://") {
+		switch c.cfg.Connector.(type) {
+		case DefaultConnector, *DefaultConnector:
+			if _, _, _, _, err := parseConnectorTarget(mig.Url, "/signal/v2"); err != nil {
+				c.mu.Unlock()
+				return
+			}
+		}
+	}
+	allowPolicy := c.cfg.AllowMigrate
+	c.mu.Unlock()
+
+	// Evaluate AllowMigrate outside c.mu so policy callbacks can inspect Client state or call Leave.
+	if allowPolicy != nil && !allowPolicy(target) {
+		return
+	}
+	allowUnauthFresh := allowPolicy != nil || sameTargetHost(activeURL, target)
+
+	c.mu.Lock()
+	if c.lnk != oldLnk || c.state == StateClosed || c.activeURL != activeURL {
+		c.mu.Unlock()
+		return
+	}
+	if !supersede && c.handoverID != seenHID {
 		c.mu.Unlock()
 		return
 	}
@@ -293,7 +333,7 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *signalv2pb.Migrate, supe
 	if prevCancel != nil {
 		prevCancel()
 	}
-	go c.runMigrate(mCtx, mCancel, oldLnk, hid, activeURL, target, tok, ownerAttempt)
+	go c.runMigrate(mCtx, mCancel, oldLnk, hid, target, tok, allowUnauthFresh, ownerAttempt)
 }
 
 func (c *Client) runMigrate(
@@ -301,9 +341,9 @@ func (c *Client) runMigrate(
 	mCancel context.CancelFunc,
 	oldLnk *clientLink,
 	hid uint64,
-	activeURL string,
 	target string,
 	tok []byte,
+	allowUnauthFresh bool,
 	ownerAttempt uint64,
 ) {
 	defer c.wg.Done()
@@ -367,10 +407,8 @@ func (c *Client) runMigrate(
 			goto failed
 		case CloseRefreshToken:
 			// On an approved target: RESUME_EXPIRED always falls back to cold Join;
-			// UNAUTHORIZED only sends a fresh JWT if same-host or AllowMigrate approved it.
-			allowFresh := code == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED ||
-				c.cfg.AllowMigrate != nil ||
-				sameTargetHost(activeURL, target)
+			// UNAUTHORIZED only sends a fresh JWT if allowUnauthFresh was granted upfront.
+			allowFresh := code == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
 			if !allowFresh || c.cfg.Tokens == nil || needFresh {
 				goto failed
 			}
@@ -417,8 +455,8 @@ failed:
 	c.mu.Unlock()
 	c.flushTransitions()
 
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || len(resumeTok) == 0, false, recAttempt)
-	if err == nil || c.ctx.Err() != nil || errors.Is(err, ErrClosed) {
+	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || len(resumeTok) == 0, false, allowUnauthFresh, recAttempt)
+	if err == nil || c.isClosedOrLostOwnership(recAttempt) || c.ctx.Err() != nil {
 		return
 	}
 	code, _ := closeCodeAndAction(err)
@@ -453,10 +491,20 @@ func (c *Client) dialAndAttach(
 	if err != nil {
 		return nil, nil, nil, false, 0, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if mc != nil {
+			mc.Stop()
+		}
+		if fc != nil {
+			_ = fc.Close()
+		}
+		return nil, nil, nil, false, 0, ctxErr
+	}
 	lnk := &clientLink{fc: fc, media: mc, readDone: make(chan struct{})}
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
+	lnk.gen = gen
 	tracks := c.tracks
 	tracksRev := c.tracksRev
 	c.mu.Unlock()
@@ -477,11 +525,12 @@ func (c *Client) dialAndAttach(
 			ActiveTracks:    tracks,
 		}
 	} else {
+		curEpoch, curVer := c.store.Cursor()
 		att = &signalv2pb.Attach{
 			Mode: &signalv2pb.Attach_Resume{Resume: &signalv2pb.Resume{
 				Token:        resumeTok,
-				Epoch:        c.store.Epoch(),
-				StateVersion: c.store.Version(),
+				Epoch:        curEpoch,
+				StateVersion: curVer,
 			}},
 			Generation:      gen,
 			IncludeMetadata: c.cfg.IncludeMetadata,
@@ -550,6 +599,7 @@ func (c *Client) attachWithRetry(
 	resumeTok []byte,
 	needFresh bool,
 	immediateFirst bool,
+	allowUnauthFresh bool,
 	ownerAttempt uint64,
 ) error {
 	c.mu.Lock()
@@ -597,8 +647,10 @@ func (c *Client) attachWithRetry(
 			return ctx.Err()
 		}
 		target := primaryTarget
+		targetAllowsUnauth := allowUnauthFresh
 		if hasAlt && useEntry {
 			target = entryURL
+			targetAllowsUnauth = true
 		}
 		aCtx, aCancel := context.WithTimeout(ctx, attachAttemptTimeout)
 		if !needFresh {
@@ -617,12 +669,27 @@ func (c *Client) attachWithRetry(
 				aCancel()
 				return closeErr{code: code}
 			case CloseRefreshToken:
+				if code == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !targetAllowsUnauth {
+					aCancel()
+					return closeErr{code: code}
+				}
 				needFresh = true
 			default:
 				aCancel()
 				recordFailure()
 				continue
 			}
+		}
+		if !targetAllowsUnauth && needFresh {
+			// Skip sending a fresh JWT to an unauthorized cross-host migration target;
+			// allow fallback to the configured entry URL if available.
+			aCancel()
+			lastErr = ErrUnauthorized
+			if hasAlt && !useEntry {
+				useEntry = true
+				continue
+			}
+			return ErrUnauthorized
 		}
 		c.mu.Lock()
 		if c.state == StateReconnecting {
@@ -661,13 +728,17 @@ func (c *Client) attachWithRetry(
 	return ErrUnavailable
 }
 
-func (c *Client) reconnect(initialCode signalv2pb.CloseCode) {
+func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCode) {
 	c.mu.Lock()
 	if c.state == StateClosed || c.state == StateReconnecting {
 		c.mu.Unlock()
 		return
 	}
-	// When the dying source SFU drops on a non-terminal error during an active
+	if failedLnk != nil && c.lnk != failedLnk {
+		c.mu.Unlock()
+		return
+	}
+	// When the dying source SFU drops on a non-terminal error (or REPLACED) during an active
 	// handover, keep runMigrate running so the healthy target can finish attaching.
 	if c.state == StateHandover && !c.sourceDead && c.migCancel != nil {
 		old := c.lnk
@@ -705,8 +776,8 @@ func (c *Client) reconnect(initialCode signalv2pb.CloseCode) {
 	}
 
 	needFresh := ActionForCloseCode(initialCode) == CloseRefreshToken || len(resumeTok) == 0
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh, stable, ownerAttempt)
-	if err == nil || c.ctx.Err() != nil || errors.Is(err, ErrClosed) {
+	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh, stable, true, ownerAttempt)
+	if err == nil || c.isClosedOrLostOwnership(ownerAttempt) || c.ctx.Err() != nil {
 		return
 	}
 	code, _ := closeCodeAndAction(err)

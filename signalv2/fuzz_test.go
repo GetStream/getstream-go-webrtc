@@ -23,8 +23,14 @@ func FuzzWireAndActivity(f *testing.F) {
 		_, _ = UnmarshalEvent(data)
 
 		packed := PackParticipantState(pid, q, speaking, level)
+		if pid > maxParticipantID {
+			if packed != 0 {
+				t.Fatalf("expected out-of-range pid %d rejected with 0, got %#x", pid, packed)
+			}
+			return
+		}
 		gotPID, gotQ, gotSpk, gotLvl := UnpackParticipantState(packed)
-		if gotPID != (pid&maxParticipantID) || gotQ != (q&0x03) || gotSpk != speaking || gotLvl != (level&0x1f) {
+		if gotPID != pid || gotQ != (q&0x03) || gotSpk != speaking || gotLvl != (level&0x1f) {
 			t.Fatalf("activity round-trip mismatch: got (%d,%d,%v,%d)", gotPID, gotQ, gotSpk, gotLvl)
 		}
 	})

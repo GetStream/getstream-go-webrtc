@@ -338,3 +338,26 @@ func BenchmarkDispatchRTP(b *testing.B) {
 		c.handleRTP(pkt)
 	}
 }
+
+func TestInvalidFlowAndEnqueueAfterRemoteClose(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	// Flow > quicvarint.Max must not panic in AppendFlowDatagram or FlowDatagramSender.
+	const badFlow = ^uint64(0)
+	dst := []byte{0xaa}
+	require.Equal(t, dst, AppendFlowDatagram(dst, badFlow, []byte{0x01}))
+	badSender := NewFlowDatagramSender(cliQC, badFlow)
+	require.ErrorIs(t, badSender.SendDatagram([]byte{0x01}), ErrInvalidFlow)
+
+	// After remote QUIC close, SendRTP must return false instead of stranding packets.
+	_ = srvQC.CloseWithError(0, "remote closed")
+	require.Eventually(t, func() bool {
+		return cliQC.Context().Err() != nil
+	}, 2*time.Second, 5*time.Millisecond)
+	pkt := make([]byte, 12+16)
+	pkt[0] = 0x80
+	pkt[1] = DefaultPayloadType
+	require.False(t, cliConn.SendRTP(pkt))
+}

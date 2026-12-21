@@ -119,13 +119,17 @@ func ActionForCloseCode(code signalv2pb.CloseCode) CloseAction {
 
 // PackParticipantState packs one active participant into the compact uint32 format
 // defined by signalv2.proto LiveState.participant_states.
+// Returns 0 if participantID exceeds the 24-bit protocol limit (0xFFFFFF).
 func PackParticipantState(participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) uint32 {
+	if participantID > maxParticipantID {
+		return 0
+	}
 	q := uint32(connQuality & 0x03)
 	s := uint32(0)
 	if isSpeaking {
 		s = 1
 	}
-	return ((participantID & maxParticipantID) << 8) | (q << 6) | (s << 5) | uint32(audioLevel&0x1f)
+	return (participantID << 8) | (q << 6) | (s << 5) | uint32(audioLevel&0x1f)
 }
 
 // UnpackParticipantState decodes one packed LiveState.participant_states value.
@@ -689,14 +693,26 @@ func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
+	var dlMu sync.Mutex
+	upgradeDone := false
 	stop := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Unix(1, 0))
+		dlMu.Lock()
+		if !upgradeDone {
+			_ = conn.SetDeadline(time.Unix(1, 0))
+		}
+		dlMu.Unlock()
 	})
 	bw := &boundedHandshakeConn{Conn: conn, remaining: maxWSHandshakeBytes}
 	d := ws.Dialer{}
 	br, _, err := d.Upgrade(bw, u)
 	bw.liftLimit()
 	stop()
+	dlMu.Lock()
+	upgradeDone = true
+	if err == nil {
+		_ = conn.SetDeadline(time.Time{})
+	}
+	dlMu.Unlock()
 	if err != nil {
 		if br != nil {
 			ws.PutReader(br)
@@ -707,7 +723,6 @@ func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn
 		}
 		return nil, err
 	}
-	_ = conn.SetDeadline(time.Time{})
 
 	var r *bufio.Reader
 	if br != nil {

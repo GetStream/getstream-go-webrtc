@@ -36,6 +36,7 @@ var (
 	ErrTooLong      = errors.New("quicmedia: frame exceeds limit")
 	ErrTruncated    = errors.New("quicmedia: truncated")
 	ErrInvalidStats = errors.New("quicmedia: invalid stats frame")
+	ErrInvalidFlow  = errors.New("quicmedia: flow ID exceeds varint max")
 )
 
 // IsRTCP implements RFC 5761 RTP/RTCP demultiplexing.
@@ -156,7 +157,11 @@ func REDPrimaryPayload(b []byte) []byte {
 }
 
 // AppendFlowDatagram builds `varint flow_id | packet`.
+// Returns dst unchanged if flow exceeds quicvarint.Max.
 func AppendFlowDatagram(dst []byte, flow uint64, pkt []byte) []byte {
+	if flow > quicvarint.Max {
+		return dst
+	}
 	return append(quicvarint.Append(dst, flow), pkt...)
 }
 
