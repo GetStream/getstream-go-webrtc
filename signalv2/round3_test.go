@@ -20,7 +20,6 @@ func TestRound3CrossHostJWTBypassBlockedAfterSourceDrop(t *testing.T) {
 	cEntry, sEntry := newPipePair()
 	var bDials atomic.Int32
 	var tokCalls atomic.Int32
-	var entrySawJoin atomic.Bool
 	cli := NewClient(ClientConfig{
 		URL: "wss://entry.example/signal/v2",
 		Tokens: funcToken(func(context.Context) ([]byte, error) {
@@ -80,7 +79,6 @@ func TestRound3CrossHostJWTBypassBlockedAfterSourceDrop(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	require.Equal(t, int32(1), tokCalls.Load(), "cross-host evil-b must not obtain a fresh JWT")
 	_ = sEntry
-	_ = entrySawJoin
 }
 
 func TestRound3SameSessionSourceReplacedPreservesHandover(t *testing.T) {
