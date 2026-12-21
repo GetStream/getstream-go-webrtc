@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -120,54 +122,130 @@ type DefaultConnector struct {
 	WSPath string // default "/qcs1"
 }
 
-// Connect attempts QUIC, then TLS/TCP, then WSS fallback against target (host:port or URL).
-func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
-	hostPort := target
-	wsURL := ""
-	if strings.Contains(target, "://") {
-		u, err := url.Parse(target)
-		if err != nil {
-			return nil, nil, err
-		}
-		hostPort = u.Host
-		if u.Scheme == "wss" || u.Scheme == "ws" {
-			wsURL = target
-		}
+func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL string, wsOnly bool, err error) {
+	if target == "" {
+		return "", "", "", false, fmt.Errorf("%w: empty target", ErrInvalid)
 	}
-	path := d.WSPath
+	if strings.Contains(target, "://") {
+		u, parseErr := url.Parse(target)
+		if parseErr != nil || u.Host == "" {
+			return "", "", "", false, fmt.Errorf("%w: invalid target URL %q", ErrInvalid, target)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "ws" && scheme != "wss" {
+			return "", "", "", false, fmt.Errorf("%w: unsupported scheme %q", ErrInvalid, u.Scheme)
+		}
+		host = u.Hostname()
+		if host == "" {
+			return "", "", "", false, fmt.Errorf("%w: missing host in %q", ErrInvalid, target)
+		}
+		port := u.Port()
+		if port == "" {
+			if scheme == "ws" {
+				port = "80"
+			} else {
+				port = "443"
+			}
+		}
+		return net.JoinHostPort(host, port), host, target, scheme == "ws", nil
+	}
+	if strings.ContainsAny(target, " \t\r\n/?#\\") {
+		return "", "", "", false, fmt.Errorf("%w: invalid target host:port %q", ErrInvalid, target)
+	}
+	h, p, splitErr := net.SplitHostPort(target)
+	if splitErr != nil || h == "" || p == "" {
+		return "", "", "", false, fmt.Errorf("%w: invalid target host:port %q", ErrInvalid, target)
+	}
+	hostPort = net.JoinHostPort(h, p)
+	path := defaultWSPath
 	if path == "" {
 		path = "/qcs1"
+	} else if !strings.HasPrefix(path, "/") {
+		path = "/" + path
 	}
-	if wsURL == "" {
-		wsURL = "wss://" + hostPort + path
+	return hostPort, h, "wss://" + hostPort + path, false, nil
+}
+
+func isValidMigrateURL(cfgURL, migURL string) bool {
+	if migURL == "" || !strings.Contains(migURL, "://") {
+		return true
+	}
+	u, err := url.Parse(migURL)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss":
+		return true
+	case "ws":
+		return strings.HasPrefix(strings.ToLower(cfgURL), "ws://")
+	default:
+		return false
+	}
+}
+
+// Connect attempts QUIC, then TLS/TCP, then WSS fallback against target (host:port or ws/wss URL).
+func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	hostPort, host, wsURL, wsOnly, err := parseConnectorTarget(target, d.WSPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	tlsCfg := CloneTLS(d.TLS)
+	if tlsCfg.ServerName == "" && host != "" {
+		tlsCfg.ServerName = host
 	}
 
 	attemptTimeout := 2 * time.Second
+	wsTimeout := 5 * time.Second
 	if dl, ok := ctx.Deadline(); ok {
 		if rem := time.Until(dl) / 3; rem > 0 && rem < attemptTimeout {
 			attemptTimeout = rem
 		}
+		wsTimeout = 0
+	}
+
+	dialWS := func() (FrameConn, *quicmedia.Conn, error) {
+		wCtx := ctx
+		var cancel context.CancelFunc
+		if wsTimeout > 0 {
+			wCtx, cancel = context.WithTimeout(ctx, wsTimeout)
+			defer cancel()
+		}
+		cc, wErr := DialWS(wCtx, wsURL, tlsCfg)
+		if wErr != nil {
+			return nil, nil, wErr
+		}
+		return cc.FrameConn(), nil, nil
+	}
+
+	if wsOnly {
+		return dialWS()
 	}
 
 	qCtx, qCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, qc, err := DialQUIC(qCtx, hostPort, d.TLS)
+	cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
 	qCancel()
 	if err == nil {
 		return cc.FrameConn(), qcMediaConn(qc), nil
 	}
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
 
 	tCtx, tCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, err = DialTCP(tCtx, hostPort, d.TLS)
+	cc, err = DialTCP(tCtx, hostPort, tlsCfg)
 	tCancel()
 	if err == nil {
 		return cc.FrameConn(), nil, nil
 	}
-
-	cc, err = DialWS(ctx, wsURL, d.TLS)
-	if err != nil {
-		return nil, nil, err
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
 	}
-	return cc.FrameConn(), nil, nil
+
+	return dialWS()
 }
 
 func qcMediaConn(qc *quic.Conn) *quicmedia.Conn {
@@ -378,18 +456,31 @@ func (c *Client) Join(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 
+	joinCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+
 	if c.cfg.Tokens == nil {
 		c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
 		return ErrUnauthorized
 	}
-	tok, err := c.cfg.Tokens.Token(ctx)
+	tok, err := c.cfg.Tokens.Token(joinCtx)
 	if err != nil {
+		if c.State() == StateClosed {
+			return ErrClosed
+		}
 		c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED)
 		return err
 	}
 
-	lnk, att, err := c.dialAndJoin(ctx, c.cfg.URL, tok)
+	lnk, att, err := c.dialAndJoin(joinCtx, c.cfg.URL, tok)
 	if err != nil {
+		if c.State() == StateClosed {
+			return ErrClosed
+		}
 		code := qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE
 		var ce closeErr
 		if errors.As(err, &ce) {
@@ -398,7 +489,9 @@ func (c *Client) Join(ctx context.Context) error {
 		c.finishClose(code)
 		return err
 	}
-	c.installLink(lnk, att)
+	if _, ok := c.installLink(lnk, att); !ok {
+		return ErrClosed
+	}
 	return nil
 }
 
@@ -501,8 +594,13 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *qc
 	}
 }
 
-func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) *clientLink {
+func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) (*clientLink, bool) {
 	c.mu.Lock()
+	if c.state == StateClosed {
+		c.mu.Unlock()
+		lnk.closeAll()
+		return nil, false
+	}
 	old := c.lnk
 	c.lnk = lnk
 	c.resume = append([]byte(nil), att.Resume...)
@@ -512,6 +610,7 @@ func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) *clientLink 
 		lnk.media.SetSink(clientMediaBridge{c: c}, gen)
 	}
 	c.transitionLocked(StateAttached)
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	c.listener.OnAttached(AttachedInfo{
@@ -527,44 +626,45 @@ func (c *Client) installLink(lnk *clientLink, att *qcs1pb.Attached) *clientLink 
 	if att.Directives != nil {
 		c.listener.OnDirectives(att.Directives)
 	}
-	c.wg.Add(1)
 	go c.readLoop(lnk)
-	return old
+	return old, true
 }
 
 // Publish declaratively replaces the client's desired uplink track set.
 func (c *Client) Publish(ctx context.Context, tracks []*qcs1pb.Track) error {
+	cp := append([]*qcs1pb.Track(nil), tracks...)
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
 		return ErrClosed
 	}
-	c.tracks = append([]*qcs1pb.Track(nil), tracks...)
+	c.tracks = cp
 	lnk := c.lnk
 	c.mu.Unlock()
 	if lnk == nil {
 		return nil
 	}
 	return c.sendReq(ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Publish{
-		Publish: &qcs1pb.Publish{Tracks: tracks},
+		Publish: &qcs1pb.Publish{Tracks: cp},
 	}})
 }
 
 // Subscribe declaratively replaces the desired video/screenshare subscription set.
 func (c *Client) Subscribe(ctx context.Context, subs []*qcs1pb.TrackSubscription) error {
+	cp := append([]*qcs1pb.TrackSubscription(nil), subs...)
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
 		return ErrClosed
 	}
-	c.subs = append([]*qcs1pb.TrackSubscription(nil), subs...)
+	c.subs = cp
 	lnk := c.lnk
 	c.mu.Unlock()
 	if lnk == nil {
 		return nil
 	}
 	return c.sendReq(ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Subscribe{
-		Subscribe: &qcs1pb.Subscribe{Subscriptions: subs},
+		Subscribe: &qcs1pb.Subscribe{Subscriptions: cp},
 	}})
 }
 
@@ -655,10 +755,17 @@ func (c *Client) resendSubscribe(lnk *clientLink) {
 }
 
 // handleMigrate performs make-before-break handover while keeping oldLnk live.
-// Returns true if handover succeeded and this reader loop should exit.
+// Returns true if this reader loop should exit (handover succeeded, link superseded, or client closed).
 func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
+	if !isValidMigrateURL(c.cfg.URL, mig.Url) {
+		return false
+	}
 	c.mu.Lock()
-	if c.lnk != oldLnk || !c.transitionLocked(StateHandover) {
+	if c.lnk != oldLnk || c.state == StateClosed {
+		c.mu.Unlock()
+		return true
+	}
+	if !c.transitionLocked(StateHandover) {
 		c.mu.Unlock()
 		return false
 	}
@@ -684,12 +791,17 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
 		c.mu.Lock()
 		if c.lnk == oldLnk && c.state == StateHandover {
 			c.transitionLocked(StateAttached)
+			c.mu.Unlock()
+			return false
 		}
 		c.mu.Unlock()
-		return false
+		return true
 	}
 
-	retired := c.installLink(newLnk, att)
+	retired, ok := c.installLink(newLnk, att)
+	if !ok {
+		return true
+	}
 	c.resendSubscribe(newLnk)
 	if retired != nil {
 		closeCtx, cCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -754,7 +866,9 @@ func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
 			}
 			newLnk, att, err := c.dialAndJoin(c.ctx, c.cfg.URL, tok)
 			if err == nil {
-				c.installLink(newLnk, att)
+				if _, ok := c.installLink(newLnk, att); !ok {
+					return
+				}
 				c.resendSubscribe(newLnk)
 				return
 			}
@@ -767,7 +881,9 @@ func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
 		}
 		newLnk, att, err := c.dialAndResume(c.ctx, c.cfg.URL, resumeTok)
 		if err == nil {
-			c.installLink(newLnk, att)
+			if _, ok := c.installLink(newLnk, att); !ok {
+				return
+			}
 			c.resendSubscribe(newLnk)
 			return
 		}
@@ -781,6 +897,9 @@ func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
 				needFresh = true
 			}
 		}
+	}
+	if c.ctx.Err() != nil {
+		return
 	}
 	c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
 }

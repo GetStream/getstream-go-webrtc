@@ -4,7 +4,29 @@ import (
 	"sync"
 
 	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	"google.golang.org/protobuf/proto"
 )
+
+const (
+	maxPendingChunks       = 256
+	maxTrackedParticipants = 10000
+)
+
+func cloneParticipantView(p ParticipantView) ParticipantView {
+	if p.Tracks != nil {
+		tracks := make([]*qcs1pb.Track, len(p.Tracks))
+		for i, tr := range p.Tracks {
+			if tr != nil {
+				tracks[i] = proto.Clone(tr).(*qcs1pb.Track)
+			}
+		}
+		p.Tracks = tracks
+	}
+	if p.Meta != nil {
+		p.Meta = proto.Clone(p.Meta).(*qcs1pb.ParticipantMeta)
+	}
+	return p
+}
 
 // ParticipantView is an immutable materialized participant entry in CallSnapshot.
 type ParticipantView struct {
@@ -72,7 +94,10 @@ func (s *CallStateStore) Participant(id uint32) (ParticipantView, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p, ok := s.byID[id]
-	return p, ok
+	if !ok {
+		return ParticipantView{}, false
+	}
+	return cloneParticipantView(p), true
 }
 
 // ParticipantBySession looks up a participant by SFU sessionID.
@@ -81,7 +106,7 @@ func (s *CallStateStore) ParticipantBySession(sessionID string) (ParticipantView
 	defer s.mu.RUnlock()
 	for _, p := range s.byID {
 		if p.SessionID == sessionID {
-			return p, true
+			return cloneParticipantView(p), true
 		}
 	}
 	return ParticipantView{}, false
@@ -93,7 +118,7 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 	defer s.mu.RUnlock()
 	parts := make([]ParticipantView, 0, len(s.byID))
 	for _, p := range s.byID {
-		parts = append(parts, p)
+		parts = append(parts, cloneParticipantView(p))
 	}
 	var pins []uint32
 	if len(s.pins) > 0 {
@@ -121,6 +146,7 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 	defer s.mu.Unlock()
 
 	if cs.ChunkIndex == 0 {
+		clear(s.pendChunks)
 		s.hasPending = true
 		s.pendEpoch = cs.StateEpoch
 		s.pendVer = cs.StateVer
@@ -132,7 +158,8 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 			cs.StateEpoch != s.pendEpoch ||
 			cs.StateVer != s.pendVer ||
 			cs.IsSnapshot != s.pendSnap ||
-			cs.ChunkIndex != s.pendNextIdx {
+			cs.ChunkIndex != s.pendNextIdx ||
+			len(s.pendChunks) >= maxPendingChunks {
 			s.clearPendingLocked()
 			return false, false
 		}
@@ -158,6 +185,7 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 		s.truncated = false
 	} else if epochChanged || (cs.StateVer != 0 && cs.StateVer <= s.ver) {
 		// Stale delta or delta from a new epoch without snapshot: ignore.
+		clear(chunks)
 		s.pendChunks = chunks[:0]
 		return false, epochChanged
 	}
@@ -187,6 +215,10 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 				continue
 			}
 			cur, exists := s.byID[p.ParticipantId]
+			if !exists && len(s.byID) >= maxTrackedParticipants {
+				s.truncated = true
+				continue
+			}
 			if p.UserId != "" || !exists {
 				cur = ParticipantView{
 					ParticipantID: p.ParticipantId,
@@ -198,14 +230,21 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 				cur.Backstage = p.Backstage
 			}
 			if p.Tracks != nil {
-				cur.Tracks = p.Tracks.Tracks
+				tracks := make([]*qcs1pb.Track, len(p.Tracks.Tracks))
+				for i, tr := range p.Tracks.Tracks {
+					if tr != nil {
+						tracks[i] = proto.Clone(tr).(*qcs1pb.Track)
+					}
+				}
+				cur.Tracks = tracks
 			}
 			if p.Meta != nil {
-				cur.Meta = p.Meta
+				cur.Meta = proto.Clone(p.Meta).(*qcs1pb.ParticipantMeta)
 			}
 			s.byID[p.ParticipantId] = cur
 		}
 	}
+	clear(chunks)
 	s.pendChunks = chunks[:0]
 	return true, epochChanged
 }
@@ -213,5 +252,6 @@ func (s *CallStateStore) Apply(cs *qcs1pb.CallState) (committed bool, epochChang
 func (s *CallStateStore) clearPendingLocked() {
 	s.hasPending = false
 	s.pendNextIdx = 0
+	clear(s.pendChunks)
 	s.pendChunks = s.pendChunks[:0]
 }

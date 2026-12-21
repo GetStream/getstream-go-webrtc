@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"io"
 	"math/big"
 	"net"
 	"sync"
@@ -341,4 +342,376 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	qcc, _, err := DialQUIC(ctx, qln.Addr().String(), cliTLS)
 	require.NoError(t, err)
 	_ = qcc.Close()
+}
+
+func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
+	s := NewCallStateStore()
+
+	// Exceeding maxPendingChunks discards the pending buffer cleanly.
+	for i := uint32(0); i < maxPendingChunks; i++ {
+		committed, _ := s.Apply(&qcs1pb.CallState{
+			StateEpoch: 1, StateVer: 1, IsSnapshot: true,
+			ChunkIndex: i, MoreChunks: true,
+		})
+		require.False(t, committed)
+	}
+	committed, _ := s.Apply(&qcs1pb.CallState{
+		StateEpoch: 1, StateVer: 1, IsSnapshot: true,
+		ChunkIndex: maxPendingChunks, MoreChunks: false,
+	})
+	require.False(t, committed)
+	require.Equal(t, uint32(0), s.Ver())
+
+	// Next chunk-0 snapshot commits normally after discard.
+	inMeta := &qcs1pb.ParticipantMeta{Name: "alice", Roles: []string{"user"}}
+	inTrack := &qcs1pb.Track{TrackId: 1, Muted: false}
+	committed, _ = s.Apply(&qcs1pb.CallState{
+		StateEpoch: 1, StateVer: 2, IsSnapshot: true,
+		Participants: []*qcs1pb.Participant{{
+			ParticipantId: 1,
+			UserId:        "u1",
+			SessionId:     "s1",
+			Tracks:        &qcs1pb.TrackList{Tracks: []*qcs1pb.Track{inTrack}},
+			Meta:          inMeta,
+		}},
+	})
+	require.True(t, committed)
+
+	// Mutating input protobufs after Apply does not affect stored state.
+	inMeta.Name = "mutated-input"
+	inTrack.Muted = true
+	p, ok := s.Participant(1)
+	require.True(t, ok)
+	require.Equal(t, "alice", p.Meta.Name)
+	require.False(t, p.Tracks[0].Muted)
+
+	// Mutating views returned by Participant, ParticipantBySession, and Snapshot does not affect stored state.
+	p.Meta.Name = "mutated-read"
+	p.Tracks[0].Muted = true
+	p2, ok := s.ParticipantBySession("s1")
+	require.True(t, ok)
+	require.Equal(t, "alice", p2.Meta.Name)
+	require.False(t, p2.Tracks[0].Muted)
+	p2.Meta.Name = "mutated-session"
+	snap := s.Snapshot()
+	require.Len(t, snap.Participants, 1)
+	require.Equal(t, "alice", snap.Participants[0].Meta.Name)
+
+	// Exceeding maxTrackedParticipants marks truncated and stops adding new entries,
+	// while still updating existing participants.
+	const batch = 250
+	for base := uint32(1); base <= maxTrackedParticipants+10; base += batch {
+		var ps []*qcs1pb.Participant
+		for i := range uint32(batch) {
+			id := base + i
+			if id > maxTrackedParticipants+10 {
+				break
+			}
+			ps = append(ps, &qcs1pb.Participant{ParticipantId: id, UserId: "u"})
+		}
+		committed, _ = s.Apply(&qcs1pb.CallState{
+			StateEpoch:   1,
+			StateVer:     3 + base,
+			Participants: ps,
+		})
+		require.True(t, committed)
+	}
+	snap = s.Snapshot()
+	require.True(t, snap.Truncated)
+	require.Len(t, snap.Participants, maxTrackedParticipants)
+	_, exists := s.Participant(maxTrackedParticipants + 1)
+	require.False(t, exists)
+	committed, _ = s.Apply(&qcs1pb.CallState{
+		StateEpoch:   1,
+		StateVer:     maxTrackedParticipants + 100,
+		Participants: []*qcs1pb.Participant{{ParticipantId: 1, Backstage: true}},
+	})
+	require.True(t, committed)
+	updated, ok := s.Participant(1)
+	require.True(t, ok)
+	require.True(t, updated.Backstage)
+}
+
+func TestDefaultConnectorTargetValidation(t *testing.T) {
+	invalid := []string{
+		"",
+		"http://example.com:8080/qcs1",
+		"https://example.com/qcs1",
+		"file:///etc/passwd",
+		"ftp://example.com:21",
+		"javascript://alert(1)",
+		"wss:///nohost",
+		"ws://:8080/qcs1",
+		"example.com",
+		":443",
+		"::1:443",
+		"example.com:443/path",
+		"example.com:443?q=1",
+		"example.com:443 bad",
+	}
+	for _, tc := range invalid {
+		_, _, _, _, err := parseConnectorTarget(tc, "/qcs1")
+		require.Error(t, err, "expected error for %q", tc)
+	}
+
+	hp, host, wsURL, wsOnly, err := parseConnectorTarget("[::1]:8443", "custom")
+	require.NoError(t, err)
+	require.Equal(t, "[::1]:8443", hp)
+	require.Equal(t, "::1", host)
+	require.Equal(t, "wss://[::1]:8443/custom", wsURL)
+	require.False(t, wsOnly)
+
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://[::1]:8443/qcs1", "/ignored")
+	require.NoError(t, err)
+	require.Equal(t, "[::1]:8443", hp)
+	require.Equal(t, "::1", host)
+	require.Equal(t, "wss://[::1]:8443/qcs1", wsURL)
+	require.False(t, wsOnly)
+
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://sfu.example.com/qcs1", "/qcs1")
+	require.NoError(t, err)
+	require.Equal(t, "sfu.example.com:443", hp)
+	require.Equal(t, "sfu.example.com", host)
+	require.Equal(t, "wss://sfu.example.com/qcs1", wsURL)
+	require.False(t, wsOnly)
+
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("ws://[::1]/qcs1", "/qcs1")
+	require.NoError(t, err)
+	require.Equal(t, "[::1]:80", hp)
+	require.Equal(t, "::1", host)
+	require.Equal(t, "ws://[::1]/qcs1", wsURL)
+	require.True(t, wsOnly)
+
+	// Migrate URL validation prevents non-ws/wss schemes and TLS downgrade.
+	require.True(t, isValidMigrateURL("wss://a:443", ""))
+	require.True(t, isValidMigrateURL("wss://a:443", "sfu-b"))
+	require.True(t, isValidMigrateURL("wss://a:443", "wss://[::1]:443/qcs1"))
+	require.True(t, isValidMigrateURL("ws://a:8080/qcs1", "ws://b:8080/qcs1"))
+	require.False(t, isValidMigrateURL("wss://a:443", "ws://b:8080/qcs1"))
+	require.False(t, isValidMigrateURL("a:443", "ws://b:8080/qcs1"))
+	require.False(t, isValidMigrateURL("wss://a:443", "http://b:8080/qcs1"))
+	require.False(t, isValidMigrateURL("wss://a:443", "file:///etc/passwd"))
+}
+
+func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
+	// 1. Leave mid-Join cancels the dial context and never fires OnAttached.
+	t.Run("LeaveMidJoin", func(t *testing.T) {
+		lis := &recListener{}
+		dialStarted := make(chan struct{})
+		cli := NewClient(ClientConfig{
+			URL:      "sfu-a",
+			Tokens:   staticToken("jwt"),
+			Listener: lis,
+			Connector: funcConnector(func(ctx context.Context, _ string) (FrameConn, *quicmedia.Conn, error) {
+				close(dialStarted)
+				<-ctx.Done()
+				return nil, nil, ctx.Err()
+			}),
+		})
+		joinErr := make(chan error, 1)
+		go func() { joinErr <- cli.Join(context.Background()) }()
+		<-dialStarted
+		require.NoError(t, cli.Leave(context.Background(), nil))
+		require.ErrorIs(t, <-joinErr, ErrClosed)
+		lis.mu.Lock()
+		require.Empty(t, lis.attached)
+		require.True(t, lis.closed)
+		require.Equal(t, qcs1pb.CloseCode_CLOSE_CODE_LEAVE, lis.closedCode)
+		lis.mu.Unlock()
+	})
+
+	// 2. Leave mid-Migrate cancels handover, closes late link, never fires OnAttached after OnClosed.
+	t.Run("LeaveMidMigrate", func(t *testing.T) {
+		lis := &recListener{}
+		srvACh := make(chan *pipeFrameConn, 1)
+		migStarted := make(chan struct{})
+		releaseMig := make(chan struct{})
+		var lateCli *pipeFrameConn
+
+		cli := NewClient(ClientConfig{
+			URL:      "sfu-a",
+			Tokens:   staticToken("jwt"),
+			Listener: lis,
+			Connector: funcConnector(func(_ context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
+				c, s := newPipePair()
+				if target == "sfu-a" {
+					srvACh <- s
+					return c, nil, nil
+				}
+				lateCli = c
+				close(migStarted)
+				<-releaseMig
+				if b, err := MarshalFrame(&qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
+					SessionId: "sess-late", SelfParticipantId: 1, StateEpoch: 2, StateVer: 1,
+				}}}); err == nil {
+					_ = s.WriteFrame(context.Background(), b)
+				}
+				return c, nil, nil
+			}),
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		joinErr := make(chan error, 1)
+		go func() { joinErr <- cli.Join(ctx) }()
+		srvA := <-srvACh
+		_ = readReq(t, srvA)
+		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
+			SessionId: "sess-1", Resume: []byte("r1"), SelfParticipantId: 1, StateEpoch: 1, StateVer: 1,
+		}}})
+		require.NoError(t, <-joinErr)
+
+		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Migrate{Migrate: &qcs1pb.Migrate{
+			Url: "sfu-b", Resume: []byte("r2"), DeadlineMs: 2000,
+		}}})
+		<-migStarted
+
+		leaveDone := make(chan error, 1)
+		go func() { leaveDone <- cli.Leave(ctx, nil) }()
+		require.Eventually(t, func() bool { return cli.State() == StateClosed }, time.Second, 5*time.Millisecond)
+		close(releaseMig)
+		require.NoError(t, <-leaveDone)
+		require.NotNil(t, lateCli)
+		select {
+		case <-lateCli.off:
+		default:
+			t.Fatal("late migrate link was not closed")
+		}
+		lis.mu.Lock()
+		require.Len(t, lis.attached, 1)
+		lis.mu.Unlock()
+	})
+
+	// 3. Leave mid-Reconnect closes late link and never fires OnAttached after OnClosed.
+	t.Run("LeaveMidReconnect", func(t *testing.T) {
+		lis := &recListener{}
+		srvACh := make(chan *pipeFrameConn, 1)
+		var mu sync.Mutex
+		attempt := 0
+		recStarted := make(chan struct{})
+		releaseRec := make(chan struct{})
+		var lateCli *pipeFrameConn
+
+		cli := NewClient(ClientConfig{
+			URL:              "sfu-a",
+			Tokens:           staticToken("jwt"),
+			Listener:         lis,
+			ReconnectBackoff: 5 * time.Millisecond,
+			MaxBackoff:       10 * time.Millisecond,
+			Connector: funcConnector(func(_ context.Context, _ string) (FrameConn, *quicmedia.Conn, error) {
+				mu.Lock()
+				attempt++
+				cur := attempt
+				mu.Unlock()
+				c, s := newPipePair()
+				if cur == 1 {
+					srvACh <- s
+					return c, nil, nil
+				}
+				lateCli = c
+				close(recStarted)
+				<-releaseRec
+				if b, err := MarshalFrame(&qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
+					SessionId: "sess-late-rec", SelfParticipantId: 1, StateEpoch: 2, StateVer: 1,
+				}}}); err == nil {
+					_ = s.WriteFrame(context.Background(), b)
+				}
+				return c, nil, nil
+			}),
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		joinErr := make(chan error, 1)
+		go func() { joinErr <- cli.Join(ctx) }()
+		srvA := <-srvACh
+		_ = readReq(t, srvA)
+		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Attached{Attached: &qcs1pb.Attached{
+			SessionId: "sess-1", Resume: []byte("r1"), SelfParticipantId: 1, StateEpoch: 1, StateVer: 1,
+		}}})
+		require.NoError(t, <-joinErr)
+
+		// Trigger reconnect via DRAIN close code.
+		sendEv(t, srvA, &qcs1pb.SfuEvent{Payload: &qcs1pb.SfuEvent_Close{Close: &qcs1pb.Close{
+			Code: qcs1pb.CloseCode_CLOSE_CODE_DRAIN,
+		}}})
+		<-recStarted
+
+		leaveDone := make(chan error, 1)
+		go func() { leaveDone <- cli.Leave(ctx, nil) }()
+		require.Eventually(t, func() bool { return cli.State() == StateClosed }, time.Second, 5*time.Millisecond)
+		close(releaseRec)
+		require.NoError(t, <-leaveDone)
+		require.NotNil(t, lateCli)
+		select {
+		case <-lateCli.off:
+		default:
+			t.Fatal("late reconnect link was not closed")
+		}
+		lis.mu.Lock()
+		require.Len(t, lis.attached, 1)
+		lis.mu.Unlock()
+	})
+}
+
+func TestGobwasWSControlFrameCapAndReadDeadlineReset(t *testing.T) {
+	// Consecutive ping flood hits maxConsecutiveControlFrames.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = ws.Upgrade(conn)
+		go func() { _, _ = io.Copy(io.Discard, conn) }()
+		for range maxConsecutiveControlFrames + 2 {
+			if wErr := wsutil.WriteServerMessage(conn, ws.OpPing, []byte("p")); wErr != nil {
+				return
+			}
+		}
+		<-time.After(time.Second)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cc, err := DialWS(ctx, "ws://"+ln.Addr().String(), nil)
+	require.NoError(t, err)
+	defer cc.Close()
+	_, err = cc.FrameConn().ReadFrame(ctx)
+	require.ErrorContains(t, err, "control frames")
+
+	// WithReadDeadline clears poisoned deadline after timeout so a subsequent read succeeds.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	tCtx, tCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer tCancel()
+	_, err = WithReadDeadline(tCtx, c1.SetReadDeadline, func() { _ = c1.SetReadDeadline(time.Time{}) }, func() ([]byte, error) {
+		buf := make([]byte, 4)
+		_, rErr := c1.Read(buf)
+		return buf, rErr
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	go func() { _, _ = c2.Write([]byte("ping")) }()
+	got, err := WithReadDeadline(context.Background(), c1.SetReadDeadline, func() { _ = c1.SetReadDeadline(time.Time{}) }, func() ([]byte, error) {
+		buf := make([]byte, 4)
+		_, rErr := c1.Read(buf)
+		return buf, rErr
+	})
+	require.NoError(t, err)
+	require.Equal(t, []byte("ping"), got)
+}
+
+type discardWriter struct{}
+
+func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func BenchmarkWriteVarintFrame(b *testing.B) {
+	payload := make([]byte, 200)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := WriteVarintFrame(discardWriter{}, payload); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

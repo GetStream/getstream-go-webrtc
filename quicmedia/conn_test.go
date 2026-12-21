@@ -178,4 +178,38 @@ func TestConnMultiplexesAllFlowsAndRateLimitsStats(t *testing.T) {
 	// Closing quicmedia.Conn leaves underlying QUIC connection alive.
 	srvConn.Close()
 	require.NoError(t, srvQC.Context().Err())
+
+	// SendRTP/SendRTCP/SendStats never panic after Close and return false/error.
+	require.False(t, srvConn.SendRTP(rtp))
+	require.False(t, srvConn.SendRTCP(rr))
+	require.Error(t, srvConn.SendStats(StatsReport{Seq: 100}))
+}
+
+func TestConnStatsSnapshotNoAliasing(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	sink := &recordingSink{}
+	srvConn.SetSink(sink, 1)
+
+	require.NoError(t, cliConn.SendStats(StatsReport{
+		Seq:    1,
+		Tracks: []TrackRxStats{{TrackID: 11, PlayedMs: 1000}},
+	}))
+	require.NoError(t, cliConn.SendStats(StatsReport{
+		Seq:    2,
+		Tracks: []TrackRxStats{{TrackID: 22, PlayedMs: 2000}},
+	}))
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.stats) == 2
+	}, 2*time.Second, 10*time.Millisecond)
+	sink.mu.Lock()
+	require.Equal(t, uint32(11), sink.stats[0].Report.Tracks[0].TrackID)
+	require.Equal(t, uint32(22), sink.stats[1].Report.Tracks[0].TrackID)
+	sink.mu.Unlock()
 }

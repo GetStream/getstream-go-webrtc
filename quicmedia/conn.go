@@ -8,6 +8,7 @@ import (
 
 	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/quicvarint"
 )
 
 const (
@@ -15,6 +16,13 @@ const (
 	statsRefillInterval = time.Second
 	statsBurst          = 4
 )
+
+var dgramPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 1+MaxRTPDatagram)
+		return &b
+	},
+}
 
 type connCtxKey struct{}
 
@@ -63,7 +71,15 @@ func (s *FlowDatagramSender) RemoteAddr() net.Addr { return s.conn.RemoteAddr() 
 
 // SendDatagram prepends the flow ID varint and sends one unreliable datagram.
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
-	return s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, 1+len(frame)), s.flow, frame))
+	if s.flow < 64 && len(frame) <= MaxRTPDatagram {
+		bp := dgramPool.Get().(*[]byte)
+		d := AppendFlowDatagram((*bp)[:0], s.flow, frame)
+		err := s.conn.SendDatagram(d)
+		*bp = d[:0]
+		dgramPool.Put(bp)
+		return err
+	}
+	return s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, quicvarint.Len(s.flow)+len(frame)), s.flow, frame))
 }
 
 // statsGate is the pure deterministic QST1 admission state machine:
@@ -90,7 +106,11 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 	}
 	if !final || g.finalSeen {
 		if now.After(g.lastRefill) {
-			if add := int(now.Sub(g.lastRefill) / statsRefillInterval); add > 0 {
+			elapsed := now.Sub(g.lastRefill)
+			if elapsed >= statsBurst*statsRefillInterval {
+				g.tokens = statsBurst
+				g.lastRefill = now
+			} else if add := int(elapsed / statsRefillInterval); add > 0 {
 				g.tokens = min(statsBurst, g.tokens+add)
 				if g.tokens == statsBurst {
 					g.lastRefill = now
@@ -117,7 +137,7 @@ type Conn struct {
 	qc     *quic.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
-	out    chan []byte
+	out    chan *[]byte
 	doneCh chan struct{}
 	once   sync.Once
 	wg     sync.WaitGroup
@@ -136,7 +156,7 @@ func NewConn(qc *quic.Conn) *Conn {
 		qc:     qc,
 		ctx:    ctx,
 		cancel: cancel,
-		out:    make(chan []byte, outQueueCap),
+		out:    make(chan *[]byte, outQueueCap),
 		doneCh: make(chan struct{}),
 		stats:  newStatsGate(time.Now()),
 	}
@@ -187,11 +207,18 @@ func (c *Conn) SendRTCP(pkt []byte) bool {
 // so periodic and FINAL reports stay strictly ordered and are never dropped by
 // an RTP burst in the outbound media queue.
 func (c *Conn) SendStats(r StatsReport) error {
-	raw, err := AppendStatsReport(nil, r)
+	select {
+	case <-c.doneCh:
+		return context.Canceled
+	default:
+	}
+	var buf [1 + MaxStatsFrame]byte
+	buf[0] = FlowStats
+	frame, err := AppendStatsReport(buf[:1], r)
 	if err != nil {
 		return err
 	}
-	return c.qc.SendDatagram(AppendFlowDatagram(make([]byte, 0, 1+len(raw)), FlowStats, raw))
+	return c.qc.SendDatagram(frame)
 }
 
 func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
@@ -200,11 +227,15 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 		return false
 	default:
 	}
-	d := AppendFlowDatagram(make([]byte, 0, 1+len(pkt)), flow, pkt)
+	bp := dgramPool.Get().(*[]byte)
+	d := AppendFlowDatagram((*bp)[:0], flow, pkt)
+	*bp = d
 	select {
-	case c.out <- d:
+	case c.out <- bp:
 		return true
 	default:
+		*bp = d[:0]
+		dgramPool.Put(bp)
 		return false
 	}
 }
@@ -227,8 +258,10 @@ func (c *Conn) writeLoop() {
 			return
 		case <-c.ctx.Done():
 			return
-		case d := <-c.out:
-			_ = c.qc.SendDatagram(d)
+		case bp := <-c.out:
+			_ = c.qc.SendDatagram(*bp)
+			*bp = (*bp)[:0]
+			dgramPool.Put(bp)
 		}
 	}
 }
@@ -316,6 +349,9 @@ func (c *Conn) handleStats(pkt []byte, scratch []TrackRxStats) {
 	var rtt time.Duration
 	if cs, ok := c.Stats(); ok {
 		rtt = cs.SmoothedRTT
+	}
+	if len(report.Tracks) > 0 {
+		report.Tracks = append([]TrackRxStats(nil), report.Tracks...)
 	}
 	sink.OnStats(StatsSnapshot{Report: report, RTT: rtt, AttachmentGen: gen})
 }

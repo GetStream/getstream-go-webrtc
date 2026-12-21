@@ -31,9 +31,19 @@ const (
 	// MaxChunkBytes is the default CallState snapshot/delta chunk cap.
 	MaxChunkBytes = 4 * 1024
 
-	maxParticipantID = (1 << 24) - 1 // Activity entries pack participant_id in 24 bits.
-	writeTimeout     = 2 * time.Second
+	maxParticipantID            = (1 << 24) - 1 // Activity entries pack participant_id in 24 bits.
+	maxConsecutiveControlFrames = 16
+	writeTimeout                = 2 * time.Second
 )
+
+const maxPooledFrameCap = binary.MaxVarintLen64 + MaxMessageBytes
+
+var varintBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
 
 // Sentinel errors shared by QCS1 servers, backends, and clients.
 var (
@@ -125,14 +135,26 @@ func CloneTLS(cfg *tls.Config, alpns ...string) *tls.Config {
 	return t
 }
 
-// WriteVarintFrame writes a uvarint length-prefixed frame to w.
+// WriteVarintFrame writes a uvarint length-prefixed frame to w in a single Write call.
 func WriteVarintFrame(w io.Writer, payload []byte) error {
 	var hdr [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(hdr[:], uint64(len(payload)))
-	buf := make([]byte, n+len(payload))
+	total := n + len(payload)
+
+	bp := varintBufPool.Get().(*[]byte)
+	buf := *bp
+	if cap(buf) < total {
+		buf = make([]byte, total)
+	} else {
+		buf = buf[:total]
+	}
 	copy(buf, hdr[:n])
 	copy(buf[n:], payload)
 	_, err := w.Write(buf)
+	if cap(buf) <= maxPooledFrameCap {
+		*bp = buf[:0]
+		varintBufPool.Put(bp)
+	}
 	return err
 }
 
@@ -214,7 +236,7 @@ func WithReadDeadline(
 	stopped := stop == nil || stop()
 	mu.Lock()
 	done = true
-	if (err == nil || (stopped && hadDeadline)) && resetDeadline != nil {
+	if (err == nil || hadDeadline || !stopped) && resetDeadline != nil {
 		resetDeadline()
 	}
 	mu.Unlock()
@@ -227,6 +249,7 @@ func WithReadDeadline(
 type quicStreamConn struct {
 	stream     *quic.Stream
 	r          *bufio.Reader
+	writeMu    sync.Mutex
 	remoteAddr net.Addr
 	onClose    func() error
 	closeOnce  sync.Once
@@ -272,6 +295,8 @@ func (c *quicStreamConn) ReadFrame(ctx context.Context) ([]byte, error) {
 }
 
 func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
@@ -292,8 +317,9 @@ func (c *quicStreamConn) Close() error {
 }
 
 type tcpFrameConn struct {
-	conn *tls.Conn
-	r    *bufio.Reader
+	conn    *tls.Conn
+	r       *bufio.Reader
+	writeMu sync.Mutex
 }
 
 // NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed QCS1 frames.
@@ -314,6 +340,8 @@ func (c *tcpFrameConn) ReadFrame(ctx context.Context) ([]byte, error) {
 }
 
 func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
@@ -348,10 +376,17 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
 		c.conn.SetReadDeadline,
 		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
 		func() ([]byte, error) {
+			ctrlHandler := wsutil.ControlFrameHandler(c.conn, ws.StateClientSide)
+			ctrlCount := 0
 			controlHandler := func(h ws.Header, r io.Reader) error {
+				ctrlCount++
+				if ctrlCount > maxConsecutiveControlFrames {
+					return fmt.Errorf("qcs1: too many consecutive ws control frames")
+				}
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
-				return wsutil.ControlFrameHandler(c.conn, ws.StateClientSide)(h, r)
+				_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+				return ctrlHandler(h, r)
 			}
 			rd := &wsutil.Reader{
 				Source:          c.br,
@@ -371,11 +406,11 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
 					}
 					continue
 				}
-				if hdr.Length == 0 || hdr.Length > MaxMessageBytes {
+				if hdr.Length <= 0 || hdr.Length > MaxMessageBytes {
 					return nil, fmt.Errorf("qcs1: invalid ws frame length %d", hdr.Length)
 				}
-				if hdr.OpCode != ws.OpBinary {
-					return nil, fmt.Errorf("qcs1: unexpected ws opcode %d", hdr.OpCode)
+				if hdr.OpCode != ws.OpBinary || !hdr.Fin {
+					return nil, fmt.Errorf("qcs1: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
 				}
 				buf := make([]byte, hdr.Length)
 				if _, err := io.ReadFull(rd, buf); err != nil {

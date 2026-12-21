@@ -3,6 +3,7 @@ package quicmedia
 import (
 	"encoding/hex"
 	"testing"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/stretchr/testify/require"
@@ -105,4 +106,76 @@ func TestSplitREDAndRTPPayloadAndParseCompound(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ParseCompound(nack)
 	require.Error(t, err)
+}
+
+func TestREDPrimaryPayloadEmptyAndStatsGateClockJump(t *testing.T) {
+	// Empty primary payload returns nil.
+	require.Nil(t, REDPrimaryPayload([]byte{DefaultPayloadType}))
+	// Redundant block covering the entire tail leaves no primary payload.
+	require.Nil(t, REDPrimaryPayload([]byte{0x80 | DefaultPayloadType, 0x00, 0x00, 0x02, DefaultPayloadType, 0xaa, 0xbb}))
+
+	// Huge forward clock jump saturates cleanly without overflow; backward jump never refills early.
+	t0 := time.Unix(1000, 0)
+	g := newStatsGate(t0)
+	for seq := uint64(1); seq <= statsBurst; seq++ {
+		require.True(t, g.allow(seq, false, t0))
+	}
+	require.False(t, g.allow(statsBurst+1, false, t0))
+	require.False(t, g.allow(statsBurst+1, false, t0.Add(-10*time.Second)))
+	tJump := t0.AddDate(300, 0, 0)
+	for seq := uint64(5); seq < 5+statsBurst; seq++ {
+		require.True(t, g.allow(seq, false, tJump))
+	}
+	require.False(t, g.allow(5+statsBurst, false, tJump))
+}
+
+func BenchmarkParseStatsReportInto(b *testing.B) {
+	raw, err := AppendStatsReport(nil, StatsReport{
+		Seq: 42,
+		Tracks: []TrackRxStats{
+			{TrackID: 1, SourceEpoch: 1, PlayedMs: 5000, ConcealedMs: 40, Underruns: 1, BufferMs: 60, PacketsLost: 2, PacketsRecovered: 3},
+			{TrackID: 2, SourceEpoch: 1, PlayedMs: 4800, ConcealedMs: 20, Underruns: 0, BufferMs: 40, PacketsLost: 0, PacketsRecovered: 1},
+		},
+		MaxGlitchMs: 120,
+		UplinkDrops: 1,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	var scratch [MaxStatsTracks]TrackRxStats
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseStatsReportInto(raw, scratch[:0]); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAppendFlowDatagram(b *testing.B) {
+	pkt := make([]byte, 200)
+	dst := make([]byte, 0, 1+MaxRTPDatagram)
+	b.ReportAllocs()
+	for b.Loop() {
+		dst = AppendFlowDatagram(dst[:0], FlowRTP, pkt)
+	}
+	_ = dst
+}
+
+func BenchmarkAppendStatsReportStack(b *testing.B) {
+	r := StatsReport{
+		Seq: 42,
+		Tracks: []TrackRxStats{
+			{TrackID: 1, SourceEpoch: 1, PlayedMs: 5000, ConcealedMs: 40, Underruns: 1, BufferMs: 60, PacketsLost: 2, PacketsRecovered: 3},
+		},
+		MaxGlitchMs: 120,
+		UplinkDrops: 1,
+	}
+	var buf [1 + MaxStatsFrame]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		buf[0] = FlowStats
+		if _, err := AppendStatsReport(buf[:1], r); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

@@ -57,25 +57,35 @@ func SplitRED(red []byte, pt uint8) [][]byte {
 		}
 	}
 	at := 4*n + 1
+	checkAt := at
+	for i := range n {
+		if checkAt >= len(body) {
+			return nil
+		}
+		size := int(binary.BigEndian.Uint32(body[4*i:]) & 0x3ff)
+		if size == 0 || size >= len(body)-checkAt {
+			return nil
+		}
+		checkAt += size
+	}
+	if checkAt >= len(body) {
+		return nil
+	}
 	out := make([][]byte, 0, n+1)
 	block := func(marker uint8, back uint16, offset uint32, data []byte) {
-		p := append(make([]byte, 0, 12+len(data)), red[:12]...)
+		p := make([]byte, 12+len(data))
+		copy(p, red[:12])
 		p[1] = marker | pt
 		binary.BigEndian.PutUint16(p[2:], binary.BigEndian.Uint16(red[2:])-back)
 		binary.BigEndian.PutUint32(p[4:], binary.BigEndian.Uint32(red[4:])-offset)
-		out = append(out, append(p, data...))
+		copy(p[12:], data)
+		out = append(out, p)
 	}
-	for i := 0; i < n && at < len(body); i++ {
+	for i := range n {
 		h := binary.BigEndian.Uint32(body[4*i:])
 		size := int(h & 0x3ff)
-		if size == 0 || at+size >= len(body) {
-			return nil
-		}
 		block(0, uint16(n-i), h>>10&0x3fff, body[at:at+size])
 		at += size
-	}
-	if at >= len(body) {
-		return nil
 	}
 	block(red[1]&0x80, 0, 0, body[at:])
 	return out
@@ -95,10 +105,14 @@ func REDPrimaryPayload(b []byte) []byte {
 		if off+4 > len(b) {
 			return nil
 		}
-		skip += int(binary.BigEndian.Uint16(b[off+2:off+4]) & 0x03ff)
+		blockLen := int(binary.BigEndian.Uint16(b[off+2:off+4]) & 0x03ff)
+		if blockLen > len(b)-off-4-skip {
+			return nil
+		}
+		skip += blockLen
 		off += 4
 	}
-	if off+skip > len(b) {
+	if skip >= len(b)-off {
 		return nil
 	}
 	return b[off+skip:]
