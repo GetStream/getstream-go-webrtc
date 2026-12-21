@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/GetStream/getstream-go/v5 v5.2.0
-	github.com/GetStream/protocol v1.50.0-3rtt.2
+	github.com/GetStream/protocol v1.50.1-0.20261221135145-28c10445f9e9
 	github.com/gammazero/deque v1.1.0
 	github.com/gobwas/ws v1.4.0
 	github.com/golang-jwt/jwt/v5 v5.3.0
@@ -20,6 +20,7 @@ require (
 	github.com/pion/transport/v5 v5.1.6
 	github.com/pion/turn/v5 v5.1.3
 	github.com/pion/webrtc/v4 v4.2.22
+	github.com/quic-go/quic-go v0.67.0
 	github.com/sirupsen/logrus v1.9.3
 	github.com/stretchr/testify v1.12.1
 	github.com/thesyncim/gopus v0.1.1
@@ -42,9 +43,9 @@ require (
 	github.com/pion/stun/v4 v4.0.1 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/crypto v0.48.0 // indirect
-	golang.org/x/net v0.50.0 // indirect
-	golang.org/x/sys v0.41.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
 

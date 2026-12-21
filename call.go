@@ -2190,10 +2190,6 @@ func (c *Call) statsTick() {
 		}
 	}()
 
-	if err := c.report(c.callCtx); err != nil {
-		c.logger.WithField("err", err).Error("failed to report stats to the SFU")
-	}
-	c.logger.Debug("reported stats to the SFU")
 	// new rtcstats reporting
 	if err := c.reportRtcStats(c.callCtx); err != nil {
 		c.logger.WithField("err", err).Error("failed to report rtcstats to the SFU")
@@ -2330,63 +2326,6 @@ func (c *Call) reportRtcStats(ctx context.Context) error {
 	if err != nil {
 		c.statsMetrics.countFailed()
 		return xerr.Wrap(err, "failed to send rtcstats report to the SFU")
-	}
-	if respErr := resp.Error; respErr != nil {
-		c.statsMetrics.countFailed()
-		return xerr.Errorf("sfu reported error %s (message: %s)", respErr.Code.String(), respErr.GetMessage())
-	}
-	c.statsMetrics.countSuccessful()
-	return nil
-}
-
-func (c *Call) report(ctx context.Context) error {
-	statsReportReq := &signal_rpc.SendStatsRequest{
-		SessionId:     c.SessionID.Load(),
-		WebrtcVersion: WebRTCBuildVersion(),
-		Sdk:           humanizeSdkType(sfu_models.SdkType_SDK_TYPE_GO),
-		SdkVersion:    c.cc.clientDetails.sdkVersion(),
-	}
-
-	// Why not use the GetStats() API from Pion? Well...It just doesn't work.
-	// It gives 0 for all and is mostly USELESS for our purposes.
-	publisherStats, subscriberStats := make([]interface{}, 0), make([]interface{}, 0)
-	if pub := c.getPeer().publisher; pub != nil {
-		publisherStats = pub.GetStats()
-	}
-	if sub := c.getPeer().subscriber; sub != nil {
-		subscriberStats = sub.GetStats()
-	}
-
-	// Use bytebufferpool for allocating the buffers for marshaling into JSON.
-	// This is because the stats objects are large and are reported a few times
-	// every minute creating a lot of garbage. It is easy to avoid.
-	pubBuffer, subBuffer := bytebufferpool.Get(), bytebufferpool.Get()
-	defer bytebufferpool.Put(pubBuffer)
-	defer bytebufferpool.Put(subBuffer)
-
-	pubMarshaler := json.NewEncoder(pubBuffer)
-	if err := pubMarshaler.Encode(publisherStats); err != nil {
-		c.statsMetrics.countFailed()
-		return xerr.Wrap(err, "failed to marshal publisher stats")
-	}
-	subMarshaler := json.NewEncoder(subBuffer)
-	if err := subMarshaler.Encode(subscriberStats); err != nil {
-		c.statsMetrics.countFailed()
-		return xerr.Wrap(err, "failed to marshal subscriber stats")
-	}
-
-	// We don't keep the buffers around once we report. Hence, it is safe and efficient
-	// to just access the underlying buffers instead of allocating new byte buffer which
-	// is what happens when you do string(someByteBuffer) in go.
-	statsReportReq.PublisherStats = unsafeString(pubBuffer.Bytes())
-	statsReportReq.SubscriberStats = unsafeString(subBuffer.Bytes())
-
-	ctxWithTimeout, cancelFunc := context.WithTimeout(ctx, 3*time.Second)
-	resp, err := c.Client().SendStats(ctxWithTimeout, statsReportReq)
-	cancelFunc()
-	if err != nil {
-		c.statsMetrics.countFailed()
-		return xerr.Wrap(err, "failed to send stats report to the SFU")
 	}
 	if respErr := resp.Error; respErr != nil {
 		c.statsMetrics.countFailed()

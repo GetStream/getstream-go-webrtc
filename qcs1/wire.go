@@ -1,0 +1,496 @@
+// Package qcs1 implements the QCS1 call signaling protocol client SDK and
+// shared wire/transport primitives for both public Go clients and video-sfu.
+// Packet framing, RTP/RED, RTCP, and QST1 stats stay in package quicmedia.
+package qcs1
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	qcs1pb "github.com/GetStream/protocol/protobuf/video/sfu/qcs1"
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+	"github.com/quic-go/quic-go"
+)
+
+const (
+	// ALPN identifies the QCS1 signaling protocol on QUIC and TLS/TCP connections.
+	ALPN = "qcs1"
+
+	// MaxMessageBytes bounds a single serialized SfuRequest or SfuEvent.
+	MaxMessageBytes = 64 * 1024
+
+	// MaxChunkBytes is the default CallState snapshot/delta chunk cap.
+	MaxChunkBytes = 4 * 1024
+
+	maxParticipantID = (1 << 24) - 1 // Activity entries pack participant_id in 24 bits.
+	writeTimeout     = 2 * time.Second
+)
+
+// Sentinel errors shared by QCS1 servers, backends, and clients.
+var (
+	ErrUnauthorized  = errors.New("qcs1: unauthorized")
+	ErrForbidden     = errors.New("qcs1: forbidden")
+	ErrCallFull      = errors.New("qcs1: call full")
+	ErrCallEnded     = errors.New("qcs1: call ended")
+	ErrKicked        = errors.New("qcs1: kicked")
+	ErrE2EERequired  = errors.New("qcs1: e2ee required")
+	ErrInvalid       = errors.New("qcs1: invalid request")
+	ErrUnavailable   = errors.New("qcs1: unavailable")
+	ErrResumeExpired = errors.New("qcs1: resume token expired")
+	ErrResumeInvalid = errors.New("qcs1: invalid resume token")
+	ErrClosed        = errors.New("qcs1: closed")
+)
+
+// FrameConn is one reliable, ordered binary frame stream (QUIC bidi stream,
+// varint TLS/TCP, binary WebSocket, WebTransport, or an in-memory test pipe).
+type FrameConn interface {
+	ReadFrame(ctx context.Context) ([]byte, error)
+	WriteFrame(ctx context.Context, frame []byte) error
+	Close() error
+}
+
+// DatagramSender is an optional 1-method capability implemented by transports
+// that support unreliable datagrams (QUIC, WebTransport).
+type DatagramSender interface {
+	SendDatagram(frame []byte) error
+}
+
+// DatagramReceiver is an optional 1-method capability implemented by client
+// transports that receive unreliable datagrams (QUIC, WebTransport).
+type DatagramReceiver interface {
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
+}
+
+// CloseAction classifies how a client should react to a CloseCode.
+type CloseAction uint8
+
+const (
+	CloseTerminal CloseAction = iota
+	CloseRetryBackoff
+	CloseRefreshToken
+)
+
+// ActionForCloseCode derives reconnect behavior solely from code.
+func ActionForCloseCode(code qcs1pb.CloseCode) CloseAction {
+	switch code {
+	case qcs1pb.CloseCode_CLOSE_CODE_DRAIN,
+		qcs1pb.CloseCode_CLOSE_CODE_CALL_FULL,
+		qcs1pb.CloseCode_CLOSE_CODE_UNAVAILABLE:
+		return CloseRetryBackoff
+	case qcs1pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
+		qcs1pb.CloseCode_CLOSE_CODE_UNAUTHORIZED:
+		return CloseRefreshToken
+	default:
+		return CloseTerminal
+	}
+}
+
+// PackActivityEntry packs one active participant into the compact uint32 format
+// defined by qcs1.proto Activity.entries.
+func PackActivityEntry(participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) uint32 {
+	q := uint32(connQuality & 0x03)
+	s := uint32(0)
+	if isSpeaking {
+		s = 1
+	}
+	return ((participantID & maxParticipantID) << 8) | (q << 6) | (s << 5) | uint32(audioLevel&0x1f)
+}
+
+// UnpackActivityEntry decodes one packed Activity.entries value.
+func UnpackActivityEntry(entry uint32) (participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) {
+	return entry >> 8, uint8((entry >> 6) & 0x03), (entry>>5)&1 != 0, uint8(entry & 0x1f)
+}
+
+// CloneTLS clones cfg (or creates a default TLS 1.3 config) with the given ALPNs.
+func CloneTLS(cfg *tls.Config, alpns ...string) *tls.Config {
+	var t *tls.Config
+	if cfg != nil {
+		t = cfg.Clone()
+	} else {
+		t = &tls.Config{}
+	}
+	t.MinVersion = tls.VersionTLS13
+	if len(alpns) > 0 {
+		t.NextProtos = append([]string(nil), alpns...)
+	}
+	return t
+}
+
+// WriteVarintFrame writes a uvarint length-prefixed frame to w.
+func WriteVarintFrame(w io.Writer, payload []byte) error {
+	var hdr [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(hdr[:], uint64(len(payload)))
+	buf := make([]byte, n+len(payload))
+	copy(buf, hdr[:n])
+	copy(buf[n:], payload)
+	_, err := w.Write(buf)
+	return err
+}
+
+// ReadVarintFrame reads one bounded uvarint length-prefixed frame from r.
+func ReadVarintFrame(r *bufio.Reader) ([]byte, error) {
+	n, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 || n > MaxMessageBytes {
+		return nil, fmt.Errorf("qcs1: invalid frame length %d", n)
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// MarshalFrame marshals a vtproto message and enforces MaxMessageBytes.
+func MarshalFrame(m interface{ MarshalVT() ([]byte, error) }) ([]byte, error) {
+	b, err := m.MarshalVT()
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 || len(b) > MaxMessageBytes {
+		return nil, fmt.Errorf("qcs1: message size %d out of range", len(b))
+	}
+	return b, nil
+}
+
+// UnmarshalRequest decodes a binary SfuRequest frame.
+func UnmarshalRequest(b []byte) (*qcs1pb.SfuRequest, error) {
+	req := &qcs1pb.SfuRequest{}
+	if err := req.UnmarshalVT(b); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+// UnmarshalEvent decodes a binary SfuEvent frame.
+func UnmarshalEvent(b []byte) (*qcs1pb.SfuEvent, error) {
+	ev := &qcs1pb.SfuEvent{}
+	if err := ev.UnmarshalVT(b); err != nil {
+		return nil, err
+	}
+	return ev, nil
+}
+
+// WithReadDeadline runs fn with ctx's deadline/cancellation synchronized so a
+// cancellation callback cannot poison a subsequent read after resetDeadline.
+func WithReadDeadline(
+	ctx context.Context,
+	setDeadline func(time.Time) error,
+	resetDeadline func(),
+	fn func() ([]byte, error),
+) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var mu sync.Mutex
+	done := false
+	hadDeadline := false
+	if dl, ok := ctx.Deadline(); ok {
+		_ = setDeadline(dl)
+		hadDeadline = true
+	}
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			mu.Lock()
+			if !done {
+				_ = setDeadline(time.Unix(1, 0))
+			}
+			mu.Unlock()
+		})
+	}
+	b, err := fn()
+	stopped := stop == nil || stop()
+	mu.Lock()
+	done = true
+	if (err == nil || (stopped && hadDeadline)) && resetDeadline != nil {
+		resetDeadline()
+	}
+	mu.Unlock()
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return b, err
+}
+
+type quicStreamConn struct {
+	stream     *quic.Stream
+	r          *bufio.Reader
+	remoteAddr net.Addr
+	onClose    func() error
+	closeOnce  sync.Once
+	closeErr   error
+}
+
+type quicStreamDatagramConn struct {
+	*quicStreamConn
+	dgram DatagramSender
+}
+
+func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
+	return c.dgram.SendDatagram(frame)
+}
+
+// NewQUICStreamConn wraps one bidirectional QUIC stream as a FrameConn.
+// When dgram is non-nil, the returned value also implements DatagramSender.
+func NewQUICStreamConn(stream *quic.Stream, dgram DatagramSender, onClose func() error) FrameConn {
+	base := &quicStreamConn{
+		stream:  stream,
+		r:       bufio.NewReaderSize(stream, 8192),
+		onClose: onClose,
+	}
+	if dgram != nil {
+		if addrProv, ok := dgram.(interface{ RemoteAddr() net.Addr }); ok {
+			base.remoteAddr = addrProv.RemoteAddr()
+		}
+		return &quicStreamDatagramConn{quicStreamConn: base, dgram: dgram}
+	}
+	return base
+}
+
+func (c *quicStreamConn) Transport() string    { return "quic" }
+func (c *quicStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+func (c *quicStreamConn) ReadFrame(ctx context.Context) ([]byte, error) {
+	return WithReadDeadline(
+		ctx,
+		c.stream.SetReadDeadline,
+		func() { _ = c.stream.SetReadDeadline(time.Time{}) },
+		func() ([]byte, error) { return ReadVarintFrame(c.r) },
+	)
+}
+
+func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
+	dl := time.Now().Add(writeTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = c.stream.SetWriteDeadline(dl)
+	return WriteVarintFrame(c.stream, frame)
+}
+
+func (c *quicStreamConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.stream.CancelRead(0)
+		_ = c.stream.Close()
+		if c.onClose != nil {
+			c.closeErr = c.onClose()
+		}
+	})
+	return c.closeErr
+}
+
+type tcpFrameConn struct {
+	conn *tls.Conn
+	r    *bufio.Reader
+}
+
+// NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed QCS1 frames.
+func NewTCPConn(conn *tls.Conn) FrameConn {
+	return &tcpFrameConn{conn: conn, r: bufio.NewReaderSize(conn, 8192)}
+}
+
+func (c *tcpFrameConn) Transport() string    { return "tcp" }
+func (c *tcpFrameConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+func (c *tcpFrameConn) ReadFrame(ctx context.Context) ([]byte, error) {
+	return WithReadDeadline(
+		ctx,
+		c.conn.SetReadDeadline,
+		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
+		func() ([]byte, error) { return ReadVarintFrame(c.r) },
+	)
+}
+
+func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
+	dl := time.Now().Add(writeTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = c.conn.SetWriteDeadline(dl)
+	return WriteVarintFrame(c.conn, frame)
+}
+
+func (c *tcpFrameConn) Close() error { return c.conn.Close() }
+
+type gobwasWSConn struct {
+	conn    net.Conn
+	br      *bufio.Reader
+	writeMu sync.Mutex
+}
+
+// NewGobwasWSConn wraps a client-side WebSocket net.Conn (dialed with gobwas/ws)
+// as a FrameConn, replying to Ping control frames automatically.
+func NewGobwasWSConn(conn net.Conn, br *bufio.Reader) FrameConn {
+	if br == nil {
+		br = bufio.NewReaderSize(conn, 8192)
+	}
+	return &gobwasWSConn{conn: conn, br: br}
+}
+
+func (c *gobwasWSConn) Transport() string    { return "ws" }
+func (c *gobwasWSConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+func (c *gobwasWSConn) ReadFrame(ctx context.Context) ([]byte, error) {
+	return WithReadDeadline(
+		ctx,
+		c.conn.SetReadDeadline,
+		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
+		func() ([]byte, error) {
+			controlHandler := func(h ws.Header, r io.Reader) error {
+				c.writeMu.Lock()
+				defer c.writeMu.Unlock()
+				return wsutil.ControlFrameHandler(c.conn, ws.StateClientSide)(h, r)
+			}
+			rd := &wsutil.Reader{
+				Source:          c.br,
+				State:           ws.StateClientSide,
+				CheckUTF8:       false,
+				SkipHeaderCheck: false,
+				OnIntermediate:  controlHandler,
+			}
+			for {
+				hdr, err := rd.NextFrame()
+				if err != nil {
+					return nil, err
+				}
+				if hdr.OpCode.IsControl() {
+					if err := controlHandler(hdr, rd); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				if hdr.Length == 0 || hdr.Length > MaxMessageBytes {
+					return nil, fmt.Errorf("qcs1: invalid ws frame length %d", hdr.Length)
+				}
+				if hdr.OpCode != ws.OpBinary {
+					return nil, fmt.Errorf("qcs1: unexpected ws opcode %d", hdr.OpCode)
+				}
+				buf := make([]byte, hdr.Length)
+				if _, err := io.ReadFull(rd, buf); err != nil {
+					return nil, err
+				}
+				return buf, nil
+			}
+		},
+	)
+}
+
+func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	dl := time.Now().Add(writeTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = c.conn.SetWriteDeadline(dl)
+	return wsutil.WriteClientBinary(c.conn, frame)
+}
+
+func (c *gobwasWSConn) Close() error { return c.conn.Close() }
+
+// ClientConn wraps a client-side FrameConn with typed SfuRequest/SfuEvent helpers.
+type ClientConn struct {
+	fc FrameConn
+}
+
+// NewClientConn wraps fc as a typed ClientConn.
+func NewClientConn(fc FrameConn) *ClientConn { return &ClientConn{fc: fc} }
+
+// FrameConn returns the underlying FrameConn.
+func (c *ClientConn) FrameConn() FrameConn { return c.fc }
+
+// SendRequest marshals and writes req.
+func (c *ClientConn) SendRequest(ctx context.Context, req *qcs1pb.SfuRequest) error {
+	b, err := MarshalFrame(req)
+	if err != nil {
+		return err
+	}
+	return c.fc.WriteFrame(ctx, b)
+}
+
+// ReadEvent reads and unmarshals the next reliable SfuEvent.
+func (c *ClientConn) ReadEvent(ctx context.Context) (*qcs1pb.SfuEvent, error) {
+	b, err := c.fc.ReadFrame(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return UnmarshalEvent(b)
+}
+
+// ReceiveActivity reads one unreliable Activity event when supported.
+func (c *ClientConn) ReceiveActivity(ctx context.Context) (*qcs1pb.Activity, error) {
+	dr, ok := c.fc.(DatagramReceiver)
+	if !ok {
+		return nil, ErrUnavailable
+	}
+	b, err := dr.ReceiveDatagram(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ev, err := UnmarshalEvent(b)
+	if err != nil {
+		return nil, err
+	}
+	return ev.GetActivity(), nil
+}
+
+// Close closes the underlying FrameConn.
+func (c *ClientConn) Close() error { return c.fc.Close() }
+
+// DialQUIC opens a QUIC connection with ALPN "qcs1", datagrams enabled, and one bidi control stream.
+func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
+	conn, err := quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), &quic.Config{
+		EnableDatagrams: true,
+		MaxIdleTimeout:  15 * time.Second,
+		KeepAlivePeriod: 5 * time.Second,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = conn.CloseWithError(1, "open stream failed")
+		return nil, nil, err
+	}
+	fc := NewQUICStreamConn(stream, conn, func() error {
+		return conn.CloseWithError(0, "closed")
+	})
+	return NewClientConn(fc), conn, nil
+}
+
+// DialTCP opens a TLS/TCP connection with ALPN "qcs1".
+func DialTCP(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, error) {
+	d := &tls.Dialer{Config: CloneTLS(tlsCfg, ALPN)}
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	tc := conn.(*tls.Conn)
+	if tc.ConnectionState().NegotiatedProtocol != ALPN {
+		_ = tc.Close()
+		return nil, fmt.Errorf("qcs1: server negotiated %q, want %q", tc.ConnectionState().NegotiatedProtocol, ALPN)
+	}
+	return NewClientConn(NewTCPConn(tc)), nil
+}
+
+// DialWS opens a binary WebSocket (wss://) connection using gobwas/ws.
+func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn, error) {
+	d := ws.Dialer{TLSConfig: CloneTLS(tlsCfg, "http/1.1")}
+	conn, br, _, err := d.Dial(ctx, urlStr)
+	if err != nil {
+		return nil, err
+	}
+	return NewClientConn(NewGobwasWSConn(conn, br)), nil
+}
