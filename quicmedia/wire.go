@@ -41,12 +41,9 @@ var (
 // IsRTCP implements RFC 5761 RTP/RTCP demultiplexing.
 func IsRTCP(p []byte) bool { return len(p) >= 2 && p[1] >= 192 && p[1] <= 223 }
 
-// ValidRED reports whether red is a valid RFC 2198 RED RTP packet with at most
-// 3 redundant blocks, non-zero redundant block lengths, and a non-empty primary
-// payload. Zero allocations.
-func ValidRED(red []byte) bool {
+func countValidREDBlocks(red []byte) (int, bool) {
 	if len(red) < 13 || len(red) > MaxRTPDatagram || red[0] != 0x80 || red[1]&0x7f != REDPayloadType {
-		return false
+		return 0, false
 	}
 	body := red[12:]
 	const maxRedundantBlocks = 3
@@ -54,53 +51,40 @@ func ValidRED(red []byte) bool {
 	for 4*n < len(body) && body[4*n]&0x80 != 0 {
 		n++
 		if n > maxRedundantBlocks {
-			return false
+			return 0, false
 		}
 	}
 	checkAt := 4*n + 1
 	for i := range n {
 		if checkAt >= len(body) {
-			return false
+			return 0, false
 		}
 		size := int(binary.BigEndian.Uint32(body[4*i:]) & 0x3ff)
 		if size == 0 || size >= len(body)-checkAt {
-			return false
+			return 0, false
 		}
 		checkAt += size
 	}
-	return checkAt < len(body)
+	return n, checkAt < len(body)
+}
+
+// ValidRED reports whether red is a valid RFC 2198 RED RTP packet with at most
+// 3 redundant blocks, non-zero redundant block lengths, and a non-empty primary
+// payload. Zero allocations.
+func ValidRED(red []byte) bool {
+	_, ok := countValidREDBlocks(red)
+	return ok
 }
 
 // SplitRED returns the RTP packets of an RFC 2198 RED packet, oldest first.
 // Returns nil if red is malformed.
 func SplitRED(red []byte, pt uint8) [][]byte {
-	if len(red) < 13 || len(red) > MaxRTPDatagram || red[0] != 0x80 || red[1]&0x7f != REDPayloadType {
+	n, ok := countValidREDBlocks(red)
+	if !ok {
 		return nil
 	}
 	body := red[12:]
-	const maxRedundantBlocks = 3
-	n := 0
-	for 4*n < len(body) && body[4*n]&0x80 != 0 {
-		n++
-		if n > maxRedundantBlocks {
-			return nil
-		}
-	}
 	at := 4*n + 1
-	checkAt := at
-	for i := range n {
-		if checkAt >= len(body) {
-			return nil
-		}
-		size := int(binary.BigEndian.Uint32(body[4*i:]) & 0x3ff)
-		if size == 0 || size >= len(body)-checkAt {
-			return nil
-		}
-		checkAt += size
-	}
-	if checkAt >= len(body) {
-		return nil
-	}
 	out := make([][]byte, 0, n+1)
 	block := func(marker uint8, back uint16, offset uint32, data []byte) {
 		p := make([]byte, 12+len(data))

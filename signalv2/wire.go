@@ -111,7 +111,7 @@ func ActionForCloseCode(code signalv2pb.CloseCode) CloseAction {
 }
 
 // PackParticipantState packs one active participant into the compact uint32 format
-// defined by signalv2.proto LiveState.entries.
+// defined by signalv2.proto LiveState.participant_states.
 func PackParticipantState(participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) uint32 {
 	q := uint32(connQuality & 0x03)
 	s := uint32(0)
@@ -121,7 +121,7 @@ func PackParticipantState(participantID uint32, connQuality uint8, isSpeaking bo
 	return ((participantID & maxParticipantID) << 8) | (q << 6) | (s << 5) | uint32(audioLevel&0x1f)
 }
 
-// UnpackParticipantState decodes one packed LiveState.entries value.
+// UnpackParticipantState decodes one packed LiveState.participant_states value.
 func UnpackParticipantState(entry uint32) (participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) {
 	return entry >> 8, uint8((entry >> 6) & 0x03), (entry>>5)&1 != 0, uint8(entry & 0x1f)
 }
@@ -211,15 +211,12 @@ func MarshalFrameInto(dst []byte, m interface {
 }
 
 // MarshalFrame marshals a vtproto message and enforces MaxMessageBytes.
-func MarshalFrame(m interface{ MarshalVT() ([]byte, error) }) ([]byte, error) {
-	b, err := m.MarshalVT()
-	if err != nil {
-		return nil, err
-	}
-	if len(b) == 0 || len(b) > MaxMessageBytes {
-		return nil, fmt.Errorf("signalv2: message size %d out of range", len(b))
-	}
-	return b, nil
+func MarshalFrame(m interface {
+	SizeVT() int
+	MarshalToSizedBufferVT([]byte) (int, error)
+},
+) ([]byte, error) {
+	return MarshalFrameInto(nil, m)
 }
 
 // UnmarshalRequest decodes a binary SfuRequest frame.
@@ -329,6 +326,9 @@ func (c *quicStreamConn) Transport() string    { return "quic" }
 func (c *quicStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
 
 func (c *quicStreamConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
+	if ctx.Done() == nil {
+		return ReadVarintFrame(c.r, dst)
+	}
 	return WithReadDeadline(
 		ctx,
 		c.stream.SetReadDeadline,
@@ -374,6 +374,9 @@ func (c *tcpFrameConn) Transport() string    { return "tcp" }
 func (c *tcpFrameConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
+	if ctx.Done() == nil {
+		return ReadVarintFrame(c.r, dst)
+	}
 	return WithReadDeadline(
 		ctx,
 		c.conn.SetReadDeadline,
@@ -512,8 +515,8 @@ func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error
 	return UnmarshalEvent(b)
 }
 
-// ReceiveActivity reads one unreliable LiveState event when supported, reusing c.rxBuf.
-func (c *ClientConn) ReceiveActivity(ctx context.Context) (*signalv2pb.LiveState, error) {
+// ReceiveLiveState reads one unreliable LiveState event when supported, reusing c.rxBuf.
+func (c *ClientConn) ReceiveLiveState(ctx context.Context) (*signalv2pb.LiveState, error) {
 	dr, ok := c.fc.(EphemeralReceiver)
 	if !ok {
 		return nil, ErrUnavailable

@@ -551,7 +551,7 @@ func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []b
 		Mode: &signalv2pb.Attach_Resume{Resume: &signalv2pb.Resume{
 			Token:        resumeTok,
 			Epoch:        c.store.Epoch(),
-			StateVersion: c.store.Ver(),
+			StateVersion: c.store.Version(),
 		}},
 		Generation:      gen,
 		IncludeMetadata: c.cfg.IncludeMetadata,

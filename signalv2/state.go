@@ -41,7 +41,7 @@ type ParticipantView struct {
 // CallSnapshot is an immutable materialized view of the call state.
 type CallSnapshot struct {
 	Epoch        uint32
-	Ver          uint32
+	Version      uint32
 	Truncated    bool
 	Total        uint32
 	Anonymous    uint32
@@ -82,8 +82,8 @@ func (s *CallStateStore) Epoch() uint32 {
 	return s.epoch
 }
 
-// Ver returns the committed state_ver.
-func (s *CallStateStore) Ver() uint32 {
+// Version returns the committed state version.
+func (s *CallStateStore) Version() uint32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.ver
@@ -126,7 +126,7 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 	}
 	return CallSnapshot{
 		Epoch:        s.epoch,
-		Ver:          s.ver,
+		Version:      s.ver,
 		Truncated:    s.truncated,
 		Total:        s.total,
 		Anonymous:    s.anonymous,
@@ -230,16 +230,24 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 				cur.Backstage = p.Backstage
 			}
 			if p.Tracks != nil {
-				tracks := make([]*signalv2pb.Track, len(p.Tracks.Tracks))
-				for i, tr := range p.Tracks.Tracks {
-					if tr != nil {
-						tracks[i] = proto.Clone(tr).(*signalv2pb.Track)
+				if len(p.Tracks.Tracks) == 0 {
+					cur.Tracks = nil
+				} else {
+					tracks := make([]*signalv2pb.Track, len(p.Tracks.Tracks))
+					for i, tr := range p.Tracks.Tracks {
+						if tr != nil {
+							tracks[i] = proto.Clone(tr).(*signalv2pb.Track)
+						}
 					}
+					cur.Tracks = tracks
 				}
-				cur.Tracks = tracks
 			}
 			if p.Metadata != nil {
-				cur.Metadata = proto.Clone(p.Metadata).(*signalv2pb.ParticipantMetadata)
+				if isEmptyMetadata(p.Metadata) {
+					cur.Metadata = nil
+				} else {
+					cur.Metadata = proto.Clone(p.Metadata).(*signalv2pb.ParticipantMetadata)
+				}
 			}
 			s.byID[p.ParticipantId] = cur
 		}
@@ -247,6 +255,10 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 	clear(chunks)
 	s.pendChunks = chunks[:0]
 	return true, epochChanged
+}
+
+func isEmptyMetadata(m *signalv2pb.ParticipantMetadata) bool {
+	return m.Name == "" && m.Image == "" && len(m.Roles) == 0 && len(m.Custom) == 0 && m.JoinedAtOffsetSeconds == 0
 }
 
 func (s *CallStateStore) clearPendingLocked() {

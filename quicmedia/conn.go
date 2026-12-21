@@ -173,8 +173,8 @@ func (c *Conn) EphemeralSender() *FlowDatagramSender {
 }
 
 // Stats returns the underlying QUIC connection stats.
-func (c *Conn) Stats() (quic.ConnectionStats, bool) {
-	return c.qc.ConnectionStats(), true
+func (c *Conn) Stats() quic.ConnectionStats {
+	return c.qc.ConnectionStats()
 }
 
 // SetSink binds or replaces the inbound consumer and resets per-attachment stats seq
@@ -346,10 +346,7 @@ func (c *Conn) handleStats(pkt []byte, scratch []TrackRxStats) {
 	}
 	c.mu.Unlock()
 
-	var rtt time.Duration
-	if cs, ok := c.Stats(); ok {
-		rtt = cs.SmoothedRTT
-	}
+	rtt := c.Stats().SmoothedRTT
 	if len(report.Tracks) > 0 {
 		report.Tracks = append([]TrackRxStats(nil), report.Tracks...)
 	}

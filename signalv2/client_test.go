@@ -197,7 +197,7 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 		ParticipantCount: &signalv2pb.ParticipantCount{Total: 2},
 		Participants:     []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
 	}}})
-	require.Equal(t, uint32(0), cli.Snapshot().Ver)
+	require.Equal(t, uint32(0), cli.Snapshot().Version)
 	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
 		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
 		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
@@ -364,7 +364,7 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 		ChunkIndex: maxPendingChunks, MoreChunks: false,
 	})
 	require.False(t, committed)
-	require.Equal(t, uint32(0), s.Ver())
+	require.Equal(t, uint32(0), s.Version())
 
 	// Next chunk-0 snapshot commits normally after discard.
 	inMeta := &signalv2pb.ParticipantMetadata{Name: "alice", Roles: []string{"user"}}
@@ -401,6 +401,31 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.Len(t, snap.Participants, 1)
 	require.Equal(t, "alice", snap.Participants[0].Metadata.Name)
 
+	// Nil metadata leaves existing metadata unchanged; empty ParticipantMetadata clears it.
+	committed, _ = s.Apply(&signalv2pb.CallState{
+		Epoch: 1, Version: 3,
+		Participants: []*signalv2pb.Participant{{ParticipantId: 1}},
+	})
+	require.True(t, committed)
+	p, ok = s.Participant(1)
+	require.True(t, ok)
+	require.NotNil(t, p.Metadata)
+	require.Equal(t, "alice", p.Metadata.Name)
+
+	committed, _ = s.Apply(&signalv2pb.CallState{
+		Epoch: 1, Version: 4,
+		Participants: []*signalv2pb.Participant{{
+			ParticipantId: 1,
+			Tracks:        &signalv2pb.TrackList{},
+			Metadata:      &signalv2pb.ParticipantMetadata{},
+		}},
+	})
+	require.True(t, committed)
+	p, ok = s.Participant(1)
+	require.True(t, ok)
+	require.Nil(t, p.Metadata)
+	require.Nil(t, p.Tracks)
+
 	// Exceeding maxTrackedParticipants marks truncated and stops adding new entries,
 	// while still updating existing participants.
 	const batch = 250
@@ -414,7 +439,7 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 			ps = append(ps, &signalv2pb.Participant{ParticipantId: id, UserId: "u"})
 		}
 		committed, _ = s.Apply(&signalv2pb.CallState{
-			Epoch: 1, Version: 3 + base,
+			Epoch: 1, Version: 10 + base,
 			Participants: ps,
 		})
 		require.True(t, committed)
