@@ -195,8 +195,9 @@ type ClientConfig struct {
 }
 
 type clientLink struct {
-	fc    FrameConn
-	media *quicmedia.Conn
+	fc       FrameConn
+	media    *quicmedia.Conn
+	readDone chan struct{}
 }
 
 func (l *clientLink) closeAll() {
@@ -410,7 +411,7 @@ func (c *Client) dialAndJoin(ctx context.Context, target string, token []byte) (
 	if err != nil {
 		return nil, nil, err
 	}
-	lnk := &clientLink{fc: fc, media: mc}
+	lnk := &clientLink{fc: fc, media: mc, readDone: make(chan struct{})}
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
@@ -443,7 +444,7 @@ func (c *Client) dialAndResume(ctx context.Context, target string, resumeTok []b
 	if err != nil {
 		return nil, nil, err
 	}
-	lnk := &clientLink{fc: fc, media: mc}
+	lnk := &clientLink{fc: fc, media: mc, readDone: make(chan struct{})}
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
@@ -577,6 +578,7 @@ func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *qcs1pb.SfuRe
 
 func (c *Client) readLoop(lnk *clientLink) {
 	defer c.wg.Done()
+	defer close(lnk.readDone)
 	for {
 		b, err := lnk.fc.ReadFrame(c.ctx)
 		if err != nil {
@@ -694,6 +696,12 @@ func (c *Client) handleMigrate(oldLnk *clientLink, mig *qcs1pb.Migrate) bool {
 		_ = c.sendReq(closeCtx, retired, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Close{
 			Close: &qcs1pb.Close{Code: qcs1pb.CloseCode_CLOSE_CODE_LEAVE},
 		}})
+		// Drain until the SFU closes the stream after processing LEAVE (sole reader).
+		for {
+			if _, err := retired.fc.ReadFrame(closeCtx); err != nil {
+				break
+			}
+		}
 		cCancel()
 		retired.closeAll()
 	}
@@ -778,11 +786,20 @@ func (c *Client) reconnect(initialCode qcs1pb.CloseCode) {
 }
 
 // Leave optionally sends a FINAL QST1 report on Flow 2, sends Close(LEAVE),
-// tears down all transports, and waits for background loops to exit.
+// waits briefly for the peer to close the stream (up to 200ms) so LEAVE and
+// FINAL are delivered before QUIC teardown, and waits for background loops.
 func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) error {
 	c.mu.Lock()
+	if c.state == StateClosed {
+		c.mu.Unlock()
+		c.wg.Wait()
+		return nil
+	}
+	c.state = StateClosed
 	lnk := c.lnk
+	c.lnk = nil
 	c.mu.Unlock()
+
 	if lnk != nil {
 		if finalStats != nil && lnk.media != nil {
 			fs := *finalStats
@@ -792,9 +809,21 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		_ = c.sendReq(ctx, lnk, &qcs1pb.SfuRequest{Payload: &qcs1pb.SfuRequest_Close{
 			Close: &qcs1pb.Close{Code: qcs1pb.CloseCode_CLOSE_CODE_LEAVE},
 		}})
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-lnk.readDone:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		lnk.closeAll()
 	}
-	c.finishClose(qcs1pb.CloseCode_CLOSE_CODE_LEAVE)
+	c.cancel()
 	c.wg.Wait()
+	c.closedOnce.Do(func() {
+		c.listener.OnClosed(qcs1pb.CloseCode_CLOSE_CODE_LEAVE)
+	})
 	return nil
 }
 
