@@ -44,7 +44,7 @@ func (s *recordingSink) OnStats(snap StatsSnapshot) {
 	s.mu.Unlock()
 }
 
-func (s *recordingSink) OnControl(frame []byte) {
+func (s *recordingSink) OnEphemeral(frame []byte) {
 	cp := append([]byte(nil), frame...)
 	s.mu.Lock()
 	s.activities = append(s.activities, cp)
@@ -164,8 +164,8 @@ func TestConnMultiplexesAllFlowsAndRateLimitsStats(t *testing.T) {
 	require.Equal(t, uint32(7), sink.stats[4].AttachmentGen)
 	sink.mu.Unlock()
 
-	// Flow 3: ControlSender dispatches to client ControlSink.
-	require.NoError(t, srvConn.ControlSender().SendDatagram([]byte("act")))
+	// Flow 3: EphemeralSender dispatches to client EphemeralSink.
+	require.NoError(t, srvConn.EphemeralSender().SendDatagram([]byte("act")))
 	require.Eventually(t, func() bool {
 		cliSink.mu.Lock()
 		defer cliSink.mu.Unlock()

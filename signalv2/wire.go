@@ -61,23 +61,26 @@ var (
 	ErrClosed        = errors.New("signalv2: closed")
 )
 
-// FrameConn is one reliable, ordered binary frame stream (QUIC bidi stream,
-// varint TLS/TCP, binary WebSocket, WebTransport, or an in-memory test pipe).
-type FrameConn interface {
+// ReliableConn is the mandatory, ordered, reliable transport for all call state
+// and control messages (Attach, Attached, CallState, Publish, Subscribe,
+// Directives, Migrate, Close). Backed by QUIC stream 0, varint TLS/TCP, binary
+// WebSocket, WebTransport, or an in-memory test pipe.
+type ReliableConn interface {
 	ReadFrame(ctx context.Context) ([]byte, error)
 	WriteFrame(ctx context.Context, frame []byte) error
 	Close() error
 }
 
-// DatagramSender is an optional 1-method capability implemented by transports
-// that support unreliable datagrams (QUIC, WebTransport).
-type DatagramSender interface {
+// EphemeralSender is an optional unreliable, drop-oldest channel (QUIC Flow 3:
+// FlowEphemeral) for best-effort messages where newer ticks supersede older ones
+// (e.g., LiveState). Falls back to ReliableConn when unavailable (TCP/WSS).
+type EphemeralSender interface {
 	SendDatagram(frame []byte) error
 }
 
-// DatagramReceiver is an optional 1-method capability implemented by client
-// transports that receive unreliable datagrams (QUIC, WebTransport).
-type DatagramReceiver interface {
+// EphemeralReceiver is an optional unreliable, drop-oldest channel for receiving
+// best-effort messages (e.g., LiveState) on QUIC FlowEphemeral / WebTransport.
+type EphemeralReceiver interface {
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
 }
 
@@ -266,16 +269,16 @@ type quicStreamConn struct {
 
 type quicStreamDatagramConn struct {
 	*quicStreamConn
-	dgram DatagramSender
+	dgram EphemeralSender
 }
 
 func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
 	return c.dgram.SendDatagram(frame)
 }
 
-// NewQUICStreamConn wraps one bidirectional QUIC stream as a FrameConn.
-// When dgram is non-nil, the returned value also implements DatagramSender.
-func NewQUICStreamConn(stream *quic.Stream, dgram DatagramSender, onClose func() error) FrameConn {
+// NewQUICStreamConn wraps one bidirectional QUIC stream as a ReliableConn.
+// When dgram is non-nil, the returned value also implements EphemeralSender.
+func NewQUICStreamConn(stream *quic.Stream, dgram EphemeralSender, onClose func() error) ReliableConn {
 	base := &quicStreamConn{
 		stream:  stream,
 		r:       bufio.NewReaderSize(stream, 8192),
@@ -331,7 +334,7 @@ type tcpFrameConn struct {
 }
 
 // NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed Signal v2 frames.
-func NewTCPConn(conn *tls.Conn) FrameConn {
+func NewTCPConn(conn *tls.Conn) ReliableConn {
 	return &tcpFrameConn{conn: conn, r: bufio.NewReaderSize(conn, 8192)}
 }
 
@@ -367,8 +370,8 @@ type gobwasWSConn struct {
 }
 
 // NewGobwasWSConn wraps a client-side WebSocket net.Conn (dialed with gobwas/ws)
-// as a FrameConn, replying to Ping control frames automatically.
-func NewGobwasWSConn(conn net.Conn, br *bufio.Reader) FrameConn {
+// as a ReliableConn, replying to Ping control frames automatically.
+func NewGobwasWSConn(conn net.Conn, br *bufio.Reader) ReliableConn {
 	if br == nil {
 		br = bufio.NewReaderSize(conn, 8192)
 	}
@@ -443,16 +446,16 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 
 func (c *gobwasWSConn) Close() error { return c.conn.Close() }
 
-// ClientConn wraps a client-side FrameConn with typed SfuRequest/SfuEvent helpers.
+// ClientConn wraps a client-side ReliableConn with typed SfuRequest/SfuEvent helpers.
 type ClientConn struct {
-	fc FrameConn
+	fc ReliableConn
 }
 
 // NewClientConn wraps fc as a typed ClientConn.
-func NewClientConn(fc FrameConn) *ClientConn { return &ClientConn{fc: fc} }
+func NewClientConn(fc ReliableConn) *ClientConn { return &ClientConn{fc: fc} }
 
-// FrameConn returns the underlying FrameConn.
-func (c *ClientConn) FrameConn() FrameConn { return c.fc }
+// ReliableConn returns the underlying ReliableConn.
+func (c *ClientConn) ReliableConn() ReliableConn { return c.fc }
 
 // SendRequest marshals and writes req.
 func (c *ClientConn) SendRequest(ctx context.Context, req *signalv2pb.SfuRequest) error {
@@ -474,7 +477,7 @@ func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error
 
 // ReceiveActivity reads one unreliable LiveState event when supported.
 func (c *ClientConn) ReceiveActivity(ctx context.Context) (*signalv2pb.LiveState, error) {
-	dr, ok := c.fc.(DatagramReceiver)
+	dr, ok := c.fc.(EphemeralReceiver)
 	if !ok {
 		return nil, ErrUnavailable
 	}
@@ -489,7 +492,7 @@ func (c *ClientConn) ReceiveActivity(ctx context.Context) (*signalv2pb.LiveState
 	return ev.GetLiveState(), nil
 }
 
-// Close closes the underlying FrameConn.
+// Close closes the underlying ReliableConn.
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
 // DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.

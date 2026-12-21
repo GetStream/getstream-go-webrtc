@@ -53,14 +53,14 @@ type Sink interface {
 	OnStats(snap StatsSnapshot)
 }
 
-// ControlSink is an optional Sink capability for receiving unreliable
-// FlowControl (flow 3) datagrams carrying raw proto3 control frames.
-type ControlSink interface {
-	OnControl(frame []byte)
+// EphemeralSink is an optional Sink capability for receiving unreliable,
+// drop-oldest FlowEphemeral (flow 3) datagrams (e.g., LiveState).
+type EphemeralSink interface {
+	OnEphemeral(frame []byte)
 }
 
 // FlowDatagramSender sends raw payloads prefixed with a fixed flow ID on a QUIC
-// connection (used to carry unreliable Signal v2 frames on FlowControl without import coupling).
+// connection (used to carry unreliable Signal v2 frames on FlowEphemeral without import coupling).
 type FlowDatagramSender struct {
 	conn *quic.Conn
 	flow uint64
@@ -132,7 +132,7 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 }
 
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
-// FlowControl (3) over one shared *quic.Conn without touching signaling stream 0.
+// FlowEphemeral (3) over one shared *quic.Conn without touching signaling stream 0.
 type Conn struct {
 	qc     *quic.Conn
 	ctx    context.Context
@@ -166,10 +166,10 @@ func NewConn(qc *quic.Conn) *Conn {
 	return c
 }
 
-// ControlSender returns a FlowControl (flow 3) datagram sender suitable for
+// EphemeralSender returns a FlowEphemeral (flow 3) datagram sender suitable for
 // passing to signalv2.NewQUICStreamConn.
-func (c *Conn) ControlSender() *FlowDatagramSender {
-	return &FlowDatagramSender{conn: c.qc, flow: FlowControl}
+func (c *Conn) EphemeralSender() *FlowDatagramSender {
+	return &FlowDatagramSender{conn: c.qc, flow: FlowEphemeral}
 }
 
 // Stats returns the underlying QUIC connection stats.
@@ -285,8 +285,8 @@ func (c *Conn) readLoop() {
 			c.handleRTCP(pkt)
 		case FlowStats:
 			c.handleStats(pkt, statsScratch[:0])
-		case FlowControl:
-			c.handleControl(pkt)
+		case FlowEphemeral:
+			c.handleEphemeral(pkt)
 		}
 	}
 }
@@ -319,12 +319,12 @@ func (c *Conn) handleRTCP(pkt []byte) {
 	}
 }
 
-func (c *Conn) handleControl(pkt []byte) {
+func (c *Conn) handleEphemeral(pkt []byte) {
 	c.mu.Lock()
 	sink := c.sink
 	c.mu.Unlock()
-	if cs, ok := sink.(ControlSink); ok {
-		cs.OnControl(pkt)
+	if es, ok := sink.(EphemeralSink); ok {
+		es.OnEphemeral(pkt)
 	}
 }
 

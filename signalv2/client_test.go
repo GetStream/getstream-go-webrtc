@@ -111,20 +111,20 @@ func (p *pipeFrameConn) Close() error {
 	return nil
 }
 
-type funcConnector func(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error)
+type funcConnector func(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error)
 
-func (f funcConnector) Connect(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
+func (f funcConnector) Connect(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 	return f(ctx, target)
 }
 
-func sendEv(t *testing.T, fc FrameConn, ev *signalv2pb.SfuEvent) {
+func sendEv(t *testing.T, fc ReliableConn, ev *signalv2pb.SfuEvent) {
 	t.Helper()
 	b, err := MarshalFrame(ev)
 	require.NoError(t, err)
 	require.NoError(t, fc.WriteFrame(context.Background(), b))
 }
 
-func readReq(t *testing.T, fc FrameConn) *signalv2pb.SfuRequest {
+func readReq(t *testing.T, fc ReliableConn) *signalv2pb.SfuRequest {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -148,7 +148,7 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 		Listener:         lis,
 		ReconnectBackoff: 10 * time.Millisecond,
 		MaxBackoff:       50 * time.Millisecond,
-		Connector: funcConnector(func(_ context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
+		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 			if target == "sfu-bad" && failTarget {
 				return nil, nil, ErrUnavailable
 			}
@@ -305,7 +305,7 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	require.NoError(t, err)
 	defer cc.Close()
 	require.NoError(t, cc.SendRequest(ctx, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE}}}))
-	raw, err := cc.FrameConn().ReadFrame(ctx)
+	raw, err := cc.ReliableConn().ReadFrame(ctx)
 	require.NoError(t, err)
 	got, err := UnmarshalRequest(raw)
 	require.NoError(t, err)
@@ -500,7 +500,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 			URL:      "sfu-a",
 			Tokens:   staticToken("jwt"),
 			Listener: lis,
-			Connector: funcConnector(func(ctx context.Context, _ string) (FrameConn, *quicmedia.Conn, error) {
+			Connector: funcConnector(func(ctx context.Context, _ string) (ReliableConn, *quicmedia.Conn, error) {
 				close(dialStarted)
 				<-ctx.Done()
 				return nil, nil, ctx.Err()
@@ -530,7 +530,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 			URL:      "sfu-a",
 			Tokens:   staticToken("jwt"),
 			Listener: lis,
-			Connector: funcConnector(func(_ context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				c, s := newPipePair()
 				if target == "sfu-a" {
 					srvACh <- s
@@ -595,7 +595,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 			Listener:         lis,
 			ReconnectBackoff: 5 * time.Millisecond,
 			MaxBackoff:       10 * time.Millisecond,
-			Connector: funcConnector(func(_ context.Context, _ string) (FrameConn, *quicmedia.Conn, error) {
+			Connector: funcConnector(func(_ context.Context, _ string) (ReliableConn, *quicmedia.Conn, error) {
 				mu.Lock()
 				attempt++
 				cur := attempt
@@ -675,7 +675,7 @@ func TestGobwasWSControlFrameCapAndReadDeadlineReset(t *testing.T) {
 	cc, err := DialWS(ctx, "ws://"+ln.Addr().String(), nil)
 	require.NoError(t, err)
 	defer cc.Close()
-	_, err = cc.FrameConn().ReadFrame(ctx)
+	_, err = cc.ReliableConn().ReadFrame(ctx)
 	require.ErrorContains(t, err, "control frames")
 
 	// WithReadDeadline clears poisoned deadline after timeout so a subsequent read succeeds.

@@ -85,10 +85,11 @@ type AttachedInfo struct {
 	Directives        *signalv2pb.Directives
 }
 
-// Connector opens a Signal v2 signaling FrameConn and optional QUIC media multiplexer.
+// Connector dials a mandatory ReliableConn (all call state and control) and an
+// optional QUIC media multiplexer carrying FlowEphemeral datagrams.
 // Returning a nil *quicmedia.Conn is valid for TCP/WSS fallback transports.
 type Connector interface {
-	Connect(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error)
+	Connect(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error)
 }
 
 // TokenProvider supplies fresh join JWTs for initial Join and token-refresh retries.
@@ -96,8 +97,10 @@ type TokenProvider interface {
 	Token(ctx context.Context) ([]byte, error)
 }
 
-// Listener receives high-level client signaling events.
-// Embed NopListener to implement only the callbacks you need.
+// Listener receives Signal v2 events. OnAttached, OnStateChanged, OnDirectives,
+// and OnClosed are delivered reliably in order; OnLiveState is ephemeral and may
+// drop stale ticks under loss (never out of order). Embed NopListener to
+// implement only the callbacks you need.
 type Listener interface {
 	OnAttached(info AttachedInfo)
 	OnStateChanged(snap CallSnapshot)
@@ -185,7 +188,7 @@ func isValidMigrateURL(cfgURL, migURL string) bool {
 }
 
 // Connect attempts QUIC, then TLS/TCP, then WSS fallback against target (host:port or ws/wss URL).
-func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn, *quicmedia.Conn, error) {
+func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -207,7 +210,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn
 		wsTimeout = 0
 	}
 
-	dialWS := func() (FrameConn, *quicmedia.Conn, error) {
+	dialWS := func() (ReliableConn, *quicmedia.Conn, error) {
 		wCtx := ctx
 		var cancel context.CancelFunc
 		if wsTimeout > 0 {
@@ -218,7 +221,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn
 		if wErr != nil {
 			return nil, nil, wErr
 		}
-		return cc.FrameConn(), nil, nil
+		return cc.ReliableConn(), nil, nil
 	}
 
 	if wsOnly {
@@ -229,7 +232,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn
 	cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
 	qCancel()
 	if err == nil {
-		return cc.FrameConn(), qcMediaConn(qc), nil
+		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
@@ -239,7 +242,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (FrameConn
 	cc, err = DialTCP(tCtx, hostPort, tlsCfg)
 	tCancel()
 	if err == nil {
-		return cc.FrameConn(), nil, nil
+		return cc.ReliableConn(), nil, nil
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
@@ -273,7 +276,7 @@ type ClientConfig struct {
 }
 
 type clientLink struct {
-	fc       FrameConn
+	fc       ReliableConn
 	media    *quicmedia.Conn
 	readDone chan struct{}
 }
@@ -322,7 +325,7 @@ func (b clientMediaBridge) OnStats(snap quicmedia.StatsSnapshot) {
 	}
 }
 
-func (b clientMediaBridge) OnControl(frame []byte) {
+func (b clientMediaBridge) OnEphemeral(frame []byte) {
 	ev, err := UnmarshalEvent(frame)
 	if err != nil {
 		return

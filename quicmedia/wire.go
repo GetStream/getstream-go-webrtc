@@ -14,10 +14,10 @@ import (
 
 const (
 	// Flow IDs multiplexed on QUIC DATAGRAM frames (`varint flow_id | payload`).
-	FlowRTP     = 0
-	FlowRTCP    = 1
-	FlowStats   = 2
-	FlowControl = 3 // Unreliable control datagram (raw proto3 SfuRequest / SfuEvent).
+	FlowRTP       = 0
+	FlowRTCP      = 1
+	FlowStats     = 2
+	FlowEphemeral = 3 // Unreliable, drop-oldest ephemeral frames (e.g., LiveState).
 
 	MinRTP             = 12
 	MaxRTPDatagram     = 1400
