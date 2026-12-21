@@ -240,14 +240,26 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 	}
 }
 
-// Close stops inbound and outbound loops and waits for them to exit.
-// It does not close the underlying *quic.Conn.
-func (c *Conn) Close() {
+// Stop cancels inbound and outbound loops without waiting for them to exit.
+// Call Wait after closing the underlying *quic.Conn so blocked datagram sends
+// unblock immediately.
+func (c *Conn) Stop() {
 	c.once.Do(func() {
 		close(c.doneCh)
 		c.cancel()
 	})
+}
+
+// Wait blocks until inbound and outbound loops have exited.
+func (c *Conn) Wait() {
 	c.wg.Wait()
+}
+
+// Close stops inbound and outbound loops and waits for them to exit.
+// It does not close the underlying *quic.Conn.
+func (c *Conn) Close() {
+	c.Stop()
+	c.Wait()
 }
 
 func (c *Conn) writeLoop() {

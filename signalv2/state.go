@@ -160,55 +160,121 @@ func (s *CallStateStore) InboundTracks() []InboundTrackView {
 	return out
 }
 
+// ApplyAttached atomically transitions the store on a new Attached event.
+// When epoch is non-zero and differs from the committed epoch, all stale call
+// state (participants, pins, counts, pending chunks, publisher and inbound
+// routes) is cleared before applying upd.
+func (s *CallStateStore) ApplyAttached(epoch uint32, upd *signalv2pb.InboundTracks) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	routesDirty := false
+	if epoch != 0 && s.epoch != 0 && epoch != s.epoch {
+		s.byID = make(map[uint32]ParticipantView)
+		s.pins = nil
+		s.total = 0
+		s.anonymous = 0
+		s.truncated = false
+		s.ver = 0
+		s.clearPendingLocked()
+		clear(s.inbound)
+		s.epoch = epoch
+		s.inboundEpoch = epoch
+		routesDirty = true
+	} else if epoch != 0 {
+		if s.inboundEpoch != 0 && epoch != s.inboundEpoch && len(s.inbound) > 0 {
+			clear(s.inbound)
+			routesDirty = true
+		}
+		if s.epoch == 0 {
+			s.epoch = epoch
+		}
+		s.inboundEpoch = epoch
+	}
+	if s.applyInboundLocked(upd) {
+		routesDirty = true
+	}
+	if routesDirty {
+		s.rebuildSSRCIndexLocked()
+	}
+	return routesDirty
+}
+
 // ApplyInboundTracks applies a snapshot or incremental delta of downlink
 // receiver bindings. If epoch is non-zero and differs from the previous inbound
 // epoch, existing bindings are cleared before applying upd.
 func (s *CallStateStore) ApplyInboundTracks(epoch uint32, upd *signalv2pb.InboundTracks) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
+	routesDirty := false
 	if epoch != 0 && s.inboundEpoch != 0 && epoch != s.inboundEpoch {
 		if len(s.inbound) > 0 {
 			clear(s.inbound)
-			changed = true
+			routesDirty = true
 		}
 	}
 	if epoch != 0 {
 		s.inboundEpoch = epoch
 	}
-	if upd != nil {
-		changed = true
-		if upd.IsSnapshot {
-			clear(s.inbound)
-		}
-		for _, id := range upd.RemovedReceiverIds {
-			delete(s.inbound, id)
-		}
-		for _, tr := range upd.Tracks {
-			if tr == nil || tr.ReceiverId == 0 {
-				continue
-			}
-			if tr.ParticipantId == 0 || tr.TrackId == 0 {
-				delete(s.inbound, tr.ReceiverId)
-				continue
-			}
-			if _, exists := s.inbound[tr.ReceiverId]; !exists && len(s.inbound) >= maxTrackedReceivers {
-				continue
-			}
-			s.inbound[tr.ReceiverId] = InboundTrackView{
-				ReceiverID:    tr.ReceiverId,
-				ParticipantID: tr.ParticipantId,
-				TrackID:       tr.TrackId,
-				Paused:        tr.Paused,
-				SSRC:          tr.Ssrc,
-				RTXSSRC:       tr.RtxSsrc,
-			}
-		}
+	if s.applyInboundLocked(upd) {
+		routesDirty = true
 	}
-	if changed {
+	if routesDirty {
 		s.rebuildSSRCIndexLocked()
 	}
-	return changed
+	return routesDirty
+}
+
+func (s *CallStateStore) applyInboundLocked(upd *signalv2pb.InboundTracks) bool {
+	if upd == nil {
+		return false
+	}
+	routesDirty := false
+	if upd.IsSnapshot {
+		if len(s.inbound) > 0 {
+			clear(s.inbound)
+			routesDirty = true
+		}
+	}
+	for _, id := range upd.RemovedReceiverIds {
+		if _, ok := s.inbound[id]; ok {
+			delete(s.inbound, id)
+			routesDirty = true
+		}
+	}
+	for _, tr := range upd.Tracks {
+		if tr == nil || tr.ReceiverId == 0 {
+			continue
+		}
+		if tr.ParticipantId == 0 || tr.TrackId == 0 {
+			if _, ok := s.inbound[tr.ReceiverId]; ok {
+				delete(s.inbound, tr.ReceiverId)
+				routesDirty = true
+			}
+			continue
+		}
+		prev, exists := s.inbound[tr.ReceiverId]
+		if !exists && len(s.inbound) >= maxTrackedReceivers {
+			continue
+		}
+		next := InboundTrackView{
+			ReceiverID:    tr.ReceiverId,
+			ParticipantID: tr.ParticipantId,
+			TrackID:       tr.TrackId,
+			Paused:        tr.Paused,
+			SSRC:          tr.Ssrc,
+			RTXSSRC:       tr.RtxSsrc,
+		}
+		s.inbound[tr.ReceiverId] = next
+		// Skip full SSRC index rebuild for redundant or pause-only updates.
+		if !exists ||
+			prev.ParticipantID != next.ParticipantID ||
+			prev.TrackID != next.TrackID ||
+			prev.SSRC != next.SSRC ||
+			prev.RTXSSRC != next.RTXSSRC {
+			routesDirty = true
+		}
+	}
+	return routesDirty
 }
 
 // Participant looks up a participant by compact participant_id.
@@ -305,8 +371,8 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 		s.total = 0
 		s.anonymous = 0
 		s.truncated = false
-	} else if epochChanged || (cs.Version != 0 && cs.Version <= s.ver) {
-		// Stale delta or delta from a new epoch without snapshot: ignore.
+	} else if epochChanged || (s.ver > 0 && cs.Version <= s.ver) {
+		// Stale delta (including version=0 rollback) or delta from a new epoch without snapshot: ignore.
 		clear(chunks)
 		s.pendChunks = chunks[:0]
 		return false, epochChanged
@@ -399,6 +465,12 @@ func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochC
 
 func (s *CallStateStore) rebuildSSRCIndexLocked() {
 	clear(s.bySSRC)
+	setPubRoute := func(ssrc uint32, route TrackRoute) {
+		if prev, exists := s.bySSRC[ssrc]; exists && prev.ParticipantID > route.ParticipantID {
+			return
+		}
+		s.bySSRC[ssrc] = route
+	}
 	for _, p := range s.byID {
 		for _, tr := range p.Tracks {
 			if tr == nil || tr.TrackId == 0 {
@@ -409,19 +481,19 @@ func (s *CallStateStore) rebuildSSRCIndexLocked() {
 					continue
 				}
 				if layer.Ssrc != 0 {
-					s.bySSRC[layer.Ssrc] = TrackRoute{
+					setPubRoute(layer.Ssrc, TrackRoute{
 						ParticipantID: p.ParticipantID,
 						TrackID:       tr.TrackId,
 						LayerIndex:    uint32(li),
-					}
+					})
 				}
 				if layer.RtxSsrc != 0 {
-					s.bySSRC[layer.RtxSsrc] = TrackRoute{
+					setPubRoute(layer.RtxSsrc, TrackRoute{
 						ParticipantID: p.ParticipantID,
 						TrackID:       tr.TrackId,
 						LayerIndex:    uint32(li),
 						IsRTX:         true,
-					}
+					})
 				}
 			}
 		}
@@ -449,6 +521,38 @@ func (s *CallStateStore) rebuildSSRCIndexLocked() {
 				TrackID:       tr.TrackID,
 				ReceiverID:    tr.ReceiverID,
 				IsRTX:         true,
+			}
+		}
+		if tr.SSRC == 0 || tr.RTXSSRC == 0 {
+			if p, ok := s.byID[tr.ParticipantID]; ok {
+				for _, pt := range p.Tracks {
+					if pt == nil || pt.TrackId != tr.TrackID {
+						continue
+					}
+					for li, layer := range pt.Layers {
+						if layer == nil {
+							continue
+						}
+						if tr.SSRC == 0 && layer.Ssrc != 0 {
+							s.bySSRC[layer.Ssrc] = TrackRoute{
+								ParticipantID: tr.ParticipantID,
+								TrackID:       tr.TrackID,
+								ReceiverID:    tr.ReceiverID,
+								LayerIndex:    uint32(li),
+							}
+						}
+						if tr.RTXSSRC == 0 && layer.RtxSsrc != 0 {
+							s.bySSRC[layer.RtxSsrc] = TrackRoute{
+								ParticipantID: tr.ParticipantID,
+								TrackID:       tr.TrackID,
+								ReceiverID:    tr.ReceiverID,
+								LayerIndex:    uint32(li),
+								IsRTX:         true,
+							}
+						}
+					}
+					break
+				}
 			}
 		}
 	}

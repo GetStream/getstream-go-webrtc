@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -239,24 +240,25 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	oldClose := readReq(t, srvA)
 	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, oldClose.GetClose().GetCode())
 
-	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join.
+	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join on the active
+	// post-migration target ("sfu-bad"), not the retired source ("sfu-a").
 	sendEv(t, srvB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
 		Code: signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
 	}}})
-	var srvA2 *pipeFrameConn
+	var srvB2 *pipeFrameConn
 	require.Eventually(t, func() bool {
 		mu.Lock()
-		s := srvConns["sfu-a"]
+		s := srvConns["sfu-bad"]
 		mu.Unlock()
-		if s != srvA {
-			srvA2 = s
+		if s != srvB {
+			srvB2 = s
 			return true
 		}
 		return false
 	}, 2*time.Second, 5*time.Millisecond)
-	refreshReq := readReq(t, srvA2)
+	refreshReq := readReq(t, srvB2)
 	require.NotNil(t, refreshReq.GetAttach().GetJoin())
-	sendEv(t, srvA2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+	sendEv(t, srvB2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
 		SessionId: "sess-1", ResumeToken: []byte("res-3"), SelfParticipantId: 1, Epoch: 30, StateVersion: 1,
 	}}})
 	require.Eventually(t, func() bool {
@@ -1030,4 +1032,178 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	if len(s.InboundTracks()) != 0 {
 		t.Fatalf("expected empty snapshot to clear all bindings, got %+v", s.InboundTracks())
 	}
+}
+
+type leaveOnAttachedListener struct {
+	NopListener
+	client *Client
+	done   chan struct{}
+}
+
+func (l *leaveOnAttachedListener) OnAttached(AttachedInfo) {
+	_ = l.client.Leave(context.Background(), nil)
+	close(l.done)
+}
+
+func sendMockEv(t *testing.T, p *pipeFrameConn, ev *signalv2pb.SfuEvent) {
+	t.Helper()
+	b, err := MarshalFrameInto(nil, ev)
+	require.NoError(t, err)
+	require.NoError(t, p.WriteFrame(context.Background(), b))
+}
+
+func readMockReq(t *testing.T, p *pipeFrameConn) *signalv2pb.SfuRequest {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	b, err := p.ReadFrame(ctx, nil)
+	require.NoError(t, err)
+	req, err := UnmarshalRequest(b)
+	require.NoError(t, err)
+	return req
+}
+
+func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
+	// Leave from OnAttached must not deadlock.
+	conn, srv := newPipePair()
+	lis := &leaveOnAttachedListener{done: make(chan struct{})}
+	cli := NewClient(ClientConfig{
+		URL:     "sfu-a:443",
+		CallCID: "call-1",
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return conn, nil, nil
+		}),
+		Tokens:   staticToken("jwt"),
+		Listener: lis,
+	})
+	lis.client = cli
+	go func() {
+		_ = readMockReq(t, srv)
+		sendMockEv(t, srv, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+			SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
+		}}})
+	}()
+	if err := cli.Join(context.Background()); err != nil && !errors.Is(err, ErrClosed) {
+		t.Fatalf("unexpected join err: %v", err)
+	}
+	select {
+	case <-lis.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Leave from OnAttached deadlocked")
+	}
+}
+
+func TestStateStoreZeroSSRCInheritZeroVerAndPauseOnly(t *testing.T) {
+	s := NewCallStateStore()
+	s.Apply(&signalv2pb.CallState{
+		Epoch:      1,
+		Version:    5,
+		IsSnapshot: true,
+		Participants: []*signalv2pb.Participant{{
+			ParticipantId: 10,
+			UserId:        "alice",
+			Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{
+				TrackId: 2,
+				Layers:  []*signalv2pb.Layer{{Ssrc: 7001, RtxSsrc: 7002}},
+			}}},
+		}},
+	})
+	// Zero-version delta must not roll back version 5.
+	if ok, _ := s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 0}); ok || s.Version() != 5 {
+		t.Fatalf("expected version 0 delta rejected, got ok=%v ver=%d", ok, s.Version())
+	}
+	// InboundTrack with ssrc=0 inherits publisher layer SSRCs and attaches ReceiverID.
+	if !s.ApplyInboundTracks(1, &signalv2pb.InboundTracks{
+		IsSnapshot: true,
+		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 7, ParticipantId: 10, TrackId: 2}},
+	}) {
+		t.Fatal("expected inbound change to mark routes dirty")
+	}
+	if r, ok := s.ResolveSSRC(7001); !ok || r != (TrackRoute{ParticipantID: 10, TrackID: 2, ReceiverID: 7}) {
+		t.Fatalf("expected inherited route 7001 -> receiver 7, got %+v ok=%v", r, ok)
+	}
+	if r, ok := s.ResolveSSRC(7002); !ok || r != (TrackRoute{ParticipantID: 10, TrackID: 2, ReceiverID: 7, IsRTX: true}) {
+		t.Fatalf("expected inherited rtx route 7002 -> receiver 7, got %+v ok=%v", r, ok)
+	}
+	// Pause-only update must NOT trigger route rebuild (returns false).
+	if s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
+		Tracks: []*signalv2pb.InboundTrack{{ReceiverId: 7, ParticipantId: 10, TrackId: 2, Paused: true}},
+	}) {
+		t.Fatal("expected pause-only update to skip route rebuild")
+	}
+	if tr, ok := s.InboundTrack(7); !ok || !tr.Paused {
+		t.Fatalf("expected paused=true stored, got %+v ok=%v", tr, ok)
+	}
+	// ApplyAttached with new epoch wipes stale participants and routes atomically.
+	s.ApplyAttached(2, nil)
+	if _, ok := s.ResolveSSRC(7001); ok || s.Epoch() != 2 || len(s.Snapshot().Participants) != 0 {
+		t.Fatalf("expected epoch jump in ApplyAttached to wipe state, epoch=%d", s.Epoch())
+	}
+}
+
+func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
+	c1, s1 := newPipePair()
+	c2, s2 := newPipePair()
+	conns := []*pipeFrameConn{c1, c2}
+	idx := 0
+	var mu sync.Mutex
+	cli := NewClient(ClientConfig{
+		URL:     "sfu-a:443",
+		CallCID: "call-1",
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			mu.Lock()
+			c := conns[idx]
+			idx++
+			mu.Unlock()
+			return c, nil, nil
+		}),
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	// Caller-owned subscription mutated after Subscribe must not affect wire/replay.
+	sub := &signalv2pb.TrackSubscription{ParticipantId: 7, TrackId: 1, Width: 640}
+	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{sub}))
+	sub.Width = 1920
+
+	go func() {
+		_ = readMockReq(t, s1) // Attach
+		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+			SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
+		}}})
+		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+			Epoch: 1, Version: 1, IsSnapshot: true,
+			Participants: []*signalv2pb.Participant{{ParticipantId: 7, UserId: "p7"}},
+		}}})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+	// Subscribe sent before Join MUST arrive on first attachment with isolated Width=640.
+	subReq := readMockReq(t, s1)
+	got := subReq.GetSubscribe().GetSubscriptions()
+	require.Len(t, got, 1)
+	require.Equal(t, uint32(640), got[0].Width)
+
+	// Failed migration sending pre-Attached CallState(epoch:99) must NOT corrupt epoch 1 state.
+	go func() {
+		_ = readMockReq(t, s2) // Resume on B
+		sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+			Epoch: 99, Version: 1, IsSnapshot: true,
+			Participants: []*signalv2pb.Participant{{ParticipantId: 99, UserId: "ghost"}},
+		}}})
+		sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+			Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE,
+		}}})
+	}()
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+		Url: "sfu-b:443", DeadlineMs: 1000,
+	}}})
+	require.Eventually(t, func() bool {
+		return cli.State() == StateAttached
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	snap := cli.Snapshot()
+	require.Equal(t, uint32(1), snap.Epoch)
+	require.Len(t, snap.Participants, 1)
+	require.Equal(t, "p7", snap.Participants[0].UserID)
 }
