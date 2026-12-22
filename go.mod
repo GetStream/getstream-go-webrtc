@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/GetStream/getstream-go/v5 v5.2.0
-	github.com/GetStream/protocol v1.50.1-0.20261222163336-42b03eb56736
+	github.com/GetStream/protocol v1.50.1-0.20261222165153-7cc9179e320a
 	github.com/gammazero/deque v1.1.0
 	github.com/gobwas/ws v1.4.0
 	github.com/golang-jwt/jwt/v5 v5.3.0

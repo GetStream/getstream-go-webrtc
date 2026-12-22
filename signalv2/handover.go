@@ -522,6 +522,9 @@ func (c *Client) dialAndAttach(
 		return nil, nil, nil, false, 0, ctxErr
 	}
 	lnk := &clientLink{fc: fc, media: mc, allowUnauthFresh: allowUnauthFresh, readDone: make(chan struct{})}
+	if qp, ok := fc.(interface{ UnwrapQUIC() *quic.Conn }); ok {
+		lnk.qc = qp.UnwrapQUIC()
+	}
 	isJoin := len(joinTok) > 0 || len(resumeTok) == 0
 	var resumeEpoch, curVer uint32
 	if !isJoin {

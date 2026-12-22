@@ -180,15 +180,15 @@ func ReadVarintFrame(r *bufio.Reader, dst []byte) ([]byte, error) {
 	return buf, nil
 }
 
-// MarshalFrameInto marshals a vtproto message into dst[:0], reusing dst when its
-// capacity is sufficient, and enforces MaxMessageBytes.
-func MarshalFrameInto(dst []byte, m interface {
+// MarshalFrameIntoMax marshals a vtproto message into dst[:0], reusing dst when its
+// capacity is sufficient, and enforces maxBytes.
+func MarshalFrameIntoMax(dst []byte, m interface {
 	SizeVT() int
 	MarshalToSizedBufferVT([]byte) (int, error)
-},
+}, maxBytes int,
 ) ([]byte, error) {
 	sz := m.SizeVT()
-	if sz == 0 || sz > MaxMessageBytes {
+	if sz == 0 || sz > maxBytes {
 		return nil, fmt.Errorf("signalv2: message size %d out of range", sz)
 	}
 	buf := reuseOrGrow(dst, sz)
@@ -196,10 +196,20 @@ func MarshalFrameInto(dst []byte, m interface {
 	if err != nil {
 		return nil, err
 	}
-	if n == 0 || n > MaxMessageBytes {
+	if n == 0 || n > maxBytes {
 		return nil, fmt.Errorf("signalv2: message size %d out of range", n)
 	}
 	return buf[:n], nil
+}
+
+// MarshalFrameInto marshals a vtproto message into dst[:0], reusing dst when its
+// capacity is sufficient, and enforces MaxMessageBytes.
+func MarshalFrameInto(dst []byte, m interface {
+	SizeVT() int
+	MarshalToSizedBufferVT([]byte) (int, error)
+},
+) ([]byte, error) {
+	return MarshalFrameIntoMax(dst, m, MaxMessageBytes)
 }
 
 // MarshalFrame marshals a vtproto message and enforces MaxMessageBytes.
@@ -279,6 +289,7 @@ func WithReadDeadline(
 }
 
 type quicStreamConn struct {
+	qc         *quic.Conn
 	stream     *quic.Stream
 	r          *bufio.Reader
 	writeMu    sync.Mutex
@@ -289,6 +300,8 @@ type quicStreamConn struct {
 	closeOnce  sync.Once
 	closeErr   error
 }
+
+func (c *quicStreamConn) UnwrapQUIC() *quic.Conn { return c.qc }
 
 type quicStreamDatagramConn struct {
 	*quicStreamConn
@@ -577,13 +590,95 @@ func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error
 // Close closes the underlying ReliableConn.
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
+// WriteUniFrame writes one length-prefixed frame on a fresh QUIC unidirectional
+// stream and closes it with FIN. Zero Stream-0 HoL blocking, zero extra RTT.
+func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
+	if qc == nil {
+		return ErrUnavailable
+	}
+	if len(frame) == 0 || len(frame) > MaxUniStreamMessageBytes {
+		return fmt.Errorf("%w: uni-stream frame size %d out of range", ErrInvalid, len(frame))
+	}
+	openCtx, cancel := context.WithTimeout(ctx, UniStreamReadTimeout)
+	defer cancel()
+	st, err := qc.OpenUniStreamSync(openCtx)
+	if err != nil {
+		return err
+	}
+	dl := time.Now().Add(UniStreamReadTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = st.SetWriteDeadline(dl)
+	var hdr [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(hdr[:], uint64(len(frame)))
+	if _, err := st.Write(hdr[:n]); err != nil {
+		st.CancelWrite(0)
+		return err
+	}
+	if _, err := st.Write(frame); err != nil {
+		st.CancelWrite(0)
+		return err
+	}
+	if err := st.Close(); err != nil {
+		st.CancelWrite(0)
+		return err
+	}
+	return nil
+}
+
+// ReadUniFrame reads one bounded uvarint length-prefixed frame from a QUIC
+// unidirectional stream, verifying the declared length <= maxBytes before allocating.
+func ReadUniFrame(ctx context.Context, st *quic.ReceiveStream, maxBytes int) ([]byte, error) {
+	if st == nil {
+		return nil, ErrInvalid
+	}
+	if maxBytes <= 0 || maxBytes > MaxUniStreamMessageBytes {
+		maxBytes = MaxUniStreamMessageBytes
+	}
+	readCtx, cancel := context.WithTimeout(ctx, UniStreamReadTimeout)
+	defer cancel()
+	if dl, ok := readCtx.Deadline(); ok {
+		_ = st.SetReadDeadline(dl)
+	}
+	stop := context.AfterFunc(readCtx, func() {
+		st.CancelRead(0)
+	})
+	defer stop()
+
+	limit := int64(binary.MaxVarintLen64 + maxBytes)
+	br := bufio.NewReaderSize(io.LimitReader(st, limit), 4096)
+	n, err := binary.ReadUvarint(br)
+	if err != nil {
+		st.CancelRead(0)
+		return nil, err
+	}
+	if n == 0 || n > uint64(maxBytes) {
+		st.CancelRead(0)
+		return nil, fmt.Errorf("signalv2: invalid uni-stream frame length %d", n)
+	}
+	buf := make([]byte, int(n))
+	if _, err := io.ReadFull(br, buf); err != nil {
+		st.CancelRead(0)
+		return nil, err
+	}
+	// Enforce single-frame uni-stream: reject unexpected trailing bytes or read errors.
+	var extra [1]byte
+	if m, rErr := br.Read(extra[:]); m > 0 || (rErr != nil && !errors.Is(rErr, io.EOF)) {
+		st.CancelRead(0)
+		return nil, fmt.Errorf("signalv2: unexpected trailing bytes on uni-stream")
+	}
+	return buf, nil
+}
+
 // DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
 // Fails with ErrUnavailable if the peer did not negotiate RFC 9221 datagram support.
 func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
 	conn, err := quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), &quic.Config{
-		EnableDatagrams: true,
-		MaxIdleTimeout:  15 * time.Second,
-		KeepAlivePeriod: 5 * time.Second,
+		EnableDatagrams:       true,
+		MaxIncomingUniStreams: MaxIncomingUniStreams,
+		MaxIdleTimeout:        15 * time.Second,
+		KeepAlivePeriod:       5 * time.Second,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -601,6 +696,12 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 	fc := NewQUICStreamConn(stream, dgram, func() error {
 		return conn.CloseWithError(0, "closed")
 	})
+	switch w := fc.(type) {
+	case *quicStreamConn:
+		w.qc = conn
+	case *quicStreamDatagramConn:
+		w.qc = conn
+	}
 	return NewClientConn(fc), conn, nil
 }
 

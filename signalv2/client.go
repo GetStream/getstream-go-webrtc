@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	"github.com/quic-go/quic-go"
 	"github.com/pion/rtcp"
 	"google.golang.org/protobuf/proto"
 
@@ -131,35 +132,17 @@ type ConnectionStateListener interface {
 }
 
 // CustomEventListener is an optional Listener capability receiving app-defined
-// CustomEvent messages. Reliable events are serialized with other reliable
+// CustomEvent messages (excluding reserved "sys.*" internal events). Reliable
+// events are chunk-reassembled transparently and serialized with other reliable
 // callbacks; unreliable events arrive over FlowEphemeral without blocking them.
 type CustomEventListener interface {
 	OnCustomEvent(ev *signalv2pb.CustomEvent)
 }
 
-const (
-	// MaxCustomEventName bounds CustomEvent.name in bytes (non-empty UTF-8).
-	MaxCustomEventName = 64
-	// MaxCustomEventData bounds reliable CustomEvent.data in bytes.
-	MaxCustomEventData = 4096
-	// MaxUnreliableCustomEventData bounds unreliable (FlowEphemeral) CustomEvent.data in bytes.
-	MaxUnreliableCustomEventData = 1100
-)
-
-// ValidateCustomEvent validates CustomEvent name and data bounds for reliable
-// or unreliable (FlowEphemeral) delivery.
-func ValidateCustomEvent(name string, data []byte, reliable bool) error {
-	if len(name) == 0 || len(name) > MaxCustomEventName || !utf8.ValidString(name) {
-		return fmt.Errorf("%w: invalid custom event name", ErrInvalid)
-	}
-	maxData := MaxUnreliableCustomEventData
-	if reliable {
-		maxData = MaxCustomEventData
-	}
-	if len(data) > maxData {
-		return fmt.Errorf("%w: custom event data size %d exceeds %d", ErrInvalid, len(data), maxData)
-	}
-	return nil
+// InternalEventListener is an optional Listener capability receiving reserved
+// "sys.*" SFU-to-SDK internal events. These are never delivered to CustomEventListener.
+type InternalEventListener interface {
+	OnInternalEvent(ev *signalv2pb.CustomEvent)
 }
 
 // NopListener is an embeddable no-op Listener implementation.
@@ -278,12 +261,14 @@ func findTrackType(tracks []*signalv2pb.Track, trackID uint32) signalv2pb.TrackT
 
 type clientLink struct {
 	fc               ReliableConn
+	qc               *quic.Conn
 	media            *quicmedia.Conn
 	gen              uint32 // generation actually transmitted on this link's Attach frame
 	allowUnauthFresh bool   // credential policy granted for this link's target
 	attachedSubsRev  uint64 // userSubsRev included in Attach.subscribe
 	attachSentSubs   bool   // true when Attach.subscribe was actually transmitted
 	pubSubMu         sync.Mutex
+	customMsgID      atomic.Uint32
 	readDone         chan struct{}
 	readStarted      atomic.Bool
 }
@@ -374,13 +359,27 @@ func (b clientMediaBridge) OnEphemeral(frame []byte) {
 	}
 	switch p := ev.Payload.(type) {
 	case *signalv2pb.SfuEvent_CustomEvent:
-		if p.CustomEvent != nil && b.c.customLis != nil && ValidateCustomEvent(p.CustomEvent.Name, p.CustomEvent.Data, false) == nil {
-			b.c.mu.Lock()
-			stillActive := b.c.lnk == b.lnk && b.c.state != StateClosed
-			b.c.mu.Unlock()
-			if stillActive {
-				b.c.customLis.OnCustomEvent(p.CustomEvent)
-			}
+		ce := p.CustomEvent
+		if ce == nil || !IsSingleFrameCustomEvent(ce) || ValidateCustomEvent(ce.Name, ce.Data, false) != nil {
+			return
+		}
+		isInternal := IsInternalEventName(ce.Name)
+		if isInternal && b.c.internalLis == nil {
+			return
+		}
+		if !isInternal && b.c.customLis == nil {
+			return
+		}
+		b.c.mu.Lock()
+		stillActive := b.c.lnk == b.lnk && b.c.state != StateClosed
+		b.c.mu.Unlock()
+		if !stillActive {
+			return
+		}
+		if isInternal {
+			b.c.internalLis.OnInternalEvent(ce)
+		} else {
+			b.c.customLis.OnCustomEvent(ce)
 		}
 	}
 }
@@ -394,9 +393,10 @@ type Client struct {
 	store     *CallStateStore
 	listener  Listener
 	deltaLis  DeltaListener
-	connLis   ConnectionStateListener
-	customLis CustomEventListener
-	wantSnap  bool
+	connLis     ConnectionStateListener
+	customLis   CustomEventListener
+	internalLis InternalEventListener
+	wantSnap    bool
 
 	mu                 sync.Mutex
 	dispatchCond       *sync.Cond
@@ -459,6 +459,7 @@ func NewClient(cfg ClientConfig) *Client {
 	deltaLis, hasDelta := l.(DeltaListener)
 	connLis, _ := l.(ConnectionStateListener)
 	customLis, _ := l.(CustomEventListener)
+	internalLis, _ := l.(InternalEventListener)
 	c := &Client{
 		cfg:           cfg,
 		store:         NewCallStateStore(),
@@ -466,6 +467,7 @@ func NewClient(cfg ClientConfig) *Client {
 		deltaLis:      deltaLis,
 		connLis:       connLis,
 		customLis:     customLis,
+		internalLis:   internalLis,
 		wantSnap:      hasStateSnapshotConsumer(l, hasDelta),
 		closedDone:    make(chan struct{}),
 		reconnectWake: make(chan struct{}, 1),
@@ -750,9 +752,13 @@ func (c *Client) SendStats(r quicmedia.StatsReport) error {
 	return lnk.media.SendStats(r)
 }
 
-// SendEvent sends a reliable CustomEvent over ReliableConn.
+// SendEvent sends a reliable CustomEvent. Payloads <= MaxCustomEventSingleData (16 KiB)
+// travel as a single frame on Stream 0. Larger payloads up to MaxCustomEventData (256 KiB)
+// travel unchunked on a dedicated QUIC unidirectional stream when available, or as <= 4 KiB
+// chunks over TCP/WSS so tunneled media and urgent control frames interleave cleanly.
+// Reserved "sys.*" names are rejected.
 func (c *Client) SendEvent(ctx context.Context, name string, data []byte) error {
-	if err := ValidateCustomEvent(name, data, true); err != nil {
+	if err := ValidateClientCustomEvent(name, data, true); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -768,19 +774,45 @@ func (c *Client) SendEvent(ctx context.Context, name string, data []byte) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_CustomEvent{
-		CustomEvent: &signalv2pb.CustomEvent{Name: name, Data: data},
-	}})
-	if err != nil && !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
-		c.retireAndReconnect(lnk)
+	if len(data) > MaxCustomEventSingleData && lnk.qc != nil {
+		raw, err := MarshalFrameIntoMax(nil, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_CustomEvent{
+			CustomEvent: &signalv2pb.CustomEvent{Name: name, Data: data},
+		}}, MaxUniStreamMessageBytes)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if err := WriteUniFrame(ctx, lnk.qc, raw); err != nil {
+			if !errors.Is(err, ErrInvalid) && ctx.Err() == nil && lnk.qc.Context().Err() != nil {
+				c.retireAndReconnect(lnk)
+			}
+			return err
+		}
+		return nil
 	}
-	return err
+	chunks, err := SplitCustomEvent(name, data, MaxTunnelCustomEventChunkData, func() uint32 {
+		return lnk.customMsgID.Add(1)
+	})
+	if err != nil {
+		return err
+	}
+	for _, ch := range chunks {
+		if err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_CustomEvent{
+			CustomEvent: ch,
+		}}); err != nil {
+			if !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
+				c.retireAndReconnect(lnk)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
-// SendUnreliableEvent sends a best-effort CustomEvent over FlowEphemeral
+// SendUnreliableEvent sends a best-effort single-frame CustomEvent over FlowEphemeral
 // (QUIC datagram, or bounded lower-priority tunnel queue on TLS/TCP and WSS).
+// Reserved "sys.*" names are rejected.
 func (c *Client) SendUnreliableEvent(name string, data []byte) bool {
-	if ValidateCustomEvent(name, data, false) != nil {
+	if ValidateClientCustomEvent(name, data, false) != nil {
 		return false
 	}
 	c.mu.Lock()
@@ -1006,9 +1038,15 @@ func (c *Client) installLink(
 	}
 	lnk.readStarted.Store(true)
 	c.wg.Add(1)
+	if lnk.qc != nil {
+		c.wg.Add(1)
+	}
 	c.mu.Unlock()
 
 	go c.readLoop(lnk)
+	if lnk.qc != nil {
+		go c.acceptUniStreams(lnk)
+	}
 	c.reconcileDesired(c.ctx, lnk, attachedTracksRev, stagedRemap)
 	return old, oldSessionID, true
 }
@@ -1732,6 +1770,8 @@ func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *signalv2pb.S
 func (c *Client) readLoop(lnk *clientLink) {
 	defer c.wg.Done()
 	defer close(lnk.readDone)
+	assembler := NewCustomEventAssembler(MaxCustomEventData, false)
+	defer assembler.Reset()
 	rxBuf := make([]byte, 0, initialRxBufCap)
 	for {
 		b, err := lnk.fc.ReadFrame(c.ctx, trimRxBuf(rxBuf))
@@ -1783,13 +1823,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 				c.endDispatch()
 			}
 		case *signalv2pb.SfuEvent_CustomEvent:
-			if p.CustomEvent != nil && c.customLis != nil && ValidateCustomEvent(p.CustomEvent.Name, p.CustomEvent.Data, true) == nil {
-				if !c.beginDispatch(lnk) {
-					continue
-				}
-				c.customLis.OnCustomEvent(p.CustomEvent)
-				c.endDispatch()
-			}
+			c.dispatchCustomEvent(lnk, assembler, p.CustomEvent)
 		case *signalv2pb.SfuEvent_Migrate:
 			if p.Migrate != nil {
 				c.handleMigrate(lnk, p.Migrate)
@@ -1810,6 +1844,82 @@ func (c *Client) readLoop(lnk *clientLink) {
 				return
 			}
 		}
+	}
+}
+
+func (c *Client) dispatchCustomEvent(lnk *clientLink, assembler *CustomEventAssembler, ce *signalv2pb.CustomEvent) {
+	if ce == nil {
+		return
+	}
+	var completed *signalv2pb.CustomEvent
+	if assembler != nil {
+		var aErr error
+		completed, aErr = assembler.Push(ce)
+		if aErr != nil || completed == nil {
+			return
+		}
+	} else {
+		if !IsSingleFrameCustomEvent(ce) || ValidateCustomEvent(ce.Name, ce.Data, true) != nil {
+			return
+		}
+		completed = ce
+	}
+	isInternal := IsInternalEventName(completed.Name)
+	if (isInternal && c.internalLis == nil) || (!isInternal && c.customLis == nil) {
+		return
+	}
+	if !c.beginDispatch(lnk) {
+		return
+	}
+	if isInternal {
+		c.internalLis.OnInternalEvent(completed)
+	} else {
+		c.customLis.OnCustomEvent(completed)
+	}
+	c.endDispatch()
+}
+
+func (c *Client) acceptUniStreams(lnk *clientLink) {
+	defer c.wg.Done()
+	sem := make(chan struct{}, MaxIncomingUniStreams)
+	var innerWG sync.WaitGroup
+	defer innerWG.Wait()
+	for {
+		st, err := lnk.qc.AcceptUniStream(c.ctx)
+		if err != nil {
+			return
+		}
+		c.mu.Lock()
+		isCurrent := c.lnk == lnk && c.state != StateClosed
+		c.mu.Unlock()
+		if !isCurrent {
+			st.CancelRead(0)
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			st.CancelRead(0)
+			continue
+		}
+		innerWG.Add(1)
+		go func(rs *quic.ReceiveStream) {
+			defer innerWG.Done()
+			defer func() { <-sem }()
+			raw, rErr := ReadUniFrame(c.ctx, rs, MaxUniStreamMessageBytes)
+			if rErr != nil {
+				return
+			}
+			ev, uErr := UnmarshalEvent(raw)
+			if uErr != nil {
+				return
+			}
+			ce := ev.GetCustomEvent()
+			if ce == nil {
+				return
+			}
+			c.dispatchCustomEvent(lnk, nil, ce)
+		}(st)
 	}
 }
 
@@ -1879,9 +1989,11 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 			}
 		}
 		if ctx.Err() == nil {
-			_ = c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
+			closeCtx, closeCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			_ = c.sendReq(closeCtx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
 				Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
 			}})
+			closeCancel()
 		}
 		if lnk.readStarted.Load() && ctx.Err() == nil {
 			timer := time.NewTimer(200 * time.Millisecond)
