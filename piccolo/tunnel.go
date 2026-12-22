@@ -9,9 +9,9 @@ import (
 )
 
 const (
-	// mediaTunnelPrefixMax marks frames with frame[0] < 0x08 as tunneled
-	// quicmedia flow datagrams; valid proto3 wire tags always have field >= 1
-	// so frame[0] >= 0x08 never collides.
+	// mediaTunnelPrefixMax marks frames with frame[0] < 0x08 as tunneled quicmedia
+	// flow datagrams: 0x00..0x03 are FrameRTP..FrameEphemeral and 0x04..0x07 are
+	// reserved flow IDs that quicmedia drops. Signaling frame types start at 0x10.
 	mediaTunnelPrefixMax = 0x08
 	tunnelMediaQueueCap  = 64
 	tunnelMaxPooledBytes = 1 + quicmedia.MaxRTPDatagram

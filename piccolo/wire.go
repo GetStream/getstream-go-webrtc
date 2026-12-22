@@ -28,10 +28,10 @@ import (
 )
 
 const (
-	// ALPN identifies the Signal v2 signaling protocol on QUIC and TLS/TCP connections.
+	// ALPN identifies the Piccolo signaling protocol on QUIC and TLS/TCP connections.
 	ALPN = "stream-sfu-v2"
 
-	// MaxMessageBytes bounds a single serialized SfuRequest or SfuEvent.
+	// MaxMessageBytes bounds a single [type][payload] frame on a ReliableConn.
 	MaxMessageBytes = 64 * 1024
 
 	// MaxChunkBytes is the default CallState snapshot/delta chunk cap.
@@ -54,7 +54,7 @@ var varintBufPool = sync.Pool{
 	},
 }
 
-// Sentinel errors shared by Signal v2 servers, backends, and clients.
+// Sentinel errors shared by Piccolo servers, backends, and clients.
 var (
 	ErrUnauthorized  = errors.New("piccolo: unauthorized")
 	ErrForbidden     = errors.New("piccolo: forbidden")
@@ -362,7 +362,7 @@ type tcpFrameConn struct {
 	writeErr error
 }
 
-// NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed Signal v2 frames.
+// NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed Piccolo frames.
 func NewTCPConn(conn *tls.Conn) ReliableConn {
 	return &tcpFrameConn{conn: conn, r: bufio.NewReaderSize(conn, 8192)}
 }
@@ -526,11 +526,10 @@ func (c *gobwasWSConn) Close() error { return c.conn.Close() }
 // ClientConn wraps a client-side ReliableConn with typed frame helpers and
 // reusable scratch buffers for zero-alloc steady-state reads and writes.
 type ClientConn struct {
-	fc         ReliableConn
-	sendMu     sync.Mutex
-	rxBuf      []byte
-	ephemRxBuf []byte
-	txBuf      []byte
+	fc     ReliableConn
+	sendMu sync.Mutex
+	rxBuf  []byte
+	txBuf  []byte
 }
 
 // NewClientConn wraps fc as a typed ClientConn.

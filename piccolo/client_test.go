@@ -466,13 +466,13 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 func TestDefaultConnectorTargetValidation(t *testing.T) {
 	invalid := []string{
 		"",
-		"http://example.com:8080/signalv2",
-		"https://example.com/signalv2",
+		"http://example.com:8080/signal/v2",
+		"https://example.com/signal/v2",
 		"file:///etc/passwd",
 		"ftp://example.com:21",
 		"javascript://alert(1)",
 		"wss:///nohost",
-		"ws://:8080/signalv2",
+		"ws://:8080/signal/v2",
 		"example.com",
 		":443",
 		"::1:443",
@@ -492,35 +492,35 @@ func TestDefaultConnectorTargetValidation(t *testing.T) {
 	require.Equal(t, "wss://[::1]:8443/custom", wsURL)
 	require.False(t, wsOnly)
 
-	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://[::1]:8443/signalv2", "/ignored")
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://[::1]:8443/signal/v2", "/ignored")
 	require.NoError(t, err)
 	require.Equal(t, "[::1]:8443", hp)
 	require.Equal(t, "::1", host)
-	require.Equal(t, "wss://[::1]:8443/signalv2", wsURL)
+	require.Equal(t, "wss://[::1]:8443/signal/v2", wsURL)
 	require.False(t, wsOnly)
 
-	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://sfu.example.com/signalv2", "/signal/v2")
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("wss://sfu.example.com/signal/v2", "/signal/v2")
 	require.NoError(t, err)
 	require.Equal(t, "sfu.example.com:443", hp)
 	require.Equal(t, "sfu.example.com", host)
-	require.Equal(t, "wss://sfu.example.com/signalv2", wsURL)
+	require.Equal(t, "wss://sfu.example.com/signal/v2", wsURL)
 	require.False(t, wsOnly)
 
-	hp, host, wsURL, wsOnly, err = parseConnectorTarget("ws://[::1]/signalv2", "/signal/v2")
+	hp, host, wsURL, wsOnly, err = parseConnectorTarget("ws://[::1]/signal/v2", "/signal/v2")
 	require.NoError(t, err)
 	require.Equal(t, "[::1]:80", hp)
 	require.Equal(t, "::1", host)
-	require.Equal(t, "ws://[::1]/signalv2", wsURL)
+	require.Equal(t, "ws://[::1]/signal/v2", wsURL)
 	require.True(t, wsOnly)
 
 	// Migrate URL validation prevents non-ws/wss schemes and TLS downgrade.
 	require.True(t, isValidMigrateURL("wss://a:443", ""))
 	require.True(t, isValidMigrateURL("wss://a:443", "sfu-b"))
-	require.True(t, isValidMigrateURL("wss://a:443", "wss://[::1]:443/signalv2"))
-	require.True(t, isValidMigrateURL("ws://a:8080/signalv2", "ws://b:8080/signalv2"))
-	require.False(t, isValidMigrateURL("wss://a:443", "ws://b:8080/signalv2"))
-	require.False(t, isValidMigrateURL("a:443", "ws://b:8080/signalv2"))
-	require.False(t, isValidMigrateURL("wss://a:443", "http://b:8080/signalv2"))
+	require.True(t, isValidMigrateURL("wss://a:443", "wss://[::1]:443/signal/v2"))
+	require.True(t, isValidMigrateURL("ws://a:8080/signal/v2", "ws://b:8080/signal/v2"))
+	require.False(t, isValidMigrateURL("wss://a:443", "ws://b:8080/signal/v2"))
+	require.False(t, isValidMigrateURL("a:443", "ws://b:8080/signal/v2"))
+	require.False(t, isValidMigrateURL("wss://a:443", "http://b:8080/signal/v2"))
 	require.False(t, isValidMigrateURL("wss://a:443", "file:///etc/passwd"))
 }
 

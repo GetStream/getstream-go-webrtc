@@ -3,6 +3,7 @@
 //
 //	liveMu -> mu
 //	lnk.pubSubMu -> mu
+//	lnk.fragMu -> mu (held across a whole FrameFragment sequence on TCP/WSS)
 //	mu is never held across store.mu, fc.WriteFrame/ReadFrame, or user callbacks.
 //
 // Reliable callbacks (OnAttached, OnSessionUpdate, OnStateChanged/OnStateDelta, OnClosed)
@@ -28,7 +29,7 @@ import (
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 )
 
-// ClientState is the explicit Signal v2 client finite state machine.
+// ClientState is the explicit Piccolo client finite state machine.
 type ClientState uint8
 
 const (
@@ -108,7 +109,7 @@ type TokenProvider interface {
 	Token(ctx context.Context) ([]byte, error)
 }
 
-// Listener receives Signal v2 events. OnAttached, OnStateChanged, OnSessionUpdate,
+// Listener receives Piccolo events. OnAttached, OnStateChanged, OnSessionUpdate,
 // and OnClosed are delivered reliably in order. Embed NopListener to
 // implement only the callbacks you need.
 type Listener interface {
@@ -155,7 +156,7 @@ func cloneCallState(cs *piccolopb.CallState) *piccolopb.CallState {
 	return proto.Clone(cs).(*piccolopb.CallState)
 }
 
-// ClientConfig configures a high-level Signal v2 Client.
+// ClientConfig configures a high-level Piccolo Client.
 type ClientConfig struct {
 	URL              string
 	CallCID          string
@@ -262,6 +263,7 @@ type clientLink struct {
 	attachedSubsRev  uint64 // userSubsRev included in Attach.subscribe
 	attachSentSubs   bool   // true when Attach.subscribe was actually transmitted
 	pubSubMu         sync.Mutex
+	fragMu           sync.Mutex // serializes FrameFragment sequences on TCP/WSS
 	customMsgID      atomic.Uint32
 	readDone         chan struct{}
 	readStarted      atomic.Bool
@@ -395,7 +397,7 @@ func (c *Client) isCallbackGoroutineLocked(gid uint64) bool {
 	return gid != 0 && ((c.inDispatch && c.dispatchGID == gid) || (c.connFlushing && c.flushGID == gid))
 }
 
-// Client manages the full Signal v2 client lifecycle behind one handle:
+// Client manages the full Piccolo client lifecycle behind one handle:
 // connect/fallback, materialized CallState, declarative Publish/Subscribe,
 // QUIC Flow 0–3 media forwarding, automatic reconnect/token refresh, and
 // make-before-break Migrate handover with rollback on target failure.
@@ -816,17 +818,34 @@ func (c *Client) SendEvent(ctx context.Context, name string, data []byte) error 
 		}
 		return nil
 	}
+	// One fragment sequence at a time per link: interleaved sequences from concurrent
+	// senders would exceed the peer's MaxInflightFragments/MaxInflightFragmentBytes bounds.
+	lnk.fragMu.Lock()
+	defer lnk.fragMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	frags, err := SplitWireFragments(raw, MaxTunnelFragmentPayload, func() uint32 {
 		return lnk.customMsgID.Add(1)
 	})
 	if err != nil {
 		return err
 	}
-	for _, fr := range frags {
-		if err := lnk.fc.WriteFrame(ctx, fr); err != nil {
-			if !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
-				c.retireAndReconnect(lnk)
-			}
+	// Once chunk 0 is on the wire the peer holds a partial reassembly that only the
+	// final chunk or a link reset releases, so the remaining chunks ignore caller
+	// cancellation (bounded by UniStreamReadTimeout overall) and any failure
+	// retires the link instead of leaking a reassembly slot on the peer.
+	if err := lnk.fc.WriteFrame(ctx, frags[0]); err != nil {
+		if !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
+			c.retireAndReconnect(lnk)
+		}
+		return err
+	}
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), UniStreamReadTimeout)
+	defer wcancel()
+	for _, fr := range frags[1:] {
+		if err := lnk.fc.WriteFrame(wctx, fr); err != nil {
+			c.retireAndReconnect(lnk)
 			return err
 		}
 	}
@@ -1834,6 +1853,10 @@ func (c *Client) readLoop(lnk *clientLink) {
 			}
 			c.dispatchCustomEvent(lnk, b[1:])
 		case FrameFragment:
+			if lnk.qc != nil {
+				// 0x30 is a TCP/WSS-only envelope; QUIC carries large events on uni-streams.
+				continue
+			}
 			full, fErr := assembler.Push(b[1:])
 			if fErr != nil || len(full) == 0 || full[0] != FrameServerEvent {
 				continue

@@ -386,6 +386,10 @@ func TestInvalidFlowAndEnqueueAfterRemoteClose(t *testing.T) {
 	badSender := NewFlowDatagramSender(cliQC, badFlow)
 	require.ErrorIs(t, badSender.SendDatagram([]byte{0x01}), ErrInvalidFlow)
 
+	// Empty and oversize frames are rejected before they can pin ring-slot capacity.
+	require.ErrorIs(t, cliConn.EphemeralSender().SendDatagram(nil), ErrTruncated)
+	require.ErrorIs(t, cliConn.EphemeralSender().SendDatagram(make([]byte, MaxRTPDatagram+1)), ErrTooLong)
+
 	// After remote QUIC close, SendRTP must return false instead of stranding packets.
 	_ = srvQC.CloseWithError(0, "remote closed")
 	require.Eventually(t, func() bool {

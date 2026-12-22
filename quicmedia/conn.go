@@ -128,13 +128,7 @@ func (s *FlowDatagramSender) start() {
 }
 
 func (s *FlowDatagramSender) pump() {
-	if s.flow > quicvarint.Max {
-		return
-	}
 	ctx := s.ctx
-	if ctx == nil {
-		ctx = s.conn.Context()
-	}
 	var local []byte
 	for {
 		select {
@@ -155,30 +149,29 @@ func (s *FlowDatagramSender) pump() {
 			if !ok {
 				break
 			}
-			if s.flow < 64 && len(local) <= MaxRTPDatagram {
-				bp := dgramPool.Get().(*[]byte)
-				d := AppendFlowDatagram((*bp)[:0], s.flow, local)
-				_ = s.conn.SendDatagram(d)
-				*bp = d[:0]
-				dgramPool.Put(bp)
-			} else {
-				_ = s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, quicvarint.Len(s.flow)+len(local)), s.flow, local))
-			}
+			bp := dgramPool.Get().(*[]byte)
+			d := AppendFlowDatagram((*bp)[:0], s.flow, local)
+			_ = s.conn.SendDatagram(d)
+			*bp = d[:0]
+			dgramPool.Put(bp)
 		}
 	}
 }
 
 // SendDatagram queues one unreliable flow-prefixed datagram without blocking,
-// dropping the oldest queued frame when the bounded ring is full.
+// dropping the oldest queued frame when the bounded ring is full. Frames must be
+// 1..=MaxRTPDatagram bytes so ring slots stay bounded and reusable.
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
 	if s.flow > quicvarint.Max {
 		return ErrInvalidFlow
 	}
-	ctx := s.ctx
-	if ctx == nil {
-		ctx = s.conn.Context()
+	if len(frame) == 0 {
+		return ErrTruncated
 	}
-	if err := ctx.Err(); err != nil {
+	if len(frame) > MaxRTPDatagram {
+		return ErrTooLong
+	}
+	if err := s.ctx.Err(); err != nil {
 		return err
 	}
 	s.start()
@@ -427,7 +420,8 @@ func (c *Conn) SendDatagram(frame []byte) error {
 	return nil
 }
 
-// ErrQueueFull is returned by SendStats in tunnel mode when the outbound media queue is full.
+// ErrQueueFull is returned by Conn.SendDatagram, and by SendStats in tunnel mode,
+// when the outbound media queue is full.
 var ErrQueueFull = errors.New("quicmedia: send queue full")
 
 // SendStats encodes r as a QST1 frame and sends it directly on FlowStats (flow 2)
