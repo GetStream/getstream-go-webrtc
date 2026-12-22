@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -359,6 +360,41 @@ func (b clientMediaBridge) OnEphemeral(frame []byte) {
 	b.c.customLis.OnCustomEvent(ce)
 }
 
+func currentGID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	for i := range len(prefix) {
+		if buf[i] != prefix[i] {
+			return 0
+		}
+	}
+	var id uint64
+	parsed := false
+	for i := len(prefix); i < n; i++ {
+		b := buf[i]
+		if b == ' ' {
+			if parsed {
+				return id
+			}
+			return 0
+		}
+		if b < '0' || b > '9' {
+			return 0
+		}
+		id = id*10 + uint64(b-'0')
+		parsed = true
+	}
+	return 0
+}
+
+func (c *Client) isCallbackGoroutineLocked(gid uint64) bool {
+	return gid != 0 && ((c.inDispatch && c.dispatchGID == gid) || (c.connFlushing && c.flushGID == gid))
+}
+
 // Client manages the full Signal v2 client lifecycle behind one handle:
 // connect/fallback, materialized CallState, declarative Publish/Subscribe,
 // QUIC Flow 0–3 media forwarding, automatic reconnect/token refresh, and
@@ -375,11 +411,13 @@ type Client struct {
 	mu                 sync.Mutex
 	dispatchCond       *sync.Cond
 	inDispatch         bool
+	dispatchGID        uint64
 	closedNotified     bool
 	closePending       bool
 	winCloseCode       piccolopb.CloseCode
 	closedDone         chan struct{}
 	connFlushing       bool
+	flushGID           uint64
 	transitionHead     int
 	pendingTransitions []stateTransition
 
@@ -488,6 +526,7 @@ func (c *Client) flushTransitions() {
 		return
 	}
 	c.connFlushing = true
+	c.flushGID = currentGID()
 	for c.transitionHead < len(c.pendingTransitions) && !c.closedNotified {
 		t := c.pendingTransitions[c.transitionHead]
 		c.transitionHead++
@@ -500,9 +539,11 @@ func (c *Client) flushTransitions() {
 		c.mu.Lock()
 	}
 	c.connFlushing = false
+	c.flushGID = 0
 	if c.closePending && !c.closedNotified && !c.inDispatch {
 		c.closePending = false
 		c.inDispatch = true
+		c.dispatchGID = currentGID()
 		c.closedNotified = true
 		code := c.winCloseCode
 		c.transitionHead = 0
@@ -512,6 +553,7 @@ func (c *Client) flushTransitions() {
 		c.mu.Lock()
 		close(c.closedDone)
 		c.inDispatch = false
+		c.dispatchGID = 0
 		c.dispatchCond.Broadcast()
 		c.mu.Unlock()
 		return
@@ -553,6 +595,7 @@ func (c *Client) beginDispatch(lnk *clientLink) bool {
 		return false
 	}
 	c.inDispatch = true
+	c.dispatchGID = currentGID()
 	c.mu.Unlock()
 	return true
 }
@@ -574,6 +617,7 @@ func (c *Client) endDispatch() {
 		if c.connFlushing {
 			// Active transition drainer will flush remaining transitions and emit OnClosed.
 			c.inDispatch = false
+			c.dispatchGID = 0
 			c.dispatchCond.Broadcast()
 			c.mu.Unlock()
 			return
@@ -590,11 +634,13 @@ func (c *Client) endDispatch() {
 			}
 		}
 		c.inDispatch = false
+		c.dispatchGID = 0
 		c.dispatchCond.Broadcast()
 		c.mu.Unlock()
 		return
 	}
 	c.inDispatch = false
+	c.dispatchGID = 0
 	c.dispatchCond.Broadcast()
 	c.mu.Unlock()
 }
@@ -608,10 +654,13 @@ func (c *Client) emitClose() {
 	if c.inDispatch || c.connFlushing {
 		c.closePending = true
 		done := c.closedDone
+		self := c.isCallbackGoroutineLocked(currentGID())
 		c.mu.Unlock()
-		// Wait briefly for an external concurrent callback to finish and invoke OnClosed.
-		// Bounded so a callback that calls Leave() on its own goroutine never deadlocks.
-		timer := time.NewTimer(100 * time.Millisecond)
+		if self {
+			return
+		}
+		// Wait for the active callback goroutine to finish and invoke OnClosed.
+		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-done:
 			timer.Stop()
@@ -620,6 +669,7 @@ func (c *Client) emitClose() {
 		return
 	}
 	c.inDispatch = true
+	c.dispatchGID = currentGID()
 	c.mu.Unlock()
 	c.flushTransitions()
 	c.mu.Lock()
@@ -631,6 +681,7 @@ func (c *Client) emitClose() {
 		}
 	}
 	c.inDispatch = false
+	c.dispatchGID = 0
 	c.dispatchCond.Broadcast()
 	c.mu.Unlock()
 }
@@ -1872,12 +1923,18 @@ func (c *Client) acceptUniStreams(lnk *clientLink) {
 // the stream (up to 200ms), and shuts down without calling media.Wait() so it
 // never deadlocks if invoked from a Listener or MediaSink callback.
 func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) error {
+	gid := currentGID()
 	c.mu.Lock()
 	if c.state == StateClosed {
+		if c.isCallbackGoroutineLocked(gid) {
+			if !c.closedNotified {
+				c.closePending = true
+			}
+			c.mu.Unlock()
+			return nil
+		}
 		done := c.closedDone
 		c.mu.Unlock()
-		// Wait briefly for the winning Leave/finishClose to deliver OnClosed
-		// (bounded so re-entrant Leave inside a callback never deadlocks).
 		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-done:
@@ -1888,6 +1945,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		}
 		return nil
 	}
+	inCallback := c.isCallbackGoroutineLocked(gid)
 	c.closeStateLocked(piccolopb.CloseCode_CLOSE_CODE_LEAVE)
 	lnk := c.lnk
 	c.lnk = nil
@@ -1940,7 +1998,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 				closeCancel()
 			}
 		}
-		if lnk.readStarted.Load() && ctx.Err() == nil {
+		if !inCallback && lnk.readStarted.Load() && ctx.Err() == nil {
 			if rem := time.Until(shutdownDeadline); rem > 0 {
 				timer := time.NewTimer(rem)
 				select {
@@ -1954,13 +2012,32 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		}
 		lnk.closeNonBlocking()
 		c.cancel()
-		if rem := time.Until(shutdownDeadline); rem > 0 && ctx.Err() == nil {
+		if !inCallback {
+			if rem := time.Until(shutdownDeadline); rem > 0 && ctx.Err() == nil {
+				done := make(chan struct{})
+				go func() {
+					c.wg.Wait()
+					close(done)
+				}()
+				timer := time.NewTimer(rem)
+				select {
+				case <-done:
+					timer.Stop()
+				case <-ctx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		}
+	} else {
+		c.cancel()
+		if !inCallback {
 			done := make(chan struct{})
 			go func() {
 				c.wg.Wait()
 				close(done)
 			}()
-			timer := time.NewTimer(rem)
+			timer := time.NewTimer(200 * time.Millisecond)
 			select {
 			case <-done:
 				timer.Stop()
@@ -1968,21 +2045,6 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 				timer.Stop()
 			case <-timer.C:
 			}
-		}
-	} else {
-		c.cancel()
-		done := make(chan struct{})
-		go func() {
-			c.wg.Wait()
-			close(done)
-		}()
-		timer := time.NewTimer(200 * time.Millisecond)
-		select {
-		case <-done:
-			timer.Stop()
-		case <-ctx.Done():
-			timer.Stop()
-		case <-timer.C:
 		}
 	}
 	c.emitClose()
