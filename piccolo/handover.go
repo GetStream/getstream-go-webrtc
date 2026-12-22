@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/quic-go/quic-go"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
@@ -191,16 +191,16 @@ func qcMediaConn(qc *quic.Conn) *quicmedia.Conn {
 	return quicmedia.NewConn(qc)
 }
 
-type closeErr struct{ code signalv2pb.CloseCode }
+type closeErr struct{ code piccolopb.CloseCode }
 
-func (e closeErr) Error() string { return "signalv2: closed with " + e.code.String() }
+func (e closeErr) Error() string { return "piccolo: closed with " + e.code.String() }
 
-func closeCodeAndAction(err error) (signalv2pb.CloseCode, CloseAction) {
+func closeCodeAndAction(err error) (piccolopb.CloseCode, CloseAction) {
 	var ce closeErr
 	if errors.As(err, &ce) {
 		return ce.code, ActionForCloseCode(ce.code)
 	}
-	return signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE, CloseRetryBackoff
+	return piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE, CloseRetryBackoff
 }
 
 func trimRxBuf(b []byte) []byte {
@@ -247,7 +247,7 @@ func (c *Client) NetworkChanged(ctx context.Context) error {
 			deadlineMs = uint32(ms)
 		}
 	}
-	c.startHandover(lnk, &signalv2pb.Migrate{
+	c.startHandover(lnk, &piccolopb.Migrate{
 		Url:        activeURL,
 		DeadlineMs: deadlineMs,
 	}, false)
@@ -258,7 +258,7 @@ func (c *Client) NetworkChanged(ctx context.Context) error {
 // goroutine so the source readLoop continues processing KICKED/CALL_ENDED,
 // state updates, and token rotations while the candidate connects.
 // A newer valid Migrate supersedes any in-flight handover.
-func (c *Client) handleMigrate(oldLnk *clientLink, mig *signalv2pb.Migrate) {
+func (c *Client) handleMigrate(oldLnk *clientLink, mig *piccolopb.Migrate) {
 	c.startHandover(oldLnk, mig, true)
 }
 
@@ -269,7 +269,7 @@ func (c *Client) isClosedOrLostOwnership(ownerAttempt uint64) bool {
 	return lost
 }
 
-func (c *Client) startHandover(oldLnk *clientLink, mig *signalv2pb.Migrate, supersede bool) {
+func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, supersede bool) {
 	c.mu.Lock()
 	if c.lnk != oldLnk || c.state == StateClosed {
 		c.mu.Unlock()
@@ -365,8 +365,8 @@ func (c *Client) runMigrate(
 
 	backoff := initialMigrateBackoff
 	needFresh := len(tok) == 0
-	var refreshCode signalv2pb.CloseCode
-	var terminalCode signalv2pb.CloseCode
+	var refreshCode piccolopb.CloseCode
+	var terminalCode piccolopb.CloseCode
 	isTerminal := false
 
 	for attempt := 0; mCtx.Err() == nil; attempt++ {
@@ -385,7 +385,7 @@ func (c *Client) runMigrate(
 		var resumeTok []byte
 		if needFresh {
 			// Gate initial cold Join separately from the intentional RESUME_EXPIRED exception.
-			allowFresh := refreshCode == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
+			allowFresh := refreshCode == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
 			if !allowFresh || c.cfg.Tokens == nil {
 				goto failed
 			}
@@ -405,9 +405,9 @@ func (c *Client) runMigrate(
 				return
 			}
 			if retired != nil {
-				closeCode := signalv2pb.CloseCode_CLOSE_CODE_LEAVE
+				closeCode := piccolopb.CloseCode_CLOSE_CODE_LEAVE
 				if att.SessionId != "" && att.SessionId == oldSessionID {
-					closeCode = signalv2pb.CloseCode_CLOSE_CODE_REPLACED
+					closeCode = piccolopb.CloseCode_CLOSE_CODE_REPLACED
 				}
 				c.retireLink(retired, closeCode)
 			}
@@ -425,7 +425,7 @@ func (c *Client) runMigrate(
 		case CloseRefreshToken:
 			// On an approved target: RESUME_EXPIRED always falls back to cold Join;
 			// UNAUTHORIZED only sends a fresh JWT if allowUnauthFresh was granted upfront.
-			allowFresh := code == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
+			allowFresh := code == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
 			if !allowFresh || c.cfg.Tokens == nil || needFresh {
 				refreshCode = code
 				goto failed
@@ -474,7 +474,7 @@ failed:
 	c.mu.Unlock()
 	c.flushTransitions()
 
-	deniedRefresh := refreshCode == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !allowUnauthFresh
+	deniedRefresh := refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !allowUnauthFresh
 	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || deniedRefresh || len(resumeTok) == 0, refreshCode, false, allowUnauthFresh, recAttempt)
 	if err == nil || c.isClosedOrLostOwnership(recAttempt) || c.ctx.Err() != nil {
 		return
@@ -483,10 +483,10 @@ failed:
 	c.finishClose(code)
 }
 
-func (c *Client) retireLink(retired *clientLink, code signalv2pb.CloseCode) {
+func (c *Client) retireLink(retired *clientLink, code piccolopb.CloseCode) {
 	closeCtx, cCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cCancel()
-	_ = c.sendTyped(closeCtx, retired, FrameClientClose, &signalv2pb.Close{Code: code})
+	_ = c.sendTyped(closeCtx, retired, FrameClientClose, &piccolopb.Close{Code: code})
 	// Source readLoop remains the sole reader; wait briefly for it to drain and exit.
 	timer := time.NewTimer(200 * time.Millisecond)
 	select {
@@ -505,7 +505,7 @@ func (c *Client) dialAndAttach(
 	resumeTok []byte,
 	joinTok []byte,
 	allowUnauthFresh bool,
-) (*clientLink, *signalv2pb.Attached, []*signalv2pb.CallState, bool, uint64, error) {
+) (*clientLink, *piccolopb.Attached, []*piccolopb.CallState, bool, uint64, error) {
 	fc, mc, err := c.cfg.Connector.Connect(ctx, target)
 	if err != nil {
 		return nil, nil, nil, false, 0, err
@@ -538,10 +538,10 @@ func (c *Client) dialAndAttach(
 	lnk.attachedSubsRev = subsRev
 	c.mu.Unlock()
 
-	var att *signalv2pb.Attach
+	var att *piccolopb.Attach
 	if isJoin {
-		att = &signalv2pb.Attach{
-			Mode: &signalv2pb.Attach_Join{Join: &signalv2pb.Join{
+		att = &piccolopb.Attach{
+			Mode: &piccolopb.Attach_Join{Join: &piccolopb.Join{
 				Token:            joinTok,
 				CallCid:          c.cfg.CallCID,
 				UnifiedSessionId: c.cfg.UnifiedSessionID,
@@ -555,8 +555,8 @@ func (c *Client) dialAndAttach(
 			Subscribe:       attSub,
 		}
 	} else {
-		att = &signalv2pb.Attach{
-			Mode: &signalv2pb.Attach_Resume{Resume: &signalv2pb.Resume{
+		att = &piccolopb.Attach{
+			Mode: &piccolopb.Attach_Resume{Resume: &piccolopb.Resume{
 				Token:        resumeTok,
 				Epoch:        resumeEpoch,
 				StateVersion: curVer,
@@ -587,7 +587,7 @@ func (c *Client) dialAndAttach(
 	return lnk, attached, staged, stagedOverflow, tracksRev, nil
 }
 
-func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *signalv2pb.Attach) (*signalv2pb.Attached, []*signalv2pb.CallState, bool, error) {
+func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *piccolopb.Attach) (*piccolopb.Attached, []*piccolopb.CallState, bool, error) {
 	var stackBuf [512]byte
 	raw, err := MarshalTypedFrameInto(stackBuf[:0], FrameAttach, att)
 	if err != nil {
@@ -597,7 +597,7 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *si
 		return nil, nil, false, err
 	}
 	rxBuf := make([]byte, 0, initialRxBufCap)
-	var staged []*signalv2pb.CallState
+	var staged []*piccolopb.CallState
 	stagedBytes := 0
 	stagedOverflow := false
 	for {
@@ -611,19 +611,19 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *si
 		}
 		switch b[0] {
 		case FrameAttached:
-			attached := &signalv2pb.Attached{}
+			attached := &piccolopb.Attached{}
 			if err := attached.UnmarshalVT(b[1:]); err != nil {
 				return nil, nil, false, err
 			}
 			return attached, staged, stagedOverflow, nil
 		case FrameServerClose:
-			cl := &signalv2pb.Close{}
+			cl := &piccolopb.Close{}
 			if err := cl.UnmarshalVT(b[1:]); err != nil {
 				return nil, nil, false, err
 			}
 			return nil, nil, false, closeErr{code: cl.GetCode()}
 		case FrameCallState:
-			cs := &signalv2pb.CallState{}
+			cs := &piccolopb.CallState{}
 			if err := cs.UnmarshalVT(b[1:]); err != nil {
 				return nil, nil, false, err
 			}
@@ -648,7 +648,7 @@ func (c *Client) attachWithRetry(
 	primaryTarget string,
 	resumeTok []byte,
 	needFresh bool,
-	refreshCode signalv2pb.CloseCode,
+	refreshCode piccolopb.CloseCode,
 	immediateFirst bool,
 	allowUnauthFresh bool,
 	ownerAttempt uint64,
@@ -736,7 +736,7 @@ func (c *Client) attachWithRetry(
 				aCancel()
 				return closeErr{code: code}
 			case CloseRefreshToken:
-				if code == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !targetAllowsUnauth {
+				if code == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !targetAllowsUnauth {
 					aCancel()
 					lastErr = closeErr{code: code}
 					if hasAlt && !useEntry {
@@ -758,11 +758,11 @@ func (c *Client) attachWithRetry(
 				continue
 			}
 		}
-		if needFresh && !targetAllowsUnauth && refreshCode != signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED {
+		if needFresh && !targetAllowsUnauth && refreshCode != piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED {
 			// Skip sending a fresh JWT to an unauthorized cross-host migration target;
 			// route directly to the configured entry URL without consuming a retry attempt.
 			aCancel()
-			if refreshCode == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED {
+			if refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED {
 				lastErr = closeErr{code: refreshCode}
 			} else {
 				lastErr = ErrUnauthorized
@@ -819,7 +819,7 @@ func (c *Client) attachWithRetry(
 	return ErrUnavailable
 }
 
-func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCode) {
+func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCode) {
 	c.mu.Lock()
 	if c.state == StateClosed || c.state == StateReconnecting {
 		c.mu.Unlock()
@@ -842,7 +842,7 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCo
 		return
 	}
 	// If no active handover preserved source death, REPLACED is terminal.
-	if initialCode == signalv2pb.CloseCode_CLOSE_CODE_REPLACED {
+	if initialCode == piccolopb.CloseCode_CLOSE_CODE_REPLACED {
 		if !c.closeStateLocked(initialCode) {
 			c.mu.Unlock()
 			return
@@ -894,7 +894,7 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCo
 		old.closeNonBlocking()
 	}
 
-	var refreshCode signalv2pb.CloseCode
+	var refreshCode piccolopb.CloseCode
 	if ActionForCloseCode(initialCode) == CloseRefreshToken {
 		refreshCode = initialCode
 	}

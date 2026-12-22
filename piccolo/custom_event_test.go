@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"bufio"
@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/gobwas/ws"
 	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go"
@@ -235,7 +235,7 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 				}
 				switch b[0] {
 				case FrameAttach:
-					out, _ := MarshalTypedFrame(FrameAttached, &signalv2pb.Attached{
+					out, _ := MarshalTypedFrame(FrameAttached, &piccolopb.Attached{
 						SessionId:   "sess-ce",
 						Epoch:       1,
 						ResumeToken: []byte("res-ce"),

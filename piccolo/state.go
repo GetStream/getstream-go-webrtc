@@ -1,11 +1,11 @@
-package signalv2
+package piccolo
 
 import (
 	"cmp"
 	"slices"
 	"sync"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -34,16 +34,16 @@ const (
 
 func cloneParticipantView(p ParticipantView) ParticipantView {
 	if p.Tracks != nil {
-		tracks := make([]*signalv2pb.Track, len(p.Tracks))
+		tracks := make([]*piccolopb.Track, len(p.Tracks))
 		for i, tr := range p.Tracks {
 			if tr != nil {
-				tracks[i] = proto.Clone(tr).(*signalv2pb.Track)
+				tracks[i] = proto.Clone(tr).(*piccolopb.Track)
 			}
 		}
 		p.Tracks = tracks
 	}
 	if p.Metadata != nil {
-		p.Metadata = proto.Clone(p.Metadata).(*signalv2pb.ParticipantMetadata)
+		p.Metadata = proto.Clone(p.Metadata).(*piccolopb.ParticipantMetadata)
 	}
 	return p
 }
@@ -68,8 +68,8 @@ type ResolvedMediaRoute struct {
 	LayerIndex    uint32
 	IsRTX         bool
 	IsRED         bool
-	TrackType     signalv2pb.TrackType
-	Codec         signalv2pb.CodecId
+	TrackType     piccolopb.TrackType
+	Codec         piccolopb.CodecId
 	PayloadType   uint8
 }
 
@@ -89,8 +89,8 @@ type ParticipantView struct {
 	Backstage     bool
 	UserID        string
 	SessionID     string
-	Tracks        []*signalv2pb.Track
-	Metadata      *signalv2pb.ParticipantMetadata
+	Tracks        []*piccolopb.Track
+	Metadata      *piccolopb.ParticipantMetadata
 	hasTrackList  bool
 }
 
@@ -157,7 +157,7 @@ type CallStateStore struct {
 	pendSnap    bool
 	pendNextIdx uint32
 	pendBytes   int
-	pendChunks  []*signalv2pb.CallState
+	pendChunks  []*piccolopb.CallState
 }
 
 // NewCallStateStore creates an empty CallStateStore.
@@ -245,7 +245,7 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 	if !ok {
 		return ResolvedMediaRoute{}, false
 	}
-	var track *signalv2pb.Track
+	var track *piccolopb.Track
 	if p, hasP := s.byID[route.ParticipantID]; hasP {
 		for _, tr := range p.Tracks {
 			if tr != nil && tr.TrackId == route.TrackID {
@@ -262,8 +262,8 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 				ReceiverID:    route.ReceiverID,
 				LayerIndex:    route.LayerIndex,
 				IsRTX:         route.IsRTX,
-				TrackType:     signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED,
-				Codec:         signalv2pb.CodecId_CODEC_ID_OPUS,
+				TrackType:     piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED,
+				Codec:         piccolopb.CodecId_CODEC_ID_OPUS,
 				PayloadType:   payloadType,
 			}, true
 		}
@@ -275,7 +275,7 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 			if enc == nil {
 				continue
 			}
-			if (enc.PayloadType != 0 || enc.Codec == signalv2pb.CodecId_CODEC_ID_PCMU) && pt32 == enc.PayloadType {
+			if (enc.PayloadType != 0 || enc.Codec == piccolopb.CodecId_CODEC_ID_PCMU) && pt32 == enc.PayloadType {
 				return ResolvedMediaRoute{
 					ParticipantID: route.ParticipantID,
 					TrackID:       route.TrackID,
@@ -314,7 +314,7 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 		}
 		return ResolvedMediaRoute{}, false
 	}
-	if track.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO {
+	if track.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
 		if payloadType == 96 || payloadType == 111 {
 			return ResolvedMediaRoute{
 				ParticipantID: route.ParticipantID,
@@ -322,8 +322,8 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 				ReceiverID:    route.ReceiverID,
 				LayerIndex:    route.LayerIndex,
 				IsRTX:         route.IsRTX,
-				TrackType:     signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-				Codec:         signalv2pb.CodecId_CODEC_ID_OPUS,
+				TrackType:     piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Codec:         piccolopb.CodecId_CODEC_ID_OPUS,
 				PayloadType:   payloadType,
 			}, true
 		}
@@ -336,7 +336,7 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 		LayerIndex:    route.LayerIndex,
 		IsRTX:         route.IsRTX,
 		TrackType:     track.TrackType,
-		Codec:         signalv2pb.CodecId_CODEC_ID_UNSPECIFIED,
+		Codec:         piccolopb.CodecId_CODEC_ID_UNSPECIFIED,
 		PayloadType:   payloadType,
 	}, true
 }
@@ -398,13 +398,13 @@ func (s *CallStateStore) MarkResyncNeeded() {
 // ApplyAttached atomically transitions the store on a new Attached event.
 // Pending chunks are always cleared. When epoch is non-zero and differs from
 // the committed epoch, all stale call state is cleared before applying upd.
-func (s *CallStateStore) ApplyAttached(epoch uint32, upd *signalv2pb.InboundTracks) bool {
+func (s *CallStateStore) ApplyAttached(epoch uint32, upd *piccolopb.InboundTracks) bool {
 	return s.ApplyAttachedSession(epoch, "", upd)
 }
 
 // ApplyAttachedSession atomically transitions the store on a new Attached event,
 // also wiping inbound receiver bindings when sessionID changes within the same epoch.
-func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, upd *signalv2pb.InboundTracks) bool {
+func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, upd *piccolopb.InboundTracks) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.clearPendingLocked()
@@ -463,7 +463,7 @@ func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, up
 // ApplyInboundTracks applies a snapshot or incremental delta of downlink
 // receiver bindings. If epoch is non-zero and differs from the previous inbound
 // epoch, existing bindings are cleared before applying upd.
-func (s *CallStateStore) ApplyInboundTracks(epoch uint32, upd *signalv2pb.InboundTracks) bool {
+func (s *CallStateStore) ApplyInboundTracks(epoch uint32, upd *piccolopb.InboundTracks) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	routesDirty := false
@@ -485,7 +485,7 @@ func (s *CallStateStore) ApplyInboundTracks(epoch uint32, upd *signalv2pb.Inboun
 	return routesDirty
 }
 
-func (s *CallStateStore) applyInboundLocked(upd *signalv2pb.InboundTracks) bool {
+func (s *CallStateStore) applyInboundLocked(upd *piccolopb.InboundTracks) bool {
 	if upd == nil {
 		return false
 	}
@@ -663,25 +663,25 @@ func (s *CallStateStore) Snapshot() CallSnapshot {
 // Apply ingests one CallState frame. Returns (committed, epochChanged).
 // Chunk sequences start at chunk_index == 0 (discarding any older partial
 // buffer) and commit atomically when more_chunks == false.
-func (s *CallStateStore) Apply(cs *signalv2pb.CallState) (committed bool, epochChanged bool) {
+func (s *CallStateStore) Apply(cs *piccolopb.CallState) (committed bool, epochChanged bool) {
 	res, changed, _ := s.apply(cs, false)
 	return res == ApplyCommitted, changed
 }
 
 // ApplyWithResult ingests one CallState frame and distinguishes incomplete,
 // committed, rejected, and resync-needed outcomes.
-func (s *CallStateStore) ApplyWithResult(cs *signalv2pb.CallState) (ApplyResult, bool) {
+func (s *CallStateStore) ApplyWithResult(cs *piccolopb.CallState) (ApplyResult, bool) {
 	res, changed, _ := s.apply(cs, false)
 	return res, changed
 }
 
 // ApplyWithDelta ingests one CallState frame and, when committed, returns the
 // O(Δ) CallStateDelta containing only added/updated/removed participants and metadata.
-func (s *CallStateStore) ApplyWithDelta(cs *signalv2pb.CallState) (ApplyResult, bool, CallStateDelta) {
+func (s *CallStateStore) ApplyWithDelta(cs *piccolopb.CallState) (ApplyResult, bool, CallStateDelta) {
 	return s.apply(cs, true)
 }
 
-func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyResult, bool, CallStateDelta) {
+func (s *CallStateStore) apply(cs *piccolopb.CallState, wantDelta bool) (ApplyResult, bool, CallStateDelta) {
 	if cs == nil || cs.Epoch == 0 {
 		return ApplyRejected, false, CallStateDelta{}
 	}
@@ -689,8 +689,8 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var singleChunk [1]*signalv2pb.CallState
-	var chunks []*signalv2pb.CallState
+	var singleChunk [1]*piccolopb.CallState
+	var chunks []*piccolopb.CallState
 	if cs.ChunkIndex == 0 {
 		s.clearPendingLocked()
 		if chunkBytes > maxPendingBytes {
@@ -698,7 +698,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			return ApplyResyncNeeded, false, CallStateDelta{}
 		}
 		if cs.MoreChunks {
-			cloned := proto.Clone(cs).(*signalv2pb.CallState)
+			cloned := proto.Clone(cs).(*piccolopb.CallState)
 			s.hasPending = true
 			s.pendEpoch = cs.Epoch
 			s.pendVer = cs.Version
@@ -723,7 +723,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			return ApplyResyncNeeded, false, CallStateDelta{}
 		}
 		if cs.MoreChunks {
-			cloned := proto.Clone(cs).(*signalv2pb.CallState)
+			cloned := proto.Clone(cs).(*piccolopb.CallState)
 			s.pendNextIdx++
 			s.pendBytes += chunkBytes
 			s.pendChunks = append(s.pendChunks, cloned)
@@ -873,10 +873,10 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 						inTracks = inTracks[:maxParticipantTracks]
 						s.truncated = true
 					}
-					tracks := make([]*signalv2pb.Track, len(inTracks))
+					tracks := make([]*piccolopb.Track, len(inTracks))
 					for i, tr := range inTracks {
 						if tr != nil {
-							cp := &signalv2pb.Track{
+							cp := &piccolopb.Track{
 								TrackId:   tr.TrackId,
 								TrackType: tr.TrackType,
 								Muted:     tr.Muted,
@@ -888,10 +888,10 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 									inEnc = inEnc[:maxTrackEncodings]
 									s.truncated = true
 								}
-								encs := make([]*signalv2pb.Encoding, len(inEnc))
+								encs := make([]*piccolopb.Encoding, len(inEnc))
 								for j, enc := range inEnc {
 									if enc != nil {
-										encs[j] = proto.Clone(enc).(*signalv2pb.Encoding)
+										encs[j] = proto.Clone(enc).(*piccolopb.Encoding)
 									}
 								}
 								cp.Encodings = encs
@@ -902,10 +902,10 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 									inLayers = inLayers[:maxTrackLayers]
 									s.truncated = true
 								}
-								layers := make([]*signalv2pb.Layer, len(inLayers))
+								layers := make([]*piccolopb.Layer, len(inLayers))
 								for j, l := range inLayers {
 									if l != nil {
-										layers[j] = proto.Clone(l).(*signalv2pb.Layer)
+										layers[j] = proto.Clone(l).(*piccolopb.Layer)
 									}
 								}
 								cp.Layers = layers
@@ -920,7 +920,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 				if isEmptyMetadata(p.Metadata) {
 					cur.Metadata = nil
 				} else {
-					cp := &signalv2pb.ParticipantMetadata{
+					cp := &piccolopb.ParticipantMetadata{
 						Name:                  p.Metadata.Name,
 						Image:                 p.Metadata.Image,
 						JoinedAtOffsetSeconds: p.Metadata.JoinedAtOffsetSeconds,
@@ -1122,7 +1122,7 @@ func (s *CallStateStore) rebuildSSRCIndexLocked() {
 	}
 }
 
-func isEmptyMetadata(m *signalv2pb.ParticipantMetadata) bool {
+func isEmptyMetadata(m *piccolopb.ParticipantMetadata) bool {
 	return m.Name == "" && m.Image == "" && len(m.Roles) == 0 && len(m.Custom) == 0 && m.JoinedAtOffsetSeconds == 0
 }
 

@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"bytes"
@@ -77,7 +77,7 @@ type CustomEvent struct {
 }
 
 // ErrWireFragment indicates an invalid, overflowing, or out-of-order FrameFragment.
-var ErrWireFragment = errors.New("signalv2: invalid wire fragment")
+var ErrWireFragment = errors.New("piccolo: invalid wire fragment")
 
 func validateEventName(name string) error {
 	if len(name) == 0 || len(name) > MaxCustomEventName || !utf8.ValidString(name) || strings.IndexByte(name, 0) >= 0 {

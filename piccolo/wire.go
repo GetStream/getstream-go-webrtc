@@ -1,7 +1,7 @@
-// Package signalv2 implements the Signal v2 call signaling protocol client SDK and
+// Package piccolo implements the Piccolo call signaling protocol client SDK and
 // shared wire/transport primitives for both public Go clients and video-sfu.
 // Packet framing, RTP/RED, RTCP, and QST1 stats stay in package quicmedia.
-package signalv2
+package piccolo
 
 import (
 	"bufio"
@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/quic-go/quic-go"
@@ -56,17 +56,17 @@ var varintBufPool = sync.Pool{
 
 // Sentinel errors shared by Signal v2 servers, backends, and clients.
 var (
-	ErrUnauthorized  = errors.New("signalv2: unauthorized")
-	ErrForbidden     = errors.New("signalv2: forbidden")
-	ErrCallFull      = errors.New("signalv2: call full")
-	ErrCallEnded     = errors.New("signalv2: call ended")
-	ErrKicked        = errors.New("signalv2: kicked")
-	ErrE2EERequired  = errors.New("signalv2: e2ee required")
-	ErrInvalid       = errors.New("signalv2: invalid request")
-	ErrUnavailable   = errors.New("signalv2: unavailable")
-	ErrResumeExpired = errors.New("signalv2: resume token expired")
-	ErrResumeInvalid = errors.New("signalv2: invalid resume token")
-	ErrClosed        = errors.New("signalv2: closed")
+	ErrUnauthorized  = errors.New("piccolo: unauthorized")
+	ErrForbidden     = errors.New("piccolo: forbidden")
+	ErrCallFull      = errors.New("piccolo: call full")
+	ErrCallEnded     = errors.New("piccolo: call ended")
+	ErrKicked        = errors.New("piccolo: kicked")
+	ErrE2EERequired  = errors.New("piccolo: e2ee required")
+	ErrInvalid       = errors.New("piccolo: invalid request")
+	ErrUnavailable   = errors.New("piccolo: unavailable")
+	ErrResumeExpired = errors.New("piccolo: resume token expired")
+	ErrResumeInvalid = errors.New("piccolo: invalid resume token")
+	ErrClosed        = errors.New("piccolo: closed")
 )
 
 // ReliableConn is the mandatory, ordered, reliable transport for all call state
@@ -104,14 +104,14 @@ const (
 )
 
 // ActionForCloseCode derives reconnect behavior solely from code.
-func ActionForCloseCode(code signalv2pb.CloseCode) CloseAction {
+func ActionForCloseCode(code piccolopb.CloseCode) CloseAction {
 	switch code {
-	case signalv2pb.CloseCode_CLOSE_CODE_DRAIN,
-		signalv2pb.CloseCode_CLOSE_CODE_CALL_FULL,
-		signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE:
+	case piccolopb.CloseCode_CLOSE_CODE_DRAIN,
+		piccolopb.CloseCode_CLOSE_CODE_CALL_FULL,
+		piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE:
 		return CloseRetryBackoff
-	case signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
-		signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED:
+	case piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
+		piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED:
 		return CloseRefreshToken
 	default:
 		return CloseTerminal
@@ -171,7 +171,7 @@ func ReadVarintFrame(r *bufio.Reader, dst []byte) ([]byte, error) {
 		return nil, err
 	}
 	if n == 0 || n > MaxMessageBytes {
-		return nil, fmt.Errorf("signalv2: invalid frame length %d", n)
+		return nil, fmt.Errorf("piccolo: invalid frame length %d", n)
 	}
 	buf := reuseOrGrow(dst, int(n))
 	if _, err := io.ReadFull(r, buf); err != nil {
@@ -191,7 +191,7 @@ func MarshalTypedFrameInto(dst []byte, frameType byte, m vtMessage) ([]byte, err
 	sz := m.SizeVT()
 	total := 1 + sz
 	if total > MaxMessageBytes {
-		return nil, fmt.Errorf("signalv2: frame size %d out of range", total)
+		return nil, fmt.Errorf("piccolo: frame size %d out of range", total)
 	}
 	buf := reuseOrGrow(dst, total)
 	buf[0] = frameType
@@ -434,7 +434,7 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 			controlHandler := func(h ws.Header, r io.Reader) error {
 				ctrlCount++
 				if ctrlCount > maxConsecutiveControlFrames {
-					return fmt.Errorf("signalv2: too many consecutive ws control frames")
+					return fmt.Errorf("piccolo: too many consecutive ws control frames")
 				}
 				now := time.Now()
 				if c.ctrlWinStart.IsZero() || now.Sub(c.ctrlWinStart) >= controlFrameWindow {
@@ -443,10 +443,10 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				}
 				c.ctrlWinCount++
 				if c.ctrlWinCount > maxControlFramesPerWindow {
-					return fmt.Errorf("signalv2: ws control frame rate exceeded")
+					return fmt.Errorf("piccolo: ws control frame rate exceeded")
 				}
 				if h.Length < 0 || h.Length > maxWSControlPayloadBytes {
-					return fmt.Errorf("signalv2: invalid ws control frame length %d", h.Length)
+					return fmt.Errorf("piccolo: invalid ws control frame length %d", h.Length)
 				}
 				// Read the bounded control payload completely before acquiring writeMu
 				// so a stalled Ping payload cannot block Leave or other writers.
@@ -488,10 +488,10 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 					continue
 				}
 				if hdr.Length <= 0 || hdr.Length > MaxMessageBytes {
-					return nil, fmt.Errorf("signalv2: invalid ws frame length %d", hdr.Length)
+					return nil, fmt.Errorf("piccolo: invalid ws frame length %d", hdr.Length)
 				}
 				if hdr.OpCode != ws.OpBinary || !hdr.Fin {
-					return nil, fmt.Errorf("signalv2: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
+					return nil, fmt.Errorf("piccolo: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
 				}
 				buf := reuseOrGrow(dst, int(hdr.Length))
 				if _, err := io.ReadFull(rd, buf); err != nil {
@@ -621,7 +621,7 @@ func ReadUniFrame(ctx context.Context, st *quic.ReceiveStream, maxBytes int) ([]
 	}
 	if len(buf) == 0 || len(buf) > maxBytes {
 		st.CancelRead(0)
-		return nil, fmt.Errorf("signalv2: invalid uni-stream frame length %d", len(buf))
+		return nil, fmt.Errorf("piccolo: invalid uni-stream frame length %d", len(buf))
 	}
 	return buf, nil
 }
@@ -673,7 +673,7 @@ func DialTCP(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn,
 	}
 	if tc.ConnectionState().NegotiatedProtocol != ALPN {
 		_ = tc.Close()
-		return nil, fmt.Errorf("signalv2: server negotiated %q, want %q", tc.ConnectionState().NegotiatedProtocol, ALPN)
+		return nil, fmt.Errorf("piccolo: server negotiated %q, want %q", tc.ConnectionState().NegotiatedProtocol, ALPN)
 	}
 	return NewClientConn(NewTCPConn(tc)), nil
 }
@@ -694,7 +694,7 @@ func (b *boundedHandshakeConn) Read(p []byte) (int, error) {
 	rem := b.remaining
 	b.mu.Unlock()
 	if rem <= 0 {
-		return 0, fmt.Errorf("signalv2: ws handshake response exceeds %d bytes", maxWSHandshakeBytes)
+		return 0, fmt.Errorf("piccolo: ws handshake response exceeds %d bytes", maxWSHandshakeBytes)
 	}
 	if int64(len(p)) > rem {
 		p = p[:rem]

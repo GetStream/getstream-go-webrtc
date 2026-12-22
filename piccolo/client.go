@@ -8,7 +8,7 @@
 // Reliable callbacks (OnAttached, OnSessionUpdate, OnStateChanged/OnStateDelta, OnClosed)
 // are serialized by inDispatch/dispatchCond. OnConnectionStateChanged is drained outside
 // mu by flushTransitions (serialized by connFlushing) and always precedes OnClosed.
-package signalv2
+package piccolo
 
 import (
 	"context"
@@ -19,9 +19,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
-	"github.com/quic-go/quic-go"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/pion/rtcp"
+	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
@@ -92,7 +92,7 @@ type AttachedInfo struct {
 	Generation        uint32
 	URL               string
 	MediaCapable      bool
-	SessionUpdate     *signalv2pb.SessionUpdate
+	SessionUpdate     *piccolopb.SessionUpdate
 }
 
 // Connector dials a mandatory ReliableConn (all call state and control) and an
@@ -113,8 +113,8 @@ type TokenProvider interface {
 type Listener interface {
 	OnAttached(info AttachedInfo)
 	OnStateChanged(snap CallSnapshot)
-	OnSessionUpdate(update *signalv2pb.SessionUpdate)
-	OnClosed(code signalv2pb.CloseCode)
+	OnSessionUpdate(update *piccolopb.SessionUpdate)
+	OnClosed(code piccolopb.CloseCode)
 }
 
 // DeltaListener is an optional Listener capability receiving O(Δ) CallStateDelta
@@ -141,17 +141,17 @@ type CustomEventListener interface {
 // NopListener is an embeddable no-op Listener implementation.
 type NopListener struct{}
 
-func (NopListener) OnAttached(AttachedInfo)                   {}
-func (NopListener) OnStateChanged(CallSnapshot)               {}
-func (NopListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {}
-func (NopListener) OnClosed(signalv2pb.CloseCode)             {}
+func (NopListener) OnAttached(AttachedInfo)                  {}
+func (NopListener) OnStateChanged(CallSnapshot)              {}
+func (NopListener) OnSessionUpdate(*piccolopb.SessionUpdate) {}
+func (NopListener) OnClosed(piccolopb.CloseCode)             {}
 
 type stateTransition struct {
 	from, to ClientState
 }
 
-func cloneCallState(cs *signalv2pb.CallState) *signalv2pb.CallState {
-	return proto.Clone(cs).(*signalv2pb.CallState)
+func cloneCallState(cs *piccolopb.CallState) *piccolopb.CallState {
+	return proto.Clone(cs).(*piccolopb.CallState)
 }
 
 // ClientConfig configures a high-level Signal v2 Client.
@@ -159,8 +159,8 @@ type ClientConfig struct {
 	URL              string
 	CallCID          string
 	UnifiedSessionID string
-	ClientDetails    *signalv2pb.ClientDetails
-	Codecs           []signalv2pb.CodecId
+	ClientDetails    *piccolopb.ClientDetails
+	Codecs           []piccolopb.CodecId
 	IncludeMetadata  bool
 	E2EE             bool
 	Connector        Connector
@@ -176,18 +176,18 @@ type ClientConfig struct {
 
 type desiredSub struct {
 	sessionID   string
-	trackType   signalv2pb.TrackType
+	trackType   piccolopb.TrackType
 	originEpoch uint32 // originating epoch for numeric-only intents (0 when session_id-backed or pre-epoch)
-	sub         *signalv2pb.TrackSubscription
+	sub         *piccolopb.TrackSubscription
 }
 
 func (d desiredSub) unresolved() desiredSub {
-	var sc *signalv2pb.TrackSubscription
+	var sc *piccolopb.TrackSubscription
 	if d.sub != nil {
-		sc = proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+		sc = proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 		sc.ParticipantId = 0
 		sc.SessionId = ""
-		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+		sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 	}
 	return desiredSub{
 		sessionID:   d.sessionID,
@@ -197,7 +197,7 @@ func (d desiredSub) unresolved() desiredSub {
 	}
 }
 
-func wireSubsEqual(a, b []*signalv2pb.TrackSubscription) bool {
+func wireSubsEqual(a, b []*piccolopb.TrackSubscription) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -209,20 +209,20 @@ func wireSubsEqual(a, b []*signalv2pb.TrackSubscription) bool {
 	return true
 }
 
-func resolveTrackOnParticipant(p ParticipantView, desiredTrackID uint32, desiredTrackType signalv2pb.TrackType) (uint32, signalv2pb.TrackType) {
+func resolveTrackOnParticipant(p ParticipantView, desiredTrackID uint32, desiredTrackType piccolopb.TrackType) (uint32, piccolopb.TrackType) {
 	if p.hasTrackList || len(p.Tracks) > 0 {
 		if desiredTrackID != 0 {
 			for _, tr := range p.Tracks {
 				if tr != nil && tr.TrackId == desiredTrackID {
 					tt := desiredTrackType
-					if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+					if tt == piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 						tt = tr.TrackType
 					}
 					return tr.TrackId, tt
 				}
 			}
 		}
-		if desiredTrackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+		if desiredTrackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 			for _, tr := range p.Tracks {
 				if tr != nil && tr.TrackType == desiredTrackType && tr.TrackId != 0 {
 					return tr.TrackId, desiredTrackType
@@ -240,16 +240,16 @@ const (
 	maxSubRidBytes       = 16
 )
 
-func findTrackType(tracks []*signalv2pb.Track, trackID uint32) signalv2pb.TrackType {
+func findTrackType(tracks []*piccolopb.Track, trackID uint32) piccolopb.TrackType {
 	if trackID == 0 {
-		return signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+		return piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 	}
 	for _, tr := range tracks {
 		if tr != nil && tr.TrackId == trackID {
 			return tr.TrackType
 		}
 	}
-	return signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+	return piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 }
 
 type clientLink struct {
@@ -377,7 +377,7 @@ type Client struct {
 	inDispatch         bool
 	closedNotified     bool
 	closePending       bool
-	winCloseCode       signalv2pb.CloseCode
+	winCloseCode       piccolopb.CloseCode
 	closedDone         chan struct{}
 	connFlushing       bool
 	transitionHead     int
@@ -398,7 +398,7 @@ type Client struct {
 	attachedAt       time.Time
 	backoff          time.Duration
 	mediaSink        quicmedia.Sink
-	tracks           []*signalv2pb.Track
+	tracks           []*piccolopb.Track
 	tracksRev        uint64
 	subs             []desiredSub
 	subsRev          uint64
@@ -406,7 +406,7 @@ type Client struct {
 	subsEpoch        uint32
 	subsSet          bool
 	subsNeedRemap    bool
-	lastSentWireSubs []*signalv2pb.TrackSubscription
+	lastSentWireSubs []*piccolopb.TrackSubscription
 	lastSentValid    bool
 	reconnectWake    chan struct{}
 	ctx              context.Context
@@ -465,7 +465,7 @@ func hasStateSnapshotConsumer(l Listener, isDelta bool) bool {
 	}
 }
 
-func (c *Client) closeStateLocked(code signalv2pb.CloseCode) bool {
+func (c *Client) closeStateLocked(code piccolopb.CloseCode) bool {
 	if c.state == StateClosed {
 		return false
 	}
@@ -519,7 +519,7 @@ func (c *Client) flushTransitions() {
 	c.mu.Unlock()
 }
 
-func (c *Client) dispatchCallState(lnk *clientLink, cs *signalv2pb.CallState) (committed, epochChanged bool) {
+func (c *Client) dispatchCallState(lnk *clientLink, cs *piccolopb.CallState) (committed, epochChanged bool) {
 	if !c.beginDispatch(lnk) {
 		return false, false
 	}
@@ -854,27 +854,27 @@ func (c *Client) Join(ctx context.Context) error {
 	return nil
 }
 
-func cloneTracks(tracks []*signalv2pb.Track) []*signalv2pb.Track {
+func cloneTracks(tracks []*piccolopb.Track) []*piccolopb.Track {
 	if len(tracks) == 0 {
 		return nil
 	}
-	out := make([]*signalv2pb.Track, len(tracks))
+	out := make([]*piccolopb.Track, len(tracks))
 	for i, tr := range tracks {
 		if tr != nil {
-			out[i] = proto.Clone(tr).(*signalv2pb.Track)
+			out[i] = proto.Clone(tr).(*piccolopb.Track)
 		}
 	}
 	return out
 }
 
-func cloneSubs(subs []*signalv2pb.TrackSubscription) []*signalv2pb.TrackSubscription {
+func cloneSubs(subs []*piccolopb.TrackSubscription) []*piccolopb.TrackSubscription {
 	if len(subs) == 0 {
 		return nil
 	}
-	out := make([]*signalv2pb.TrackSubscription, len(subs))
+	out := make([]*piccolopb.TrackSubscription, len(subs))
 	for i, s := range subs {
 		if s != nil {
-			out[i] = proto.Clone(s).(*signalv2pb.TrackSubscription)
+			out[i] = proto.Clone(s).(*piccolopb.TrackSubscription)
 		}
 	}
 	return out
@@ -884,8 +884,8 @@ var dummyAttachToken [2048]byte
 
 func (c *Client) installLink(
 	lnk *clientLink,
-	att *signalv2pb.Attached,
-	staged []*signalv2pb.CallState,
+	att *piccolopb.Attached,
+	staged []*piccolopb.CallState,
 	stagedOverflow bool,
 	attachedTracksRev uint64,
 	activeURL string,
@@ -1053,8 +1053,8 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 				continue
 			}
 			if d.sessionID == "" ||
-				(d.trackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && d.sub.TrackId != 0) ||
-				(d.sessionID != "" && (d.sub.ParticipantId == 0 || d.sub.TrackId == 0 || d.trackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED)) {
+				(d.trackType == piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED && d.sub.TrackId != 0) ||
+				(d.sessionID != "" && (d.sub.ParticipantId == 0 || d.sub.TrackId == 0 || d.trackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED)) {
 				needsWork = true
 				break
 			}
@@ -1071,7 +1071,7 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 		changed := false
 		resolvedChanged := false
 		next := make([]desiredSub, len(intents))
-		wire := make([]*signalv2pb.TrackSubscription, 0, len(intents))
+		wire := make([]*piccolopb.TrackSubscription, 0, len(intents))
 		for i, d := range intents {
 			if d.sub == nil {
 				next[i] = d
@@ -1080,7 +1080,7 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 			sid := d.sessionID
 			tt := d.trackType
 			origEp := d.originEpoch
-			sub := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+			sub := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 
 			if sid == "" && sub.ParticipantId != 0 {
 				if p, ok := c.store.Participant(sub.ParticipantId); ok && p.SessionID != "" {
@@ -1089,9 +1089,9 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 					changed = true
 				}
 			}
-			if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && sub.TrackId != 0 && sub.ParticipantId != 0 {
+			if tt == piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED && sub.TrackId != 0 && sub.ParticipantId != 0 {
 				if p, ok := c.store.Participant(sub.ParticipantId); ok {
-					if ftt := findTrackType(p.Tracks, sub.TrackId); ftt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+					if ftt := findTrackType(p.Tracks, sub.TrackId); ftt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 						tt = ftt
 						changed = true
 					}
@@ -1105,14 +1105,14 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 							sub.ParticipantId = p.ParticipantID
 							sub.TrackId = rtid
 							sub.SessionId = ""
-							sub.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+							sub.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 							tt = rtt
 							origEp = 0
 							changed = true
 							resolvedChanged = true
 						}
 					}
-				} else if tt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+				} else if tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 					// Same-epoch track replacement: if the bound track_id disappeared from
 					// the publisher's TrackList, rebind to the replacement of the same
 					// track_type (or park track_id = 0 until republished).
@@ -1148,7 +1148,7 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 			return false
 		}
 		if resolvedChanged {
-			if TypedFrameSize(&signalv2pb.Subscribe{Subscriptions: wire}) > MaxMessageBytes {
+			if TypedFrameSize(&piccolopb.Subscribe{Subscriptions: wire}) > MaxMessageBytes {
 				return false
 			}
 		}
@@ -1168,7 +1168,7 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 		return false
 	}
 	kept := make([]desiredSub, 0, len(intents))
-	wire := make([]*signalv2pb.TrackSubscription, 0, len(intents))
+	wire := make([]*piccolopb.TrackSubscription, 0, len(intents))
 	for _, d := range intents {
 		if d.sub == nil {
 			continue
@@ -1190,11 +1190,11 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 			kept = append(kept, d.unresolved())
 			continue
 		}
-		sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+		sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 		sc.ParticipantId = p.ParticipantID
 		sc.TrackId = rtid
 		sc.SessionId = ""
-		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+		sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 		kept = append(kept, desiredSub{
 			sessionID:   d.sessionID,
 			trackType:   rtt,
@@ -1203,7 +1203,7 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 		})
 		wire = append(wire, sc)
 	}
-	if TypedFrameSize(&signalv2pb.Subscribe{Subscriptions: wire}) > MaxMessageBytes {
+	if TypedFrameSize(&piccolopb.Subscribe{Subscriptions: wire}) > MaxMessageBytes {
 		return false
 	}
 	c.mu.Lock()
@@ -1221,11 +1221,11 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 	return true
 }
 
-func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (wire []*signalv2pb.TrackSubscription, remapped []desiredSub) {
+func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (wire []*piccolopb.TrackSubscription, remapped []desiredSub) {
 	if len(desired) == 0 {
 		return nil, nil
 	}
-	wire = make([]*signalv2pb.TrackSubscription, 0, len(desired))
+	wire = make([]*piccolopb.TrackSubscription, 0, len(desired))
 	if remapBySession {
 		remapped = make([]desiredSub, 0, len(desired))
 	}
@@ -1235,9 +1235,9 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 		}
 		if !remapBySession {
 			if d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
-				sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+				sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 				sc.SessionId = ""
-				sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+				sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 				wire = append(wire, sc)
 				continue
 			}
@@ -1245,11 +1245,11 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 				if p, ok := c.store.ParticipantBySession(d.sessionID); ok {
 					resolvedTrackID, _ := resolveTrackOnParticipant(p, d.sub.TrackId, d.trackType)
 					if resolvedTrackID != 0 {
-						sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+						sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 						sc.ParticipantId = p.ParticipantID
 						sc.TrackId = resolvedTrackID
 						sc.SessionId = ""
-						sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+						sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 						wire = append(wire, sc)
 						continue
 					}
@@ -1259,13 +1259,13 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 		}
 		if d.sessionID == "" {
 			if d.originEpoch != 0 && d.originEpoch == c.store.Epoch() && d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
-				sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+				sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 				sc.SessionId = ""
-				sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+				sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 				wire = append(wire, sc)
 				remapped = append(remapped, desiredSub{
 					originEpoch: d.originEpoch,
-					sub:         proto.Clone(sc).(*signalv2pb.TrackSubscription),
+					sub:         proto.Clone(sc).(*piccolopb.TrackSubscription),
 				})
 			}
 			continue
@@ -1281,23 +1281,23 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 			remapped = append(remapped, d.unresolved())
 			continue
 		}
-		sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+		sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 		sc.ParticipantId = p.ParticipantID
 		sc.TrackId = resolvedTrackID
 		sc.SessionId = ""
-		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+		sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 		wire = append(wire, sc)
 		remapped = append(remapped, desiredSub{
 			sessionID:   d.sessionID,
 			trackType:   tt,
 			originEpoch: 0,
-			sub:         proto.Clone(sc).(*signalv2pb.TrackSubscription),
+			sub:         proto.Clone(sc).(*piccolopb.TrackSubscription),
 		})
 	}
 	return wire, remapped
 }
 
-func (c *Client) allInboundBound(subs []*signalv2pb.TrackSubscription) bool {
+func (c *Client) allInboundBound(subs []*piccolopb.TrackSubscription) bool {
 	if len(subs) == 0 {
 		return c.store.inboundEmpty()
 	}
@@ -1312,20 +1312,20 @@ func (c *Client) allInboundBound(subs []*signalv2pb.TrackSubscription) bool {
 	return true
 }
 
-func (c *Client) buildAttachSubscribeLocked(resumeEpoch uint32) (*signalv2pb.Subscribe, uint64) {
+func (c *Client) buildAttachSubscribeLocked(resumeEpoch uint32) (*piccolopb.Subscribe, uint64) {
 	if !c.subsSet {
 		return nil, c.userSubsRev
 	}
 	if len(c.subs) == 0 {
-		return &signalv2pb.Subscribe{}, c.userSubsRev
+		return &piccolopb.Subscribe{}, c.userSubsRev
 	}
-	out := make([]*signalv2pb.TrackSubscription, 0, len(c.subs))
+	out := make([]*piccolopb.TrackSubscription, 0, len(c.subs))
 	for _, d := range c.subs {
 		if d.sub == nil {
 			continue
 		}
 		if d.sessionID != "" {
-			sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+			sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 			// Never send an old numeric participant_id alongside session_id on Attach.
 			sc.ParticipantId = 0
 			sc.SessionId = d.sessionID
@@ -1334,16 +1334,16 @@ func (c *Client) buildAttachSubscribeLocked(resumeEpoch uint32) (*signalv2pb.Sub
 			continue
 		}
 		if resumeEpoch != 0 && d.originEpoch == resumeEpoch && d.sub.ParticipantId != 0 {
-			sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+			sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
 			sc.SessionId = ""
-			sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+			sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
 			out = append(out, sc)
 		}
 	}
 	if len(out) == 0 {
 		return nil, 0
 	}
-	return &signalv2pb.Subscribe{Subscriptions: out}, c.userSubsRev
+	return &piccolopb.Subscribe{Subscriptions: out}, c.userSubsRev
 }
 
 func (c *Client) retireAndReconnect(lnk *clientLink) {
@@ -1356,7 +1356,7 @@ func (c *Client) retireAndReconnect(lnk *clientLink) {
 	if stillCurrent {
 		go func() {
 			defer c.wg.Done()
-			c.reconnect(lnk, signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
+			c.reconnect(lnk, piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE)
 		}()
 	}
 }
@@ -1381,7 +1381,7 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 	var subsRev uint64
 	var userSubsRev uint64
 	var lastSentValid bool
-	var lastSentWire []*signalv2pb.TrackSubscription
+	var lastSentWire []*piccolopb.TrackSubscription
 	if needSub {
 		desired = append([]desiredSub(nil), c.subs...)
 		subsRev = c.subsRev
@@ -1395,7 +1395,7 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if err := c.sendTyped(ctx, lnk, FramePublish, &signalv2pb.Publish{Tracks: tracks}); err != nil {
+		if err := c.sendTyped(ctx, lnk, FramePublish, &piccolopb.Publish{Tracks: tracks}); err != nil {
 			if !errors.Is(err, ErrInvalid) {
 				c.retireAndReconnect(lnk)
 			}
@@ -1404,7 +1404,7 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 	}
 	if needSub {
 		subs, remapped := c.resolveDesiredSubs(desired, remap)
-		subMsg := &signalv2pb.Subscribe{Subscriptions: subs}
+		subMsg := &piccolopb.Subscribe{Subscriptions: subs}
 		if TypedFrameSize(subMsg) > MaxMessageBytes {
 			// Remapped varint widths can exceed MaxMessageBytes; do not persist
 			// the unsendable slice or retire a healthy link.
@@ -1453,12 +1453,12 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 	}
 }
 
-func (c *Client) validatePublishSize(tracks []*signalv2pb.Track) error {
-	if sz := TypedFrameSize(&signalv2pb.Publish{Tracks: tracks}); sz > MaxMessageBytes {
+func (c *Client) validatePublishSize(tracks []*piccolopb.Track) error {
+	if sz := TypedFrameSize(&piccolopb.Publish{Tracks: tracks}); sz > MaxMessageBytes {
 		return fmt.Errorf("%w: publish size %d exceeds %d", ErrInvalid, sz, MaxMessageBytes)
 	}
-	attMsg := &signalv2pb.Attach{
-		Mode: &signalv2pb.Attach_Join{Join: &signalv2pb.Join{
+	attMsg := &piccolopb.Attach{
+		Mode: &piccolopb.Attach_Join{Join: &piccolopb.Join{
 			Token:            dummyAttachToken[:],
 			CallCid:          c.cfg.CallCID,
 			UnifiedSessionId: c.cfg.UnifiedSessionID,
@@ -1477,7 +1477,7 @@ func (c *Client) validatePublishSize(tracks []*signalv2pb.Track) error {
 }
 
 // Publish declaratively replaces the client's desired uplink track set.
-func (c *Client) Publish(ctx context.Context, tracks []*signalv2pb.Track) error {
+func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 	cp := cloneTracks(tracks)
 	if err := c.validatePublishSize(cp); err != nil {
 		return err
@@ -1506,7 +1506,7 @@ func (c *Client) Publish(ctx context.Context, tracks []*signalv2pb.Track) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := c.sendTyped(ctx, lnk, FramePublish, &signalv2pb.Publish{Tracks: latest})
+	err := c.sendTyped(ctx, lnk, FramePublish, &piccolopb.Publish{Tracks: latest})
 	if err != nil && !errors.Is(err, ErrInvalid) {
 		c.retireAndReconnect(lnk)
 	}
@@ -1514,7 +1514,7 @@ func (c *Client) Publish(ctx context.Context, tracks []*signalv2pb.Track) error 
 }
 
 // Subscribe declaratively replaces the desired video/screenshare subscription set.
-func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscription) error {
+func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscription) error {
 	cp := cloneSubs(subs)
 	if len(cp) > maxSubscriptions {
 		return fmt.Errorf("%w: subscribe count %d exceeds %d", ErrInvalid, len(cp), maxSubscriptions)
@@ -1526,7 +1526,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 		if s.ParticipantId == 0 && s.SessionId == "" {
 			return fmt.Errorf("%w: subscription[%d] requires participant_id or session_id", ErrInvalid, i)
 		}
-		if s.TrackId == 0 && s.TrackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+		if s.TrackId == 0 && s.TrackType == piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 			return fmt.Errorf("%w: subscription[%d] requires track_id or track_type", ErrInvalid, i)
 		}
 		if len(s.SessionId) > maxSubSessionIDBytes || !utf8.ValidString(s.SessionId) {
@@ -1536,7 +1536,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 			return fmt.Errorf("%w: subscription[%d] invalid rid", ErrInvalid, i)
 		}
 	}
-	if sz := TypedFrameSize(&signalv2pb.Subscribe{Subscriptions: cp}); sz > MaxMessageBytes {
+	if sz := TypedFrameSize(&piccolopb.Subscribe{Subscriptions: cp}); sz > MaxMessageBytes {
 		return fmt.Errorf("%w: subscribe size %d exceeds %d", ErrInvalid, sz, MaxMessageBytes)
 	}
 	curEpoch, hasSnap, resync := c.store.stateMeta()
@@ -1591,12 +1591,12 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 			}
 		}
 		tt := s.TrackType
-		if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+		if tt == piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 			if hasSnap && !resync {
 				if hasP && s.TrackId != 0 {
 					tt = findTrackType(p.Tracks, s.TrackId)
 				}
-				if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && prevMatch != nil {
+				if tt == piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED && prevMatch != nil {
 					tt = prevMatch.trackType
 				}
 			} else if prevMatch != nil {
@@ -1616,7 +1616,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 					tt = rtt
 				}
 			}
-		} else if hasSnap && !resync && resolvedPID != 0 && resolvedTID == 0 && tt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+		} else if hasSnap && !resync && resolvedPID != 0 && resolvedTID == 0 && tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 			if hasP {
 				tid, rtt := resolveTrackOnParticipant(p, 0, tt)
 				if tid != 0 {
@@ -1636,7 +1636,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 				}
 			}
 		}
-		compact := &signalv2pb.TrackSubscription{
+		compact := &piccolopb.TrackSubscription{
 			ParticipantId: resolvedPID,
 			TrackId:       resolvedTID,
 			Rid:           s.Rid,
@@ -1691,7 +1691,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 		return err
 	}
 	wire, _ := c.resolveDesiredSubs(latest, false)
-	err := c.sendTyped(ctx, lnk, FrameSubscribe, &signalv2pb.Subscribe{Subscriptions: wire})
+	err := c.sendTyped(ctx, lnk, FrameSubscribe, &piccolopb.Subscribe{Subscriptions: wire})
 	if err != nil {
 		if !errors.Is(err, ErrInvalid) {
 			c.retireAndReconnect(lnk)
@@ -1732,7 +1732,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 			if !isCurrent {
 				return
 			}
-			c.reconnect(lnk, signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE)
+			c.reconnect(lnk, piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE)
 			return
 		}
 		rxBuf = b
@@ -1747,7 +1747,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 		}
 		switch b[0] {
 		case FrameCallState:
-			cs := &signalv2pb.CallState{}
+			cs := &piccolopb.CallState{}
 			if cs.UnmarshalVT(b[1:]) != nil {
 				continue
 			}
@@ -1758,7 +1758,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 				}
 			}
 		case FrameSessionUpdate:
-			upd := &signalv2pb.SessionUpdate{}
+			upd := &piccolopb.SessionUpdate{}
 			if upd.UnmarshalVT(b[1:]) != nil {
 				continue
 			}
@@ -1789,19 +1789,19 @@ func (c *Client) readLoop(lnk *clientLink) {
 			}
 			c.dispatchCustomEvent(lnk, full[1:])
 		case FrameMigrate:
-			mig := &signalv2pb.Migrate{}
+			mig := &piccolopb.Migrate{}
 			if mig.UnmarshalVT(b[1:]) == nil {
 				c.handleMigrate(lnk, mig)
 			}
 		case FrameServerClose:
-			cl := &signalv2pb.Close{}
+			cl := &piccolopb.Close{}
 			if cl.UnmarshalVT(b[1:]) != nil {
 				continue
 			}
 			code := cl.GetCode()
 			switch ActionForCloseCode(code) {
 			case CloseTerminal:
-				if code == signalv2pb.CloseCode_CLOSE_CODE_REPLACED {
+				if code == piccolopb.CloseCode_CLOSE_CODE_REPLACED {
 					// Atomically decide handover source retirement vs terminal REPLACED under c.mu.
 					c.reconnect(lnk, code)
 					return
@@ -1888,7 +1888,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		}
 		return nil
 	}
-	c.closeStateLocked(signalv2pb.CloseCode_CLOSE_CODE_LEAVE)
+	c.closeStateLocked(piccolopb.CloseCode_CLOSE_CODE_LEAVE)
 	lnk := c.lnk
 	c.lnk = nil
 	c.mediaSink = nil
@@ -1936,7 +1936,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		if ctx.Err() == nil {
 			if rem := time.Until(shutdownDeadline); rem > 0 {
 				closeCtx, closeCancel := context.WithTimeout(ctx, rem)
-				_ = c.sendTyped(closeCtx, lnk, FrameClientClose, &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE})
+				_ = c.sendTyped(closeCtx, lnk, FrameClientClose, &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_LEAVE})
 				closeCancel()
 			}
 		}
@@ -1989,7 +1989,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	return finalErr
 }
 
-func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code signalv2pb.CloseCode) {
+func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code piccolopb.CloseCode) {
 	c.mu.Lock()
 	if expectedLnk != nil && c.lnk != expectedLnk {
 		c.mu.Unlock()
@@ -2016,6 +2016,6 @@ func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code signalv2pb.C
 	c.emitClose()
 }
 
-func (c *Client) finishClose(code signalv2pb.CloseCode) {
+func (c *Client) finishClose(code piccolopb.CloseCode) {
 	c.finishCloseIfCurrent(nil, code)
 }

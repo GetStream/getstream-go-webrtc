@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/stretchr/testify/require"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
@@ -35,8 +35,8 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 	defer func() { _ = cli.Leave(context.Background(), nil) }()
 
 	// Pre-join session-only intent must defer wire send and populate Attach.subscribe.
-	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{
-		{SessionId: "sess-bob", TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO, Rid: "h"},
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
+		{SessionId: "sess-bob", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO, Rid: "h"},
 	}))
 
 	go func() {
@@ -46,14 +46,14 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 		sub := att.GetSubscribe().GetSubscriptions()[0]
 		require.Equal(t, uint32(0), sub.ParticipantId)
 		require.Equal(t, "sess-bob", sub.SessionId)
-		require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_VIDEO, sub.TrackType)
+		require.Equal(t, piccolopb.TrackType_TRACK_TYPE_VIDEO, sub.TrackType)
 
 		sendMockEv(t, s1, &testSfuEvent{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+			Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
 		})
 		// Snapshot without Bob preserves intent and sends 0 empty Subscribe frames.
 		sendMockEv(t, s1, &testSfuEvent{
-			CallState: &signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true},
+			CallState: &piccolopb.CallState{Epoch: 1, Version: 1, IsSnapshot: true},
 		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
@@ -66,13 +66,13 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 
 	// Delta introducing Bob resolves (10, 2) and transmits compact wire Subscribe.
 	sendMockEv(t, s1, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 1, Version: 2,
-			Participants: []*signalv2pb.Participant{{
+			Participants: []*piccolopb.Participant{{
 				ParticipantId: 10,
 				UserId:        "bob",
 				SessionId:     "sess-bob",
-				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 2, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+				Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 2, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
 	})
@@ -81,15 +81,15 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 	require.Equal(t, uint32(10), subReq.GetSubscriptions()[0].ParticipantId)
 	require.Equal(t, uint32(2), subReq.GetSubscriptions()[0].TrackId)
 	require.Empty(t, subReq.GetSubscriptions()[0].SessionId)
-	require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED, subReq.GetSubscriptions()[0].TrackType)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED, subReq.GetSubscriptions()[0].TrackType)
 
 	// Metadata-only delta must NOT emit a duplicate Subscribe.
 	sendMockEv(t, s1, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 1, Version: 3,
-			Participants: []*signalv2pb.Participant{{
+			Participants: []*piccolopb.Participant{{
 				ParticipantId: 10,
-				Metadata:      &signalv2pb.ParticipantMetadata{Name: "Bob Updated"},
+				Metadata:      &piccolopb.ParticipantMetadata{Name: "Bob Updated"},
 			}},
 		},
 	})
@@ -101,11 +101,11 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 
 	// Same-epoch track replacement (track 2 -> track 5) auto-rebinds and sends (10, 5).
 	sendMockEv(t, s1, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 1, Version: 4,
-			Participants: []*signalv2pb.Participant{{
+			Participants: []*piccolopb.Participant{{
 				ParticipantId: 10,
-				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 5, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+				Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 5, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
 	})
@@ -116,10 +116,10 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 
 	// Bind (10, 5) in InboundTracks so clearing Bob's TrackList emits an empty Subscribe.
 	sendMockEv(t, s1, &testSfuEvent{
-		SessionUpdate: &signalv2pb.SessionUpdate{
-			InboundTracks: &signalv2pb.InboundTracks{
+		SessionUpdate: &piccolopb.SessionUpdate{
+			InboundTracks: &piccolopb.InboundTracks{
 				IsSnapshot: true,
-				Tracks: []*signalv2pb.InboundTrack{{
+				Tracks: []*piccolopb.InboundTrack{{
 					ReceiverId:    1,
 					ParticipantId: 10,
 					TrackId:       5,
@@ -132,11 +132,11 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 
 	// Explicit empty TrackList parks track_id=0 while preserving session_id intent.
 	sendMockEv(t, s1, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 1, Version: 5,
-			Participants: []*signalv2pb.Participant{{
+			Participants: []*piccolopb.Participant{{
 				ParticipantId: 10,
-				Tracks:        &signalv2pb.TrackList{},
+				Tracks:        &piccolopb.TrackList{},
 			}},
 		},
 	})
@@ -146,11 +146,11 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 
 	// Republishing track 8 rebinds and sends (10, 8).
 	sendMockEv(t, s1, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 1, Version: 6,
-			Participants: []*signalv2pb.Participant{{
+			Participants: []*piccolopb.Participant{{
 				ParticipantId: 10,
-				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 8, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+				Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 8, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
 	})
@@ -179,7 +179,7 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 	defer func() { _ = cli.Leave(context.Background(), nil) }()
 
 	// Pre-join numeric-only intent must NOT emit Attach.subscribe on cold Join and must NOT resurrect.
-	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
 		{ParticipantId: 9, TrackId: 2},
 	}))
 
@@ -187,17 +187,17 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 		att := readMockReq(t, s1).GetAttach()
 		require.Nil(t, att.GetSubscribe(), "pre-join numeric-only intent must omit Attach.subscribe on cold Join")
 		sendMockEv(t, s1, &testSfuEvent{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+			Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
 		})
 		sendMockEv(t, s1, &testSfuEvent{
-			CallState: &signalv2pb.CallState{
+			CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
-				Participants: []*signalv2pb.Participant{
+				Participants: []*piccolopb.Participant{
 					{
 						ParticipantId: 7,
 						UserId:        "no-sess",
 						SessionId:     "",
-						Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 14, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+						Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 14, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
 					},
 					{ParticipantId: 9, UserId: "other", SessionId: "sess-other"},
 				},
@@ -210,14 +210,14 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 	_ = readMockReq(t, s1)
 
 	// (pid=7, track_id=0, track_type=VIDEO) resolves immediately to (7, 14).
-	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{
-		{ParticipantId: 7, TrackId: 0, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO},
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
+		{ParticipantId: 7, TrackId: 0, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
 	}))
 	subReq := readMockReq(t, s1).GetSubscribe()
 	require.Len(t, subReq.GetSubscriptions(), 1)
 	require.Equal(t, uint32(7), subReq.GetSubscriptions()[0].ParticipantId)
 	require.Equal(t, uint32(14), subReq.GetSubscriptions()[0].TrackId)
-	require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED, subReq.GetSubscriptions()[0].TrackType)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED, subReq.GetSubscriptions()[0].TrackType)
 
 	// Verify buildAttachSubscribeLocked omits numeric-only intent for cold (0) and mismatched epochs.
 	cli.mu.Lock()
@@ -231,22 +231,22 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 
 	// Migrate to epoch 2: numeric-only intent from originEpoch=1 must NOT resurrect even if pid 7 exists.
 	sendMockEv(t, s1, &testSfuEvent{
-		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
+		Migrate: &piccolopb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
 	})
 	_ = readMockReq(t, s2)
 	sendMockEv(t, s2, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
-			Participants: []*signalv2pb.Participant{{
+			Participants: []*piccolopb.Participant{{
 				ParticipantId: 7,
 				UserId:        "stranger",
 				SessionId:     "sess-stranger",
-				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 14, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+				Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 14, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
 	})
 	sendMockEv(t, s2, &testSfuEvent{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2b"), Epoch: 2},
+		Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r2b"), Epoch: 2},
 	})
 	require.Eventually(t, func() bool {
 		cli.mu.Lock()
@@ -271,15 +271,15 @@ func TestPerfectionDuplicateSubscribeSuppressed(t *testing.T) {
 	go func() {
 		_ = readMockReq(t, s1)
 		sendMockEv(t, s1, &testSfuEvent{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+			Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
 		})
 		sendMockEv(t, s1, &testSfuEvent{
-			CallState: &signalv2pb.CallState{
+			CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
-				Participants: []*signalv2pb.Participant{{
+				Participants: []*piccolopb.Participant{{
 					ParticipantId: 10,
 					SessionId:     "sess-bob",
-					Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 2, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+					Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 2, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
 				}},
 			},
 		})
@@ -287,8 +287,8 @@ func TestPerfectionDuplicateSubscribeSuppressed(t *testing.T) {
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, time.Second, 5*time.Millisecond)
 
-	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{
-		{SessionId: "sess-bob", TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO},
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
+		{SessionId: "sess-bob", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
 	}))
 	_ = readMockReq(t, s1)
 
@@ -335,11 +335,11 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 	go func() {
 		_ = readMockReq(t, s1)
 		sendMockEv(t, s1, &testSfuEvent{
-			Attached: &signalv2pb.Attached{
+			Attached: &piccolopb.Attached{
 				SessionId:     "self",
 				ResumeToken:   []byte("att-tok"),
 				Epoch:         1,
-				SessionUpdate: &signalv2pb.SessionUpdate{ResumeToken: []byte("dir-tok")},
+				SessionUpdate: &piccolopb.SessionUpdate{ResumeToken: []byte("dir-tok")},
 			},
 		})
 	}()
@@ -354,11 +354,11 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 
 	// Failed handover attempt must NOT bump committed Generation().
 	sendMockEv(t, s1, &testSfuEvent{
-		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("m-tok"), DeadlineMs: 400},
+		Migrate: &piccolopb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("m-tok"), DeadlineMs: 400},
 	})
 	_ = readMockReq(t, s2)
 	sendMockEv(t, s2, &testSfuEvent{
-		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE},
+		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE},
 	})
 	_ = s2.Close()
 	require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
@@ -376,7 +376,7 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 	require.Less(t, time.Since(start), time.Second, "NetworkChanged must wake reconnect backoff immediately")
 	require.Equal(t, []byte("dir-tok"), att3.GetResume().GetToken(), "embedded SessionUpdate.ResumeToken must rotate resume token")
 	sendMockEv(t, s3, &testSfuEvent{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 1},
+		Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 1},
 	})
 	info3 := <-lis.ch
 	require.Equal(t, info3.Generation, cli.Generation())
@@ -386,9 +386,9 @@ func TestPerfectionResolveSSRCMediaAndSessionIndex(t *testing.T) {
 	store := NewCallStateStore()
 
 	// Early 1-RTT InboundTracks before snapshot allows PT 96 and 111 as Opus/Unspecified.
-	store.ApplyInboundTracks(1, &signalv2pb.InboundTracks{
+	store.ApplyInboundTracks(1, &piccolopb.InboundTracks{
 		IsSnapshot: true,
-		Tracks: []*signalv2pb.InboundTrack{{
+		Tracks: []*piccolopb.InboundTrack{{
 			ReceiverId:    3,
 			ParticipantId: 10,
 			TrackId:       1,
@@ -397,52 +397,52 @@ func TestPerfectionResolveSSRCMediaAndSessionIndex(t *testing.T) {
 	})
 	early, ok := store.ResolveSSRCMedia(9001, 111)
 	require.True(t, ok)
-	require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED, early.TrackType)
-	require.Equal(t, signalv2pb.CodecId_CODEC_ID_OPUS, early.Codec)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED, early.TrackType)
+	require.Equal(t, piccolopb.CodecId_CODEC_ID_OPUS, early.Codec)
 	_, ok = store.ResolveSSRCMedia(9001, 98)
 	require.False(t, ok)
 
-	committed, _ := store.Apply(&signalv2pb.CallState{
+	committed, _ := store.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 1, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{
+		Participants: []*piccolopb.Participant{
 			{
 				ParticipantId: 10,
 				UserId:        "alice",
 				SessionId:     "sess-alice-1",
-				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{
 					{
 						TrackId:   1,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-						Encodings: []*signalv2pb.Encoding{{
-							Codec:          signalv2pb.CodecId_CODEC_ID_PCMU,
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Encodings: []*piccolopb.Encoding{{
+							Codec:          piccolopb.CodecId_CODEC_ID_PCMU,
 							PayloadType:    0,
 							RedPayloadType: 63,
 						}},
-						Layers: []*signalv2pb.Layer{{Ssrc: 4444}},
+						Layers: []*piccolopb.Layer{{Ssrc: 4444}},
 					},
 					{
 						TrackId:   2,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-						Encodings: []*signalv2pb.Encoding{{
-							Codec:       signalv2pb.CodecId_CODEC_ID_OPUS,
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Encodings: []*piccolopb.Encoding{{
+							Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
 							PayloadType: 0, // non-PCMU PT 0 must be rejected
 						}},
-						Layers: []*signalv2pb.Layer{{Ssrc: 4445}},
+						Layers: []*piccolopb.Layer{{Ssrc: 4445}},
 					},
 					{
 						TrackId:   3,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO,
-						Encodings: []*signalv2pb.Encoding{{
-							Codec:          signalv2pb.CodecId_CODEC_ID_VP8,
+						TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO,
+						Encodings: []*piccolopb.Encoding{{
+							Codec:          piccolopb.CodecId_CODEC_ID_VP8,
 							PayloadType:    96,
 							RtxPayloadType: 97,
 						}},
-						Layers: []*signalv2pb.Layer{{Ssrc: 5555, RtxSsrc: 5556}},
+						Layers: []*piccolopb.Layer{{Ssrc: 5555, RtxSsrc: 5556}},
 					},
 					{
 						TrackId:   4,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-						Layers:    []*signalv2pb.Layer{{Ssrc: 6666}},
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*piccolopb.Layer{{Ssrc: 6666}},
 					},
 				}},
 			},
@@ -453,7 +453,7 @@ func TestPerfectionResolveSSRCMediaAndSessionIndex(t *testing.T) {
 	// PCMU PT 0 accepted, RED PT 63 accepted, non-PCMU PT 0 rejected.
 	r, ok := store.ResolveSSRCMedia(4444, 0)
 	require.True(t, ok)
-	require.Equal(t, signalv2pb.CodecId_CODEC_ID_PCMU, r.Codec)
+	require.Equal(t, piccolopb.CodecId_CODEC_ID_PCMU, r.Codec)
 	require.Equal(t, uint8(0), r.PayloadType)
 	rRed, ok := store.ResolveSSRCMedia(4444, 63)
 	require.True(t, ok)
@@ -488,9 +488,9 @@ func TestPerfectionResolveSSRCMediaAndSessionIndex(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint32(10), pv.ParticipantID)
 
-	committed, _ = store.Apply(&signalv2pb.CallState{
+	committed, _ = store.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 2,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 10, UserId: "alice", SessionId: "sess-alice-2"}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 10, UserId: "alice", SessionId: "sess-alice-2"}},
 	})
 	require.True(t, committed)
 	_, ok = store.ParticipantBySession("sess-alice-1")
@@ -499,7 +499,7 @@ func TestPerfectionResolveSSRCMediaAndSessionIndex(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint32(10), pv.ParticipantID)
 
-	committed, _ = store.Apply(&signalv2pb.CallState{
+	committed, _ = store.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 3,
 		RemovedParticipantIds: []uint32{10},
 	})
@@ -507,9 +507,9 @@ func TestPerfectionResolveSSRCMediaAndSessionIndex(t *testing.T) {
 	_, ok = store.ParticipantBySession("sess-alice-2")
 	require.False(t, ok)
 
-	committed, _ = store.Apply(&signalv2pb.CallState{
+	committed, _ = store.Apply(&piccolopb.CallState{
 		Epoch: 2, Version: 1, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 20, UserId: "bob", SessionId: "sess-bob"}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 20, UserId: "bob", SessionId: "sess-bob"}},
 	})
 	require.True(t, committed)
 	_, ok = store.ParticipantBySession("sess-bob")

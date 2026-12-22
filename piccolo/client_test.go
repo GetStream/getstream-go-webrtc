@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"bufio"
@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/pion/rtcp"
@@ -37,9 +37,9 @@ type recListener struct {
 	mu             sync.Mutex
 	attached       []AttachedInfo
 	states         []CallSnapshot
-	sessionUpdates []*signalv2pb.SessionUpdate
+	sessionUpdates []*piccolopb.SessionUpdate
 	customEvents   []*CustomEvent
-	closedCode     signalv2pb.CloseCode
+	closedCode     piccolopb.CloseCode
 	closed         bool
 }
 
@@ -55,7 +55,7 @@ func (l *recListener) OnStateChanged(s CallSnapshot) {
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnSessionUpdate(u *signalv2pb.SessionUpdate) {
+func (l *recListener) OnSessionUpdate(u *piccolopb.SessionUpdate) {
 	l.mu.Lock()
 	l.sessionUpdates = append(l.sessionUpdates, u)
 	l.mu.Unlock()
@@ -68,7 +68,7 @@ func (l *recListener) OnCustomEvent(ev CustomEvent) {
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnClosed(c signalv2pb.CloseCode) {
+func (l *recListener) OnClosed(c piccolopb.CloseCode) {
 	l.mu.Lock()
 	l.closed = true
 	l.closedCode = c
@@ -185,7 +185,7 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 
 	req := readReq(t, srvA)
 	require.Equal(t, []byte("jwt-1"), req.GetAttach().GetJoin().GetToken())
-	sendEv(t, srvA, &testSfuEvent{Attached: &signalv2pb.Attached{
+	sendEv(t, srvA, &testSfuEvent{Attached: &piccolopb.Attached{
 		SessionId:         "sess-1",
 		ResumeToken:       []byte("res-1"),
 		SelfParticipantId: 1,
@@ -195,20 +195,20 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	require.Equal(t, StateAttached, cli.State())
 
 	// Chunked CallState snapshot commits atomically.
-	sendEv(t, srvA, &testSfuEvent{CallState: &signalv2pb.CallState{
+	sendEv(t, srvA, &testSfuEvent{CallState: &piccolopb.CallState{
 		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
-		ParticipantCount: &signalv2pb.ParticipantCount{Total: 2},
-		Participants:     []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
+		ParticipantCount: &piccolopb.ParticipantCount{Total: 2},
+		Participants:     []*piccolopb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
 	}})
 	require.Equal(t, uint32(0), cli.Snapshot().Version)
-	sendEv(t, srvA, &testSfuEvent{CallState: &signalv2pb.CallState{
+	sendEv(t, srvA, &testSfuEvent{CallState: &piccolopb.CallState{
 		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
 	}})
 	require.Eventually(t, func() bool { return len(cli.Snapshot().Participants) == 2 }, 2*time.Second, 5*time.Millisecond)
 
 	// Migrate to failing target rolls back to StateAttached on sfu-a.
-	sendEv(t, srvA, &testSfuEvent{Migrate: &signalv2pb.Migrate{
+	sendEv(t, srvA, &testSfuEvent{Migrate: &piccolopb.Migrate{
 		Url: "sfu-bad", ResumeToken: []byte("res-mig"), DeadlineMs: 1000,
 	}})
 	// CustomEvent still arrives on sfu-a after rollback, proving old link stayed alive!
@@ -223,7 +223,7 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 
 	// Migrate to healthy target completes make-before-break handover and closes old link.
 	failTarget = false
-	sendEv(t, srvA, &testSfuEvent{Migrate: &signalv2pb.Migrate{
+	sendEv(t, srvA, &testSfuEvent{Migrate: &piccolopb.Migrate{
 		Url: "sfu-bad", ResumeToken: []byte("res-mig2"), DeadlineMs: 2000,
 	}})
 	var srvB *pipeFrameConn
@@ -236,16 +236,16 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	migReq := readReq(t, srvB)
 	require.Equal(t, []byte("res-mig2"), migReq.GetAttach().GetResume().GetToken())
 	require.Greater(t, migReq.GetAttach().GetGeneration(), uint32(1))
-	sendEv(t, srvB, &testSfuEvent{Attached: &signalv2pb.Attached{
+	sendEv(t, srvB, &testSfuEvent{Attached: &piccolopb.Attached{
 		SessionId: "sess-1", ResumeToken: []byte("res-2"), SelfParticipantId: 1, Epoch: 20,
 	}})
 	oldClose := readReq(t, srvA)
-	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
+	require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
 
 	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join on the active
 	// post-migration target ("sfu-bad"), not the retired source ("sfu-a").
-	sendEv(t, srvB, &testSfuEvent{Close: &signalv2pb.Close{
-		Code: signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
+	sendEv(t, srvB, &testSfuEvent{Close: &piccolopb.Close{
+		Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
 	}})
 	var srvB2 *pipeFrameConn
 	require.Eventually(t, func() bool {
@@ -260,7 +260,7 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	refreshReq := readReq(t, srvB2)
 	require.NotNil(t, refreshReq.GetAttach().GetJoin())
-	sendEv(t, srvB2, &testSfuEvent{Attached: &signalv2pb.Attached{
+	sendEv(t, srvB2, &testSfuEvent{Attached: &piccolopb.Attached{
 		SessionId: "sess-1", ResumeToken: []byte("res-3"), SelfParticipantId: 1, Epoch: 30,
 	}})
 	require.Eventually(t, func() bool {
@@ -312,12 +312,12 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	cc, err := DialWS(ctx, "ws://"+ln.Addr().String(), nil)
 	require.NoError(t, err)
 	defer cc.Close()
-	require.NoError(t, cc.testSendReq(ctx, &testSfuRequest{Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE}}))
+	require.NoError(t, cc.testSendReq(ctx, &testSfuRequest{Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_LEAVE}}))
 	raw, err := cc.ReliableConn().ReadFrame(ctx, nil)
 	require.NoError(t, err)
 	got, err := testUnmarshalRequest(raw)
 	require.NoError(t, err)
-	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, got.GetClose().GetCode())
+	require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_LEAVE, got.GetClose().GetCode())
 
 	// TCP ALPN "stream-sfu-v2" dial.
 	tln, err := tls.Listen("tcp", "127.0.0.1:0", CloneTLS(srvTLS, ALPN))
@@ -357,13 +357,13 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 
 	// Exceeding maxPendingChunks discards the pending buffer cleanly.
 	for i := uint32(0); i < maxPendingChunks; i++ {
-		committed, _ := s.Apply(&signalv2pb.CallState{
+		committed, _ := s.Apply(&piccolopb.CallState{
 			Epoch: 1, Version: 1, IsSnapshot: true,
 			ChunkIndex: i, MoreChunks: true,
 		})
 		require.False(t, committed)
 	}
-	committed, _ := s.Apply(&signalv2pb.CallState{
+	committed, _ := s.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 1, IsSnapshot: true,
 		ChunkIndex: maxPendingChunks, MoreChunks: false,
 	})
@@ -371,15 +371,15 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.Equal(t, uint32(0), s.Version())
 
 	// Next chunk-0 snapshot commits normally after discard.
-	inMeta := &signalv2pb.ParticipantMetadata{Name: "alice", Roles: []string{"user"}}
-	inTrack := &signalv2pb.Track{TrackId: 1, Muted: false}
-	committed, _ = s.Apply(&signalv2pb.CallState{
+	inMeta := &piccolopb.ParticipantMetadata{Name: "alice", Roles: []string{"user"}}
+	inTrack := &piccolopb.Track{TrackId: 1, Muted: false}
+	committed, _ = s.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 2, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{
+		Participants: []*piccolopb.Participant{{
 			ParticipantId: 1,
 			UserId:        "u1",
 			SessionId:     "s1",
-			Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{inTrack}},
+			Tracks:        &piccolopb.TrackList{Tracks: []*piccolopb.Track{inTrack}},
 			Metadata:      inMeta,
 		}},
 	})
@@ -406,9 +406,9 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.Equal(t, "alice", snap.Participants[0].Metadata.Name)
 
 	// Nil metadata leaves existing metadata unchanged; empty ParticipantMetadata clears it.
-	committed, _ = s.Apply(&signalv2pb.CallState{
+	committed, _ = s.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 3,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 1}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 1}},
 	})
 	require.True(t, committed)
 	p, ok = s.Participant(1)
@@ -416,12 +416,12 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.NotNil(t, p.Metadata)
 	require.Equal(t, "alice", p.Metadata.Name)
 
-	committed, _ = s.Apply(&signalv2pb.CallState{
+	committed, _ = s.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: 4,
-		Participants: []*signalv2pb.Participant{{
+		Participants: []*piccolopb.Participant{{
 			ParticipantId: 1,
-			Tracks:        &signalv2pb.TrackList{},
-			Metadata:      &signalv2pb.ParticipantMetadata{},
+			Tracks:        &piccolopb.TrackList{},
+			Metadata:      &piccolopb.ParticipantMetadata{},
 		}},
 	})
 	require.True(t, committed)
@@ -434,15 +434,15 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	// while still updating existing participants.
 	const batch = 250
 	for base := uint32(1); base <= maxTrackedParticipants+10; base += batch {
-		var ps []*signalv2pb.Participant
+		var ps []*piccolopb.Participant
 		for i := range uint32(batch) {
 			id := base + i
 			if id > maxTrackedParticipants+10 {
 				break
 			}
-			ps = append(ps, &signalv2pb.Participant{ParticipantId: id, UserId: "u"})
+			ps = append(ps, &piccolopb.Participant{ParticipantId: id, UserId: "u"})
 		}
-		committed, _ = s.Apply(&signalv2pb.CallState{
+		committed, _ = s.Apply(&piccolopb.CallState{
 			Epoch: 1, Version: 10 + base,
 			Participants: ps,
 		})
@@ -453,9 +453,9 @@ func TestCallStateStoreCapsAndMutationIsolation(t *testing.T) {
 	require.Len(t, snap.Participants, maxTrackedParticipants)
 	_, exists := s.Participant(maxTrackedParticipants + 1)
 	require.False(t, exists)
-	committed, _ = s.Apply(&signalv2pb.CallState{
+	committed, _ = s.Apply(&piccolopb.CallState{
 		Epoch: 1, Version: maxTrackedParticipants + 100,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 1, Backstage: true}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 1, Backstage: true}},
 	})
 	require.True(t, committed)
 	updated, ok := s.Participant(1)
@@ -547,7 +547,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		lis.mu.Lock()
 		require.Empty(t, lis.attached)
 		require.True(t, lis.closed)
-		require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, lis.closedCode)
+		require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_LEAVE, lis.closedCode)
 		lis.mu.Unlock()
 	})
 
@@ -572,7 +572,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 				lateCli = c
 				close(migStarted)
 				<-releaseMig
-				if b, err := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+				if b, err := testMarshalEvent(&testSfuEvent{Attached: &piccolopb.Attached{
 					SessionId: "sess-late", SelfParticipantId: 1, Epoch: 2,
 				}}); err == nil {
 					_ = s.WriteFrame(context.Background(), b)
@@ -586,12 +586,12 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		go func() { joinErr <- cli.Join(ctx) }()
 		srvA := <-srvACh
 		_ = readReq(t, srvA)
-		sendEv(t, srvA, &testSfuEvent{Attached: &signalv2pb.Attached{
+		sendEv(t, srvA, &testSfuEvent{Attached: &piccolopb.Attached{
 			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1,
 		}})
 		require.NoError(t, <-joinErr)
 
-		sendEv(t, srvA, &testSfuEvent{Migrate: &signalv2pb.Migrate{
+		sendEv(t, srvA, &testSfuEvent{Migrate: &piccolopb.Migrate{
 			Url: "sfu-b", ResumeToken: []byte("r2"), DeadlineMs: 2000,
 		}})
 		<-migStarted
@@ -641,7 +641,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 				lateCli = c
 				close(recStarted)
 				<-releaseRec
-				if b, err := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+				if b, err := testMarshalEvent(&testSfuEvent{Attached: &piccolopb.Attached{
 					SessionId: "sess-late-rec", SelfParticipantId: 1, Epoch: 2,
 				}}); err == nil {
 					_ = s.WriteFrame(context.Background(), b)
@@ -655,14 +655,14 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		go func() { joinErr <- cli.Join(ctx) }()
 		srvA := <-srvACh
 		_ = readReq(t, srvA)
-		sendEv(t, srvA, &testSfuEvent{Attached: &signalv2pb.Attached{
+		sendEv(t, srvA, &testSfuEvent{Attached: &piccolopb.Attached{
 			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1,
 		}})
 		require.NoError(t, <-joinErr)
 
 		// Trigger reconnect via DRAIN close code.
-		sendEv(t, srvA, &testSfuEvent{Close: &signalv2pb.Close{
-			Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN,
+		sendEv(t, srvA, &testSfuEvent{Close: &piccolopb.Close{
+			Code: piccolopb.CloseCode_CLOSE_CODE_DRAIN,
 		}})
 		<-recStarted
 
@@ -768,7 +768,7 @@ func BenchmarkReadVarintFrame(b *testing.B) {
 
 func BenchmarkMarshalTypedFrameInto(b *testing.B) {
 	req := &testSfuRequest{
-		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
+		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_LEAVE},
 	}
 	var dst [256]byte
 	b.ReportAllocs()
@@ -788,25 +788,25 @@ func TestCallStateStoreResolveSSRC(t *testing.T) {
 		t.Fatal("expected empty store to miss")
 	}
 
-	snap := &signalv2pb.CallState{
+	snap := &piccolopb.CallState{
 		Epoch:      1,
 		Version:    1,
 		IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{
+		Participants: []*piccolopb.Participant{
 			{
 				ParticipantId: 1,
 				UserId:        "u1",
 				SessionId:     "s1",
-				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{
 					{
 						TrackId:   10,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-						Layers:    []*signalv2pb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*piccolopb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
 					},
 					{
 						TrackId:   20,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO,
-						Layers: []*signalv2pb.Layer{
+						TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO,
+						Layers: []*piccolopb.Layer{
 							{Ssrc: 3001, RtxSsrc: 4001},
 							{Ssrc: 3002},
 						},
@@ -835,10 +835,10 @@ func TestCallStateStoreResolveSSRC(t *testing.T) {
 	}
 
 	// Metadata-only delta preserves SSRC routes.
-	if committed, _ := s.Apply(&signalv2pb.CallState{
+	if committed, _ := s.Apply(&piccolopb.CallState{
 		Epoch:   1,
 		Version: 2,
-		Participants: []*signalv2pb.Participant{
+		Participants: []*piccolopb.Participant{
 			{ParticipantId: 1, Backstage: true},
 		},
 	}); !committed {
@@ -849,11 +849,11 @@ func TestCallStateStoreResolveSSRC(t *testing.T) {
 	}
 
 	// Empty TrackList clears routes.
-	if committed, _ := s.Apply(&signalv2pb.CallState{
+	if committed, _ := s.Apply(&piccolopb.CallState{
 		Epoch:   1,
 		Version: 3,
-		Participants: []*signalv2pb.Participant{
-			{ParticipantId: 1, Tracks: &signalv2pb.TrackList{}},
+		Participants: []*piccolopb.Participant{
+			{ParticipantId: 1, Tracks: &piccolopb.TrackList{}},
 		},
 	}); !committed {
 		t.Fatal("clear tracks delta did not commit")
@@ -866,19 +866,19 @@ func TestCallStateStoreResolveSSRC(t *testing.T) {
 	}
 
 	// New-epoch snapshot repopulates, then removal clears.
-	if committed, epochChanged := s.Apply(&signalv2pb.CallState{
+	if committed, epochChanged := s.Apply(&piccolopb.CallState{
 		Epoch:      2,
 		Version:    1,
 		IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{
+		Participants: []*piccolopb.Participant{
 			{
 				ParticipantId: 2,
 				UserId:        "u2",
-				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{
 					{
 						TrackId:   5,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-						Layers:    []*signalv2pb.Layer{{Ssrc: 5005}},
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*piccolopb.Layer{{Ssrc: 5005}},
 					},
 				}},
 			},
@@ -889,7 +889,7 @@ func TestCallStateStoreResolveSSRC(t *testing.T) {
 	if r, ok := s.ResolveSSRC(5005); !ok || r.ParticipantID != 2 {
 		t.Fatalf("unexpected route for 5005: %+v ok=%v", r, ok)
 	}
-	if committed, _ := s.Apply(&signalv2pb.CallState{
+	if committed, _ := s.Apply(&piccolopb.CallState{
 		Epoch:                 2,
 		Version:               2,
 		RemovedParticipantIds: []uint32{2},
@@ -903,19 +903,19 @@ func TestCallStateStoreResolveSSRC(t *testing.T) {
 
 func BenchmarkResolveSSRC(b *testing.B) {
 	s := NewCallStateStore()
-	s.Apply(&signalv2pb.CallState{
+	s.Apply(&piccolopb.CallState{
 		Epoch:      1,
 		Version:    1,
 		IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{
+		Participants: []*piccolopb.Participant{
 			{
 				ParticipantId: 1,
 				UserId:        "u1",
-				Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{
 					{
 						TrackId:   10,
-						TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-						Layers:    []*signalv2pb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Layers:    []*piccolopb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
 					},
 				}},
 			},
@@ -932,24 +932,24 @@ func BenchmarkResolveSSRC(b *testing.B) {
 func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	s := NewCallStateStore()
 	// Seed CallState publisher SSRC 1001 -> participant 1, track 10.
-	s.Apply(&signalv2pb.CallState{
+	s.Apply(&piccolopb.CallState{
 		Epoch:      1,
 		Version:    1,
 		IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{
+		Participants: []*piccolopb.Participant{{
 			ParticipantId: 1,
 			UserId:        "alice",
-			Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
 				TrackId: 10,
-				Layers:  []*signalv2pb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
+				Layers:  []*piccolopb.Layer{{Ssrc: 1001, RtxSsrc: 2001}},
 			}}},
 		}},
 	})
 
 	// Initial snapshot overrides SSRC 1001 with receiver slot 1.
-	if !s.ApplyInboundTracks(1, &signalv2pb.InboundTracks{
+	if !s.ApplyInboundTracks(1, &piccolopb.InboundTracks{
 		IsSnapshot: true,
-		Tracks: []*signalv2pb.InboundTrack{
+		Tracks: []*piccolopb.InboundTrack{
 			{ReceiverId: 1, ParticipantId: 1, TrackId: 10, Ssrc: 1001, RtxSsrc: 2001},
 			{ReceiverId: 2, ParticipantId: 3, TrackId: 30, Ssrc: 3001},
 		},
@@ -964,8 +964,8 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 
 	// Incremental remap: receiver 1 switches from Alice (1/10) to Bob (2/20) on same SSRC 1001.
-	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
-		Tracks: []*signalv2pb.InboundTrack{
+	s.ApplyInboundTracks(0, &piccolopb.InboundTracks{
+		Tracks: []*piccolopb.InboundTrack{
 			{ReceiverId: 1, ParticipantId: 2, TrackId: 20, Paused: true, Ssrc: 1001, RtxSsrc: 2001},
 		},
 	})
@@ -977,8 +977,8 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 
 	// Changing SSRC on receiver 1 evicts old SSRC override (falling back to CallState for 1001).
-	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
-		Tracks: []*signalv2pb.InboundTrack{
+	s.ApplyInboundTracks(0, &piccolopb.InboundTracks{
+		Tracks: []*piccolopb.InboundTrack{
 			{ReceiverId: 1, ParticipantId: 2, TrackId: 20, Ssrc: 4001},
 		},
 	})
@@ -990,7 +990,7 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 
 	// Remove receiver 2 via removed_receiver_ids; list stays sorted.
-	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{RemovedReceiverIds: []uint32{2}})
+	s.ApplyInboundTracks(0, &piccolopb.InboundTracks{RemovedReceiverIds: []uint32{2}})
 	if _, ok := s.ResolveSSRC(3001); ok {
 		t.Fatal("expected removed receiver 2 SSRC evicted")
 	}
@@ -999,25 +999,25 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 
 	// Unbind via zero participant_id/track_id deletes the slot.
-	s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
-		Tracks: []*signalv2pb.InboundTrack{{ReceiverId: 1}},
+	s.ApplyInboundTracks(0, &piccolopb.InboundTracks{
+		Tracks: []*piccolopb.InboundTrack{{ReceiverId: 1}},
 	})
 	if len(s.InboundTracks()) != 0 {
 		t.Fatalf("expected empty inbound tracks after unbind, got %+v", s.InboundTracks())
 	}
 
 	// Attached(epoch: 2, session_update) followed by CallState(epoch: 2) preserves bindings.
-	s.ApplyInboundTracks(2, &signalv2pb.InboundTracks{
+	s.ApplyInboundTracks(2, &piccolopb.InboundTracks{
 		IsSnapshot: true,
-		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 5, ParticipantId: 9, TrackId: 1, Ssrc: 9001}},
+		Tracks:     []*piccolopb.InboundTrack{{ReceiverId: 5, ParticipantId: 9, TrackId: 1, Ssrc: 9001}},
 	})
-	s.Apply(&signalv2pb.CallState{Epoch: 2, Version: 1, IsSnapshot: true})
+	s.Apply(&piccolopb.CallState{Epoch: 2, Version: 1, IsSnapshot: true})
 	if r, ok := s.ResolveSSRC(9001); !ok || r.ReceiverID != 5 {
 		t.Fatalf("expected same-epoch CallState to preserve inbound binding, got %+v ok=%v", r, ok)
 	}
 
 	// Epoch jump in CallState clears inbound bindings from old epoch.
-	s.Apply(&signalv2pb.CallState{Epoch: 3, Version: 1, IsSnapshot: true})
+	s.Apply(&piccolopb.CallState{Epoch: 3, Version: 1, IsSnapshot: true})
 	if len(s.InboundTracks()) != 0 {
 		t.Fatalf("expected epoch jump to clear inbound bindings, got %+v", s.InboundTracks())
 	}
@@ -1026,11 +1026,11 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 
 	// Empty snapshot clears all.
-	s.ApplyInboundTracks(3, &signalv2pb.InboundTracks{
+	s.ApplyInboundTracks(3, &piccolopb.InboundTracks{
 		IsSnapshot: true,
-		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 1, ParticipantId: 2, TrackId: 3, Ssrc: 5555}},
+		Tracks:     []*piccolopb.InboundTrack{{ReceiverId: 1, ParticipantId: 2, TrackId: 3, Ssrc: 5555}},
 	})
-	s.ApplyInboundTracks(3, &signalv2pb.InboundTracks{IsSnapshot: true})
+	s.ApplyInboundTracks(3, &piccolopb.InboundTracks{IsSnapshot: true})
 	if len(s.InboundTracks()) != 0 {
 		t.Fatalf("expected empty snapshot to clear all bindings, got %+v", s.InboundTracks())
 	}
@@ -1070,7 +1070,7 @@ func (l *orderedLeaveOnAttachedListener) OnAttached(AttachedInfo) {
 	close(l.done)
 }
 
-func (l *orderedLeaveOnAttachedListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {
+func (l *orderedLeaveOnAttachedListener) OnSessionUpdate(*piccolopb.SessionUpdate) {
 	l.mu.Lock()
 	l.events = append(l.events, "session_update")
 	l.mu.Unlock()
@@ -1082,7 +1082,7 @@ func (l *orderedLeaveOnAttachedListener) OnStateChanged(CallSnapshot) {
 	l.mu.Unlock()
 }
 
-func (l *orderedLeaveOnAttachedListener) OnClosed(signalv2pb.CloseCode) {
+func (l *orderedLeaveOnAttachedListener) OnClosed(piccolopb.CloseCode) {
 	l.mu.Lock()
 	l.events = append(l.events, "closed")
 	l.mu.Unlock()
@@ -1111,13 +1111,13 @@ func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
 			return
 		}
 		for _, ev := range []*testSfuEvent{
-			{CallState: &signalv2pb.CallState{
+			{CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
-				Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "u1"}},
+				Participants: []*piccolopb.Participant{{ParticipantId: 1, UserId: "u1"}},
 			}},
-			{Attached: &signalv2pb.Attached{
+			{Attached: &piccolopb.Attached{
 				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1,
-				SessionUpdate: &signalv2pb.SessionUpdate{},
+				SessionUpdate: &piccolopb.SessionUpdate{},
 			}},
 		} {
 			b, err := testMarshalEventInto(nil, ev)
@@ -1156,27 +1156,27 @@ func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
 
 func TestStateStoreZeroSSRCInheritZeroVerAndPauseOnly(t *testing.T) {
 	s := NewCallStateStore()
-	s.Apply(&signalv2pb.CallState{
+	s.Apply(&piccolopb.CallState{
 		Epoch:      1,
 		Version:    5,
 		IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{
+		Participants: []*piccolopb.Participant{{
 			ParticipantId: 10,
 			UserId:        "alice",
-			Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
 				TrackId: 2,
-				Layers:  []*signalv2pb.Layer{{Ssrc: 7001, RtxSsrc: 7002}},
+				Layers:  []*piccolopb.Layer{{Ssrc: 7001, RtxSsrc: 7002}},
 			}}},
 		}},
 	})
 	// Zero-version delta must not roll back version 5.
-	if ok, _ := s.Apply(&signalv2pb.CallState{Epoch: 1, Version: 0}); ok || s.Version() != 5 {
+	if ok, _ := s.Apply(&piccolopb.CallState{Epoch: 1, Version: 0}); ok || s.Version() != 5 {
 		t.Fatalf("expected version 0 delta rejected, got ok=%v ver=%d", ok, s.Version())
 	}
 	// InboundTrack with ssrc=0 inherits publisher layer SSRCs and attaches ReceiverID.
-	if !s.ApplyInboundTracks(1, &signalv2pb.InboundTracks{
+	if !s.ApplyInboundTracks(1, &piccolopb.InboundTracks{
 		IsSnapshot: true,
-		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 7, ParticipantId: 10, TrackId: 2}},
+		Tracks:     []*piccolopb.InboundTrack{{ReceiverId: 7, ParticipantId: 10, TrackId: 2}},
 	}) {
 		t.Fatal("expected inbound change to mark routes dirty")
 	}
@@ -1187,8 +1187,8 @@ func TestStateStoreZeroSSRCInheritZeroVerAndPauseOnly(t *testing.T) {
 		t.Fatalf("expected inherited rtx route 7002 -> receiver 7, got %+v ok=%v", r, ok)
 	}
 	// Pause-only update must NOT trigger route rebuild (returns false).
-	if s.ApplyInboundTracks(0, &signalv2pb.InboundTracks{
-		Tracks: []*signalv2pb.InboundTrack{{ReceiverId: 7, ParticipantId: 10, TrackId: 2, Paused: true}},
+	if s.ApplyInboundTracks(0, &piccolopb.InboundTracks{
+		Tracks: []*piccolopb.InboundTrack{{ReceiverId: 7, ParticipantId: 10, TrackId: 2, Paused: true}},
 	}) {
 		t.Fatal("expected pause-only update to skip route rebuild")
 	}
@@ -1228,8 +1228,8 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 	defer func() { _ = cli.Leave(context.Background(), nil) }()
 
 	// Caller-owned subscription mutated after Subscribe must not affect wire/replay.
-	sub := &signalv2pb.TrackSubscription{ParticipantId: 7, TrackId: 1, Width: 640}
-	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{sub}))
+	sub := &piccolopb.TrackSubscription{ParticipantId: 7, TrackId: 1, Width: 640}
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{sub}))
 	sub.Width = 1920
 
 	s1Err := make(chan error, 1)
@@ -1241,12 +1241,12 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 			return
 		}
 		for _, ev := range []*testSfuEvent{
-			{Attached: &signalv2pb.Attached{
+			{Attached: &piccolopb.Attached{
 				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1,
 			}},
-			{CallState: &signalv2pb.CallState{
+			{CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
-				Participants: []*signalv2pb.Participant{{ParticipantId: 7, UserId: "p7", SessionId: "sess-p7"}},
+				Participants: []*piccolopb.Participant{{ParticipantId: 7, UserId: "p7", SessionId: "sess-p7"}},
 			}},
 		} {
 			b, err := testMarshalEventInto(nil, ev)
@@ -1281,12 +1281,12 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 		}
 		close(resumeSeen)
 		for _, ev := range []*testSfuEvent{
-			{CallState: &signalv2pb.CallState{
+			{CallState: &piccolopb.CallState{
 				Epoch: 99, Version: 1, IsSnapshot: true,
-				Participants: []*signalv2pb.Participant{{ParticipantId: 99, UserId: "ghost"}},
+				Participants: []*piccolopb.Participant{{ParticipantId: 99, UserId: "ghost"}},
 			}},
-			{Close: &signalv2pb.Close{
-				Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE,
+			{Close: &piccolopb.Close{
+				Code: piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE,
 			}},
 		} {
 			b, err := testMarshalEventInto(nil, ev)
@@ -1301,7 +1301,7 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 		}
 		s2Err <- nil
 	}()
-	sendMockEv(t, s1, &testSfuEvent{Migrate: &signalv2pb.Migrate{
+	sendMockEv(t, s1, &testSfuEvent{Migrate: &piccolopb.Migrate{
 		Url: "sfu-b:443", DeadlineMs: 1000,
 	}})
 	select {
@@ -1403,7 +1403,7 @@ func TestLeaveInsideMediaCallbackAndFinalStatsDelivery(t *testing.T) {
 			return
 		}
 		attRaw, _ := testMarshalEvent(&testSfuEvent{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+			Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
 		})
 		if wErr := WriteVarintFrame(st, attRaw); wErr != nil {
 			return
@@ -1499,7 +1499,7 @@ func TestConcurrentClientConnSendRequest(t *testing.T) {
 			defer wg.Done()
 			for j := range 10 {
 				req := &testSfuRequest{
-					Publish: &signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: uint32(id*100 + j + 1)}}},
+					Publish: &piccolopb.Publish{Tracks: []*piccolopb.Track{{TrackId: uint32(id*100 + j + 1)}}},
 				}
 				_ = cc.testSendReq(context.Background(), req)
 			}
@@ -1587,12 +1587,12 @@ func TestPublicJoinRejectedDuringReconnect(t *testing.T) {
 	srvA := <-srvACh
 	_ = readMockReq(t, srvA)
 	sendMockEv(t, srvA, &testSfuEvent{
-		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
 	})
 	require.NoError(t, <-joinDone)
 
 	sendMockEv(t, srvA, &testSfuEvent{
-		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN},
+		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_DRAIN},
 	})
 	<-recStarted
 	// Public Join must fail while client is reconnecting.
@@ -1604,21 +1604,21 @@ func TestStateStoreEpochDeltaRollbackColdRejoinAndPendingIsolation(t *testing.T)
 	s := NewCallStateStore()
 
 	// Delta without initial snapshot must be rejected and request resync.
-	res, _ := s.ApplyWithResult(&signalv2pb.CallState{Epoch: 1, Version: 1})
+	res, _ := s.ApplyWithResult(&piccolopb.CallState{Epoch: 1, Version: 1})
 	require.Equal(t, ApplyResyncNeeded, res)
 	require.Equal(t, uint32(0), s.Version())
 
 	// Commit epoch 1 v8 snapshot.
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{
 		Epoch: 1, Version: 8, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sa"}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sa"}},
 	})
 	require.Equal(t, ApplyCommitted, res)
 
 	// Same-epoch lower-version snapshot (v4 < v8) must be rejected.
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{
 		Epoch: 1, Version: 4, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sb"}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sb"}},
 	})
 	require.Equal(t, ApplyRejected, res)
 	require.Equal(t, uint32(8), s.Version())
@@ -1626,9 +1626,9 @@ func TestStateStoreEpochDeltaRollbackColdRejoinAndPendingIsolation(t *testing.T)
 	require.True(t, ok)
 
 	// Same-epoch equal-version snapshot (v8 == v8) is accepted for view changes.
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{
 		Epoch: 1, Version: 8, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sa", Backstage: true}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sa", Backstage: true}},
 	})
 	require.Equal(t, ApplyCommitted, res)
 	p, ok := s.Participant(1)
@@ -1636,14 +1636,14 @@ func TestStateStoreEpochDeltaRollbackColdRejoinAndPendingIsolation(t *testing.T)
 	require.True(t, p.Backstage)
 
 	// Pending chunk mutation isolation: mutating chunk 0 after Apply does not corrupt committed state.
-	ch0 := &signalv2pb.CallState{
+	ch0 := &piccolopb.CallState{
 		Epoch: 1, Version: 9, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
-		Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "original", SessionId: "sa"}},
+		Participants: []*piccolopb.Participant{{ParticipantId: 1, UserId: "original", SessionId: "sa"}},
 	}
 	res, _ = s.ApplyWithResult(ch0)
 	require.Equal(t, ApplyIncomplete, res)
 	ch0.Participants[0].UserId = "mutated"
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{
 		Epoch: 1, Version: 9, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
 	})
 	require.Equal(t, ApplyCommitted, res)
@@ -1652,15 +1652,15 @@ func TestStateStoreEpochDeltaRollbackColdRejoinAndPendingIsolation(t *testing.T)
 	require.Equal(t, "original", p.UserID)
 
 	// Same-epoch ApplyAttached clears pending chunks so chunk 1 alone cannot commit.
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{
 		Epoch: 1, Version: 10, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
 	})
 	require.Equal(t, ApplyIncomplete, res)
-	s.ApplyAttachedSession(1, "sess-1", &signalv2pb.InboundTracks{
+	s.ApplyAttachedSession(1, "sess-1", &piccolopb.InboundTracks{
 		IsSnapshot: true,
-		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 3, ParticipantId: 1, TrackId: 7, Ssrc: 4242}},
+		Tracks:     []*piccolopb.InboundTrack{{ReceiverId: 3, ParticipantId: 1, TrackId: 7, Ssrc: 4242}},
 	})
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{
 		Epoch: 1, Version: 10, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
 	})
 	require.Equal(t, ApplyResyncNeeded, res)
@@ -1673,7 +1673,7 @@ func TestStateStoreEpochDeltaRollbackColdRejoinAndPendingIsolation(t *testing.T)
 
 	// Epoch change via ApplyAttached resets hasSnapshot so deltas are rejected until snapshot.
 	s.ApplyAttachedSession(2, "sess-2", nil)
-	res, _ = s.ApplyWithResult(&signalv2pb.CallState{Epoch: 2, Version: 1})
+	res, _ = s.ApplyWithResult(&piccolopb.CallState{Epoch: 2, Version: 1})
 	require.Equal(t, ApplyResyncNeeded, res)
 	require.Equal(t, uint32(0), s.Version())
 }
@@ -1691,22 +1691,22 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 	defer func() { _ = cli.Leave(context.Background(), nil) }()
 
 	// Oversized Subscribe must be rejected BEFORE mutating desired state.
-	bigSubs := make([]*signalv2pb.TrackSubscription, 0, 10000)
+	bigSubs := make([]*piccolopb.TrackSubscription, 0, 10000)
 	for i := uint32(1); i <= 10000; i++ {
-		bigSubs = append(bigSubs, &signalv2pb.TrackSubscription{ParticipantId: i, TrackId: 1, Width: 640})
+		bigSubs = append(bigSubs, &piccolopb.TrackSubscription{ParticipantId: i, TrackId: 1, Width: 640})
 	}
 	require.ErrorIs(t, cli.Subscribe(context.Background(), bigSubs), ErrInvalid)
 
 	// Oversized Publish (fits standalone Publish, exceeds Attach envelope budget) must be rejected BEFORE mutating desired state.
-	var layers []*signalv2pb.Layer
+	var layers []*piccolopb.Layer
 	for i := uint32(1); i <= 7000; i++ {
-		layers = append(layers, &signalv2pb.Layer{Ssrc: i, RtxSsrc: i + 10000})
-		if TypedFrameSize(&signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: 1, Layers: layers}}}) >= MaxMessageBytes-1024 {
+		layers = append(layers, &piccolopb.Layer{Ssrc: i, RtxSsrc: i + 10000})
+		if TypedFrameSize(&piccolopb.Publish{Tracks: []*piccolopb.Track{{TrackId: 1, Layers: layers}}}) >= MaxMessageBytes-1024 {
 			break
 		}
 	}
-	bigTracks := []*signalv2pb.Track{{TrackId: 1, Layers: layers}}
-	require.LessOrEqual(t, TypedFrameSize(&signalv2pb.Publish{Tracks: bigTracks}), MaxMessageBytes)
+	bigTracks := []*piccolopb.Track{{TrackId: 1, Layers: layers}}
+	require.LessOrEqual(t, TypedFrameSize(&piccolopb.Publish{Tracks: bigTracks}), MaxMessageBytes)
 	require.ErrorIs(t, cli.Publish(context.Background(), bigTracks), ErrInvalid)
 
 	go func() {
@@ -1714,12 +1714,12 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 		defer cancel()
 		_, _ = s1.ReadFrame(ctx, nil)
 		for _, ev := range []*testSfuEvent{
-			{Attached: &signalv2pb.Attached{
+			{Attached: &piccolopb.Attached{
 				SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1,
 			}},
-			{CallState: &signalv2pb.CallState{
+			{CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
-				Participants: []*signalv2pb.Participant{
+				Participants: []*piccolopb.Participant{
 					{ParticipantId: 7, UserId: "bob", SessionId: "sess-bob"},
 					{ParticipantId: 8, UserId: "carol", SessionId: "sess-carol"},
 				},
@@ -1733,7 +1733,7 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
 
 	// Subscribe to Bob (7) and Carol (8) in epoch 1.
-	require.NoError(t, cli.Subscribe(context.Background(), []*signalv2pb.TrackSubscription{
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
 		{ParticipantId: 7, TrackId: 1, Width: 640},
 		{ParticipantId: 8, TrackId: 2, Width: 320},
 	}))
@@ -1742,9 +1742,9 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 
 	// Epoch 2 snapshot moves Bob to ParticipantId 42 and removes Carol.
 	sendMockEv(t, s1, &testSfuEvent{
-		CallState: &signalv2pb.CallState{
+		CallState: &piccolopb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
-			Participants: []*signalv2pb.Participant{
+			Participants: []*piccolopb.Participant{
 				{ParticipantId: 42, UserId: "bob", SessionId: "sess-bob"},
 			},
 		},

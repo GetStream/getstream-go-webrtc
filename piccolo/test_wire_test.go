@@ -1,42 +1,42 @@
-package signalv2
+package piccolo
 
 import (
 	"context"
 	"fmt"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 )
 
 // Test-only decoded views of the 1-byte typed wire frames.
 type testSfuRequest struct {
-	Attach      *signalv2pb.Attach
-	Publish     *signalv2pb.Publish
-	Subscribe   *signalv2pb.Subscribe
-	Close       *signalv2pb.Close
+	Attach      *piccolopb.Attach
+	Publish     *piccolopb.Publish
+	Subscribe   *piccolopb.Subscribe
+	Close       *piccolopb.Close
 	CustomEvent *CustomEvent
 }
 
-func (r *testSfuRequest) GetAttach() *signalv2pb.Attach       { return r.Attach }
-func (r *testSfuRequest) GetPublish() *signalv2pb.Publish     { return r.Publish }
-func (r *testSfuRequest) GetSubscribe() *signalv2pb.Subscribe { return r.Subscribe }
-func (r *testSfuRequest) GetClose() *signalv2pb.Close         { return r.Close }
-func (r *testSfuRequest) GetCustomEvent() *CustomEvent        { return r.CustomEvent }
+func (r *testSfuRequest) GetAttach() *piccolopb.Attach       { return r.Attach }
+func (r *testSfuRequest) GetPublish() *piccolopb.Publish     { return r.Publish }
+func (r *testSfuRequest) GetSubscribe() *piccolopb.Subscribe { return r.Subscribe }
+func (r *testSfuRequest) GetClose() *piccolopb.Close         { return r.Close }
+func (r *testSfuRequest) GetCustomEvent() *CustomEvent       { return r.CustomEvent }
 
 type testSfuEvent struct {
-	Attached      *signalv2pb.Attached
-	CallState     *signalv2pb.CallState
-	SessionUpdate *signalv2pb.SessionUpdate
-	Migrate       *signalv2pb.Migrate
-	Close         *signalv2pb.Close
+	Attached      *piccolopb.Attached
+	CallState     *piccolopb.CallState
+	SessionUpdate *piccolopb.SessionUpdate
+	Migrate       *piccolopb.Migrate
+	Close         *piccolopb.Close
 	CustomEvent   *CustomEvent
 }
 
-func (e *testSfuEvent) GetAttached() *signalv2pb.Attached           { return e.Attached }
-func (e *testSfuEvent) GetCallState() *signalv2pb.CallState         { return e.CallState }
-func (e *testSfuEvent) GetSessionUpdate() *signalv2pb.SessionUpdate { return e.SessionUpdate }
-func (e *testSfuEvent) GetMigrate() *signalv2pb.Migrate             { return e.Migrate }
-func (e *testSfuEvent) GetClose() *signalv2pb.Close                 { return e.Close }
-func (e *testSfuEvent) GetCustomEvent() *CustomEvent                { return e.CustomEvent }
+func (e *testSfuEvent) GetAttached() *piccolopb.Attached           { return e.Attached }
+func (e *testSfuEvent) GetCallState() *piccolopb.CallState         { return e.CallState }
+func (e *testSfuEvent) GetSessionUpdate() *piccolopb.SessionUpdate { return e.SessionUpdate }
+func (e *testSfuEvent) GetMigrate() *piccolopb.Migrate             { return e.Migrate }
+func (e *testSfuEvent) GetClose() *piccolopb.Close                 { return e.Close }
+func (e *testSfuEvent) GetCustomEvent() *CustomEvent               { return e.CustomEvent }
 
 func testMarshalEventInto(dst []byte, ev *testSfuEvent) ([]byte, error) {
 	switch {
@@ -107,25 +107,25 @@ func testUnmarshalRequest(b []byte) (*testSfuRequest, error) {
 	}
 	switch b[0] {
 	case FrameAttach:
-		m := &signalv2pb.Attach{}
+		m := &piccolopb.Attach{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuRequest{Attach: m}, nil
 	case FramePublish:
-		m := &signalv2pb.Publish{}
+		m := &piccolopb.Publish{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuRequest{Publish: m}, nil
 	case FrameSubscribe:
-		m := &signalv2pb.Subscribe{}
+		m := &piccolopb.Subscribe{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuRequest{Subscribe: m}, nil
 	case FrameClientClose:
-		m := &signalv2pb.Close{}
+		m := &piccolopb.Close{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
@@ -147,31 +147,31 @@ func testUnmarshalEvent(b []byte) (*testSfuEvent, error) {
 	}
 	switch b[0] {
 	case FrameAttached:
-		m := &signalv2pb.Attached{}
+		m := &piccolopb.Attached{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuEvent{Attached: m}, nil
 	case FrameCallState:
-		m := &signalv2pb.CallState{}
+		m := &piccolopb.CallState{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuEvent{CallState: m}, nil
 	case FrameSessionUpdate:
-		m := &signalv2pb.SessionUpdate{}
+		m := &piccolopb.SessionUpdate{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuEvent{SessionUpdate: m}, nil
 	case FrameMigrate:
-		m := &signalv2pb.Migrate{}
+		m := &piccolopb.Migrate{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}
 		return &testSfuEvent{Migrate: m}, nil
 	case FrameServerClose:
-		m := &signalv2pb.Close{}
+		m := &piccolopb.Close{}
 		if err := m.UnmarshalVT(b[1:]); err != nil {
 			return nil, err
 		}

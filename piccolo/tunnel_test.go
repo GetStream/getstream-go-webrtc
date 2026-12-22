@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"bufio"
@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/pion/rtcp"
@@ -74,13 +74,13 @@ func tunnelTestTLS(t *testing.T) (*tls.Config, *tls.Config) {
 	require.NoError(t, err)
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	return &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS13,
-			NextProtos:   []string{ALPN, "http/1.1"},
-		}, &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS13,
-		}
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{ALPN, "http/1.1"},
+	}, &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+	}
 }
 
 type gobwasServerWSConn struct {
@@ -142,10 +142,10 @@ func startTunnelEchoPeer(t *testing.T, raw ReliableConn, sendReserved bool) (fun
 			}
 			switch {
 			case req.Attach != nil:
-				att := &testSfuEvent{Attached: &signalv2pb.Attached{
-					SessionId:    "sess-1",
-					Epoch:        1,
-					ResumeToken:  []byte("res-1"),
+				att := &testSfuEvent{Attached: &piccolopb.Attached{
+					SessionId:   "sess-1",
+					Epoch:       1,
+					ResumeToken: []byte("res-1"),
 				}}
 				out, err := testMarshalEvent(att)
 				if err != nil {
@@ -539,13 +539,13 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 				if uErr != nil || req.GetAttach() == nil {
 					return
 				}
-				att, _ := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+				att, _ := testMarshalEvent(&testSfuEvent{Attached: &piccolopb.Attached{
 					SessionId: "sess-ho", Epoch: 1, ResumeToken: []byte("res-ho"),
 				}})
 				_ = fc.WriteFrame(ctx, att)
 				if n == 1 {
 					target := <-qMigrateTarget
-					mig, _ := testMarshalEvent(&testSfuEvent{Migrate: &signalv2pb.Migrate{
+					mig, _ := testMarshalEvent(&testSfuEvent{Migrate: &piccolopb.Migrate{
 						Url: target, ResumeToken: []byte("res-ho"), DeadlineMs: 3000,
 					}})
 					_ = fc.WriteFrame(ctx, mig)
@@ -582,7 +582,7 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 		if req, uErr := testUnmarshalRequest(raw); uErr != nil || req.GetAttach() == nil {
 			return
 		}
-		att, _ := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+		att, _ := testMarshalEvent(&testSfuEvent{Attached: &piccolopb.Attached{
 			SessionId: "sess-ho", Epoch: 1, ResumeToken: []byte("res-ho-2"),
 		}})
 		_ = fc.WriteFrame(ctx, att)
@@ -594,7 +594,7 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 			}
 			req, uErr := testUnmarshalRequest(b)
 			if uErr == nil && req.GetPublish() != nil {
-				mig, _ := testMarshalEvent(&testSfuEvent{Migrate: &signalv2pb.Migrate{
+				mig, _ := testMarshalEvent(&testSfuEvent{Migrate: &piccolopb.Migrate{
 					Url: qLn.Addr().String(), ResumeToken: []byte("res-ho-2"), DeadlineMs: 3000,
 				}})
 				_ = fc.WriteFrame(ctx, mig)

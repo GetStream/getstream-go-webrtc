@@ -274,7 +274,7 @@ func NewConn(qc *quic.Conn) *Conn {
 }
 
 // EphemeralSender returns a FlowEphemeral (flow 3) datagram sender suitable for
-// passing to signalv2.NewQUICStreamConn.
+// passing to piccolo.NewQUICStreamConn.
 func (c *Conn) EphemeralSender() *FlowDatagramSender {
 	return c.ephemTx
 }

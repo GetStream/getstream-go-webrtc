@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"bufio"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 )
@@ -40,13 +40,13 @@ func FuzzCallStateStore(f *testing.F) {
 			case 0: // single-chunk snapshot
 				lastEpoch = uint32(arg%4) + 1
 				lastVer = uint32(i) + 1
-				res, _ := s.ApplyWithResult(&signalv2pb.CallState{
+				res, _ := s.ApplyWithResult(&piccolopb.CallState{
 					Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot:       true,
 					ChunkIndex:       0,
 					MoreChunks:       false,
-					ParticipantCount: &signalv2pb.ParticipantCount{Total: 1},
-					Participants:     []*signalv2pb.Participant{{ParticipantId: uint32(arg%5) + 1, UserId: "u", SessionId: "s"}},
+					ParticipantCount: &piccolopb.ParticipantCount{Total: 1},
+					Participants:     []*piccolopb.Participant{{ParticipantId: uint32(arg%5) + 1, UserId: "u", SessionId: "s"}},
 				})
 				if res == ApplyCommitted {
 					hasSnapByEpoch[lastEpoch] = true
@@ -54,19 +54,19 @@ func FuzzCallStateStore(f *testing.F) {
 			case 1: // chunk 0 start
 				lastEpoch = uint32(arg%4) + 1
 				lastVer++
-				s.ApplyWithResult(&signalv2pb.CallState{
+				s.ApplyWithResult(&piccolopb.CallState{
 					Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot: arg&1 != 0,
 					ChunkIndex: 0,
 					MoreChunks: true,
-					Participants: []*signalv2pb.Participant{{
+					Participants: []*piccolopb.Participant{{
 						ParticipantId: uint32(arg%5) + 1,
 						UserId:        "u",
-						Tracks:        &signalv2pb.TrackList{},
+						Tracks:        &piccolopb.TrackList{},
 					}},
 				})
 			case 2: // chunk 1 finish
-				res, _ := s.ApplyWithResult(&signalv2pb.CallState{
+				res, _ := s.ApplyWithResult(&piccolopb.CallState{
 					Epoch: lastEpoch, Version: lastVer,
 					IsSnapshot: arg&1 != 0,
 					ChunkIndex: 1,
@@ -76,9 +76,9 @@ func FuzzCallStateStore(f *testing.F) {
 					hasSnapByEpoch[lastEpoch] = true
 				}
 			case 3: // delta update with PinList
-				res, _ := s.ApplyWithResult(&signalv2pb.CallState{
+				res, _ := s.ApplyWithResult(&piccolopb.CallState{
 					Epoch: lastEpoch, Version: lastVer + 1,
-					Pins:                  &signalv2pb.PinList{ParticipantIds: []uint32{uint32(arg%5) + 1}},
+					Pins:                  &piccolopb.PinList{ParticipantIds: []uint32{uint32(arg%5) + 1}},
 					RemovedParticipantIds: []uint32{uint32((arg + 1) % 5)},
 				})
 				if res == ApplyCommitted && !hasSnapByEpoch[s.Epoch()] {
@@ -86,19 +86,19 @@ func FuzzCallStateStore(f *testing.F) {
 				}
 				lastVer++
 			case 4: // malformed out-of-order chunk
-				s.ApplyWithResult(&signalv2pb.CallState{
+				s.ApplyWithResult(&piccolopb.CallState{
 					Epoch: lastEpoch, Version: lastVer,
 					ChunkIndex: uint32(arg%4) + 2,
 				})
 			case 5: // clear pins
-				s.ApplyWithResult(&signalv2pb.CallState{
+				s.ApplyWithResult(&piccolopb.CallState{
 					Epoch: lastEpoch, Version: lastVer + 1,
-					Pins: &signalv2pb.PinList{},
+					Pins: &piccolopb.PinList{},
 				})
 				lastVer++
 			case 6: // attempted same-epoch snapshot rollback
 				if prevEpoch != 0 && prevVer > 1 {
-					res, _ := s.ApplyWithResult(&signalv2pb.CallState{
+					res, _ := s.ApplyWithResult(&piccolopb.CallState{
 						Epoch: prevEpoch, Version: prevVer - 1, IsSnapshot: true,
 					})
 					if res == ApplyCommitted {
@@ -150,7 +150,7 @@ func (l *fuzzListener) OnAttached(AttachedInfo) {
 	l.mu.Unlock()
 }
 
-func (l *fuzzListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {
+func (l *fuzzListener) OnSessionUpdate(*piccolopb.SessionUpdate) {
 	l.mu.Lock()
 	if l.closed {
 		l.afterClose = true
@@ -168,7 +168,7 @@ func (l *fuzzListener) OnStateChanged(CallSnapshot) {
 	l.mu.Unlock()
 }
 
-func (l *fuzzListener) OnClosed(signalv2pb.CloseCode) {
+func (l *fuzzListener) OnClosed(piccolopb.CloseCode) {
 	l.mu.Lock()
 	l.closed = true
 	l.closedCount++
@@ -217,7 +217,7 @@ func FuzzClientStateMachine(f *testing.F) {
 						return
 					}
 					raw, err := testMarshalEvent(&testSfuEvent{
-						Attached: &signalv2pb.Attached{
+						Attached: &piccolopb.Attached{
 							SessionId: "s1", ResumeToken: []byte("r1"),
 							SelfParticipantId: 1, Epoch: 1,
 						},
@@ -248,14 +248,14 @@ func FuzzClientStateMachine(f *testing.F) {
 				mu.Unlock()
 				if s != nil {
 					raw, _ := testMarshalEvent(&testSfuEvent{
-						CallState: &signalv2pb.CallState{Epoch: 1, Version: uint32(i + 2), IsSnapshot: true},
+						CallState: &piccolopb.CallState{Epoch: 1, Version: uint32(i + 2), IsSnapshot: true},
 					})
 					_ = s.WriteFrame(ctx, raw)
 				}
 			case 2: // Leave
 				_ = cli.Leave(ctx, nil)
 			case 3: // Publish small track
-				_ = cli.Publish(ctx, []*signalv2pb.Track{{TrackId: uint32(i + 1)}})
+				_ = cli.Publish(ctx, []*piccolopb.Track{{TrackId: uint32(i + 1)}})
 			}
 		}
 		_ = cli.Leave(ctx, nil)

@@ -1,4 +1,4 @@
-package signalv2
+package piccolo
 
 import (
 	"context"
