@@ -5,7 +5,7 @@
 //	lnk.pubSubMu -> mu
 //	mu is never held across store.mu, fc.WriteFrame/ReadFrame, or user callbacks.
 //
-// Reliable callbacks (OnAttached, OnDirectives, OnStateChanged/OnStateDelta, OnClosed)
+// Reliable callbacks (OnAttached, OnSessionUpdate, OnStateChanged/OnStateDelta, OnClosed)
 // are serialized by inDispatch/dispatchCond. OnConnectionStateChanged is drained outside
 // mu by flushTransitions (serialized by connFlushing) and always precedes OnClosed.
 package signalv2
@@ -92,7 +92,7 @@ type AttachedInfo struct {
 	Generation        uint32
 	URL               string
 	MediaCapable      bool
-	Directives        *signalv2pb.Directives
+	SessionUpdate     *signalv2pb.SessionUpdate
 }
 
 // Connector dials a mandatory ReliableConn (all call state and control) and an
@@ -107,14 +107,14 @@ type TokenProvider interface {
 	Token(ctx context.Context) ([]byte, error)
 }
 
-// Listener receives Signal v2 events. OnAttached, OnStateChanged, OnDirectives,
+// Listener receives Signal v2 events. OnAttached, OnStateChanged, OnSessionUpdate,
 // and OnClosed are delivered reliably in order; OnLiveState is ephemeral and may
 // drop stale ticks under loss (never out of order). Embed NopListener to
 // implement only the callbacks you need.
 type Listener interface {
 	OnAttached(info AttachedInfo)
 	OnStateChanged(snap CallSnapshot)
-	OnDirectives(dir *signalv2pb.Directives)
+	OnSessionUpdate(update *signalv2pb.SessionUpdate)
 	OnLiveState(act *signalv2pb.LiveState)
 	OnClosed(code signalv2pb.CloseCode)
 }
@@ -135,11 +135,11 @@ type ConnectionStateListener interface {
 // NopListener is an embeddable no-op Listener implementation.
 type NopListener struct{}
 
-func (NopListener) OnAttached(AttachedInfo)             {}
-func (NopListener) OnStateChanged(CallSnapshot)         {}
-func (NopListener) OnDirectives(*signalv2pb.Directives) {}
-func (NopListener) OnLiveState(*signalv2pb.LiveState)   {}
-func (NopListener) OnClosed(signalv2pb.CloseCode)       {}
+func (NopListener) OnAttached(AttachedInfo)                   {}
+func (NopListener) OnStateChanged(CallSnapshot)               {}
+func (NopListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {}
+func (NopListener) OnLiveState(*signalv2pb.LiveState)         {}
+func (NopListener) OnClosed(signalv2pb.CloseCode)             {}
 
 type stateTransition struct {
 	from, to ClientState
@@ -853,7 +853,7 @@ func (c *Client) installLink(
 	}
 	effectiveURL := c.activeURL
 	c.sessionID = att.SessionId
-	if tok := att.Directives.GetResumeToken(); len(tok) > 0 {
+	if tok := att.SessionUpdate.GetResumeToken(); len(tok) > 0 {
 		c.resume = append([]byte(nil), tok...)
 	} else {
 		c.resume = append([]byte(nil), att.ResumeToken...)
@@ -885,13 +885,13 @@ func (c *Client) installLink(
 		}
 	}
 
-	// Commit routing state and emit OnAttached/OnDirectives/staged CallState
+	// Commit routing state and emit OnAttached/OnSessionUpdate/staged CallState
 	// serialized with OnClosed and BEFORE enabling the new media sink.
 	if !c.beginDispatch(lnk) {
 		cleanupAborted()
 		return nil, "", false
 	}
-	c.store.ApplyAttachedSession(att.Epoch, att.SessionId, att.Directives.GetInboundTracks())
+	c.store.ApplyAttachedSession(att.Epoch, att.SessionId, att.SessionUpdate.GetInboundTracks())
 	if stagedOverflow {
 		c.store.MarkResyncNeeded()
 	}
@@ -905,16 +905,16 @@ func (c *Client) installLink(
 		Generation:        gen,
 		URL:               effectiveURL,
 		MediaCapable:      lnk.media != nil,
-		Directives:        att.Directives,
+		SessionUpdate:     att.SessionUpdate,
 	})
 	c.endDispatch()
 
-	if att.Directives != nil {
+	if att.SessionUpdate != nil {
 		if !c.beginDispatch(lnk) {
 			cleanupAborted()
 			return nil, "", false
 		}
-		c.listener.OnDirectives(att.Directives)
+		c.listener.OnSessionUpdate(att.SessionUpdate)
 		c.endDispatch()
 	}
 
@@ -1698,22 +1698,22 @@ func (c *Client) readLoop(lnk *clientLink) {
 					c.reconcileDesired(c.ctx, lnk, ^uint64(0), true)
 				}
 			}
-		case *signalv2pb.SfuEvent_Directives:
-			if p.Directives != nil {
+		case *signalv2pb.SfuEvent_SessionUpdate:
+			if p.SessionUpdate != nil {
 				if !c.beginDispatch(lnk) {
 					continue
 				}
-				if len(p.Directives.ResumeToken) > 0 {
+				if len(p.SessionUpdate.ResumeToken) > 0 {
 					c.mu.Lock()
 					if c.lnk == lnk && c.state != StateClosed {
-						c.resume = append([]byte(nil), p.Directives.ResumeToken...)
+						c.resume = append([]byte(nil), p.SessionUpdate.ResumeToken...)
 					}
 					c.mu.Unlock()
 				}
-				if p.Directives.InboundTracks != nil {
-					c.store.ApplyInboundTracks(0, p.Directives.InboundTracks)
+				if p.SessionUpdate.InboundTracks != nil {
+					c.store.ApplyInboundTracks(0, p.SessionUpdate.InboundTracks)
 				}
-				c.listener.OnDirectives(p.Directives)
+				c.listener.OnSessionUpdate(p.SessionUpdate)
 				c.endDispatch()
 			}
 		case *signalv2pb.SfuEvent_LiveState:

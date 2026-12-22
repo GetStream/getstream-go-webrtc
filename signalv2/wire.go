@@ -72,7 +72,7 @@ var (
 
 // ReliableConn is the mandatory, ordered, reliable transport for all call state
 // and control messages (Attach, Attached, CallState, Publish, Subscribe,
-// Directives, Migrate, Close). Backed by QUIC stream 0, varint TLS/TCP, binary
+// SessionUpdate, Migrate, Close). Backed by QUIC stream 0, varint TLS/TCP, binary
 // WebSocket, WebTransport, or an in-memory test pipe.
 // ReadFrame reuses dst[:0] when large enough for zero-alloc steady-state reads.
 type ReliableConn interface {

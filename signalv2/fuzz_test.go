@@ -162,12 +162,12 @@ func (l *fuzzListener) OnAttached(AttachedInfo) {
 	l.mu.Unlock()
 }
 
-func (l *fuzzListener) OnDirectives(*signalv2pb.Directives) {
+func (l *fuzzListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {
 	l.mu.Lock()
 	if l.closed {
 		l.afterClose = true
 	}
-	l.eventHistory = append(l.eventHistory, "directives")
+	l.eventHistory = append(l.eventHistory, "session_update")
 	l.mu.Unlock()
 }
 

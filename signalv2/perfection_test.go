@@ -115,8 +115,8 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 	require.Equal(t, uint32(5), subReq2.GetSubscriptions()[0].TrackId)
 
 	// Bind (10, 5) in InboundTracks so clearing Bob's TrackList emits an empty Subscribe.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Directives{
-		Directives: &signalv2pb.Directives{
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_SessionUpdate{
+		SessionUpdate: &signalv2pb.SessionUpdate{
 			InboundTracks: &signalv2pb.InboundTracks{
 				IsSnapshot: true,
 				Tracks: []*signalv2pb.InboundTrack{{
@@ -300,7 +300,7 @@ func TestPerfectionDuplicateSubscribeSuppressed(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded, "duplicate Subscribe must be suppressed, got %x", raw)
 }
 
-func TestPerfectionAttachedInfoDirectivesResumeTokenAndGetters(t *testing.T) {
+func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) {
 	c1, s1 := newPipePair()
 	c2, s2 := newPipePair()
 	c3, s3 := newPipePair()
@@ -336,11 +336,11 @@ func TestPerfectionAttachedInfoDirectivesResumeTokenAndGetters(t *testing.T) {
 		_ = readMockReq(t, s1)
 		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
 			Attached: &signalv2pb.Attached{
-				SessionId:    "self",
-				ResumeToken:  []byte("att-tok"),
-				Epoch:        1,
-				StateVersion: 1,
-				Directives:   &signalv2pb.Directives{ResumeToken: []byte("dir-tok")},
+				SessionId:     "self",
+				ResumeToken:   []byte("att-tok"),
+				Epoch:         1,
+				StateVersion:  1,
+				SessionUpdate: &signalv2pb.SessionUpdate{ResumeToken: []byte("dir-tok")},
 			},
 		}})
 	}()
@@ -366,7 +366,7 @@ func TestPerfectionAttachedInfoDirectivesResumeTokenAndGetters(t *testing.T) {
 	require.Equal(t, uint32(1), cli.Generation(), "failed handover must not bump committed Generation()")
 
 	// Drop s1 so client enters Reconnecting with 5s backoff; NetworkChanged must wake it immediately
-	// and send the rotated Directives.ResumeToken ("dir-tok").
+	// and send the rotated SessionUpdate.ResumeToken ("dir-tok").
 	_ = s1.Close()
 	_ = c1.Close()
 	require.Eventually(t, func() bool { return cli.State() == StateReconnecting }, time.Second, 5*time.Millisecond)
@@ -375,7 +375,7 @@ func TestPerfectionAttachedInfoDirectivesResumeTokenAndGetters(t *testing.T) {
 	require.NoError(t, cli.NetworkChanged(context.Background()))
 	att3 := readMockReq(t, s3).GetAttach()
 	require.Less(t, time.Since(start), time.Second, "NetworkChanged must wake reconnect backoff immediately")
-	require.Equal(t, []byte("dir-tok"), att3.GetResume().GetToken(), "embedded Directives.ResumeToken must rotate resume token")
+	require.Equal(t, []byte("dir-tok"), att3.GetResume().GetToken(), "embedded SessionUpdate.ResumeToken must rotate resume token")
 	sendMockEv(t, s3, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
 		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 1, StateVersion: 1},
 	}})

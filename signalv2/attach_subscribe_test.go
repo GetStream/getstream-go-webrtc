@@ -110,7 +110,7 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 			ResumeToken:  []byte("r2b"),
 			Epoch:        2,
 			StateVersion: 1,
-			Directives: &signalv2pb.Directives{
+			SessionUpdate: &signalv2pb.SessionUpdate{
 				InboundTracks: &signalv2pb.InboundTracks{
 					IsSnapshot: true,
 					Tracks: []*signalv2pb.InboundTrack{{
@@ -276,7 +276,7 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 			ResumeToken:  []byte("r2b"),
 			Epoch:        2,
 			StateVersion: 1,
-			Directives: &signalv2pb.Directives{
+			SessionUpdate: &signalv2pb.SessionUpdate{
 				InboundTracks: &signalv2pb.InboundTracks{
 					IsSnapshot: true,
 					Tracks: []*signalv2pb.InboundTrack{{
@@ -373,7 +373,7 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 			ResumeToken:  []byte("r2b"),
 			Epoch:        2,
 			StateVersion: 1,
-			Directives: &signalv2pb.Directives{
+			SessionUpdate: &signalv2pb.SessionUpdate{
 				InboundTracks: &signalv2pb.InboundTracks{
 					IsSnapshot: true,
 					Tracks: []*signalv2pb.InboundTrack{{

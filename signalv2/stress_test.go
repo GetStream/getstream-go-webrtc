@@ -20,7 +20,7 @@ import (
 
 type stressListener struct {
 	NopListener
-	leaveAt    int // 0=none, 1=OnAttached, 2=OnDirectives, 3=OnStateChanged, 4=OnLiveState
+	leaveAt    int // 0=none, 1=OnAttached, 2=OnSessionUpdate, 3=OnStateChanged, 4=OnLiveState
 	cli        atomic.Pointer[Client]
 	leaveOnce  sync.Once
 	mu         sync.Mutex
@@ -59,7 +59,7 @@ func (l *stressListener) OnAttached(AttachedInfo) {
 	l.maybeLeave(1)
 }
 
-func (l *stressListener) OnDirectives(*signalv2pb.Directives) {
+func (l *stressListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {
 	l.noteReliable(false)
 	l.maybeLeave(2)
 }
@@ -184,7 +184,7 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 				}}},
 				{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
 					SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
-					Directives: &signalv2pb.Directives{},
+					SessionUpdate: &signalv2pb.SessionUpdate{},
 				}}},
 			} {
 				raw, mErr := MarshalFrame(ev)

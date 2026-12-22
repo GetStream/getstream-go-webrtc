@@ -34,13 +34,13 @@ func (t staticToken) Token(context.Context) ([]byte, error) { return []byte(t), 
 
 type recListener struct {
 	NopListener
-	mu         sync.Mutex
-	attached   []AttachedInfo
-	states     []CallSnapshot
-	directives []*signalv2pb.Directives
-	activities []*signalv2pb.LiveState
-	closedCode signalv2pb.CloseCode
-	closed     bool
+	mu             sync.Mutex
+	attached       []AttachedInfo
+	states         []CallSnapshot
+	sessionUpdates []*signalv2pb.SessionUpdate
+	activities     []*signalv2pb.LiveState
+	closedCode     signalv2pb.CloseCode
+	closed         bool
 }
 
 func (l *recListener) OnAttached(info AttachedInfo) {
@@ -55,9 +55,9 @@ func (l *recListener) OnStateChanged(s CallSnapshot) {
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnDirectives(d *signalv2pb.Directives) {
+func (l *recListener) OnSessionUpdate(u *signalv2pb.SessionUpdate) {
 	l.mu.Lock()
-	l.directives = append(l.directives, d)
+	l.sessionUpdates = append(l.sessionUpdates, u)
 	l.mu.Unlock()
 }
 
@@ -1006,7 +1006,7 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 		t.Fatalf("expected empty inbound tracks after unbind, got %+v", s.InboundTracks())
 	}
 
-	// Attached(epoch: 2, directives) followed by CallState(epoch: 2) preserves bindings.
+	// Attached(epoch: 2, session_update) followed by CallState(epoch: 2) preserves bindings.
 	s.ApplyInboundTracks(2, &signalv2pb.InboundTracks{
 		IsSnapshot: true,
 		Tracks:     []*signalv2pb.InboundTrack{{ReceiverId: 5, ParticipantId: 9, TrackId: 1, Ssrc: 9001}},
@@ -1070,9 +1070,9 @@ func (l *orderedLeaveOnAttachedListener) OnAttached(AttachedInfo) {
 	close(l.done)
 }
 
-func (l *orderedLeaveOnAttachedListener) OnDirectives(*signalv2pb.Directives) {
+func (l *orderedLeaveOnAttachedListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {
 	l.mu.Lock()
-	l.events = append(l.events, "directives")
+	l.events = append(l.events, "session_update")
 	l.mu.Unlock()
 }
 
@@ -1089,7 +1089,7 @@ func (l *orderedLeaveOnAttachedListener) OnClosed(signalv2pb.CloseCode) {
 }
 
 func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
-	// Leave from OnAttached must not deadlock and must abort OnDirectives and staged snapshots.
+	// Leave from OnAttached must not deadlock and must abort OnSessionUpdate and staged snapshots.
 	conn, srv := newPipePair()
 	lis := &orderedLeaveOnAttachedListener{done: make(chan struct{})}
 	cli := NewClient(ClientConfig{
@@ -1117,7 +1117,7 @@ func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
 			}}},
 			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
 				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
-				Directives: &signalv2pb.Directives{},
+				SessionUpdate: &signalv2pb.SessionUpdate{},
 			}}},
 		} {
 			b, err := MarshalFrameInto(nil, ev)
