@@ -651,6 +651,9 @@ func DialTCP(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn,
 		return nil, err
 	}
 	tc := conn.(*tls.Conn)
+	if tcp, ok := tc.NetConn().(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
+	}
 	if tc.ConnectionState().NegotiatedProtocol != ALPN {
 		_ = tc.Close()
 		return nil, fmt.Errorf("signalv2: server negotiated %q, want %q", tc.ConnectionState().NegotiatedProtocol, ALPN)
@@ -720,6 +723,9 @@ func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		_ = tcp.SetNoDelay(true)
 	}
 	if scheme == "wss" {
 		tc := CloneTLS(tlsCfg, "http/1.1")

@@ -203,9 +203,11 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 }
 
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
-// FlowEphemeral (3) over one shared *quic.Conn without touching signaling stream 0.
+// FlowEphemeral (3) over one shared *quic.Conn without touching signaling stream 0,
+// or over a single reliable TCP/WSS tunnel via NewTunnelConn.
 type Conn struct {
 	qc          *quic.Conn
+	tunnelSend  func(frame []byte) bool
 	ctx         context.Context
 	cancel      context.CancelFunc
 	slots       [outQueueCap][1 + MaxRTPDatagram]byte
@@ -225,6 +227,24 @@ type Conn struct {
 	ephemBuf    []byte
 	ephemHas    bool
 	ephemTx     *FlowDatagramSender
+}
+
+// NewTunnelConn creates a Conn operating over a reliable byte/message tunnel
+// instead of a *quic.Conn. send receives a flow-prefixed frame that is reused
+// after send returns, so send must copy it before returning and must not block.
+// Inbound frames are fed synchronously via HandleDatagram (no background loops).
+func NewTunnelConn(ctx context.Context, send func(frame []byte) bool) *Conn {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tCtx, cancel := context.WithCancel(ctx)
+	return &Conn{
+		tunnelSend: send,
+		ctx:        tCtx,
+		cancel:     cancel,
+		doneCh:     make(chan struct{}),
+		stats:      newStatsGate(time.Now()),
+	}
 }
 
 // NewConn starts inbound and outbound datagram loops on qc. Close stops the
@@ -259,15 +279,25 @@ func (c *Conn) EphemeralSender() *FlowDatagramSender {
 	return c.ephemTx
 }
 
-// Stats returns the underlying QUIC connection stats.
+// Stats returns the underlying QUIC connection stats, or a zero value in tunnel mode.
 func (c *Conn) Stats() quic.ConnectionStats {
+	if c == nil || c.qc == nil {
+		return quic.ConnectionStats{}
+	}
 	return c.qc.ConnectionStats()
 }
 
 // MaxDatagramSize returns the maximum QUIC datagram payload size currently
-// permitted by the underlying connection, or 0 when datagrams are unavailable.
+// permitted by the underlying connection (MaxRTPDatagram in tunnel mode),
+// or 0 when datagrams are unavailable.
 func (c *Conn) MaxDatagramSize() int {
-	if c == nil || c.qc == nil || !c.qc.ConnectionState().SupportsDatagrams.Remote {
+	if c == nil {
+		return 0
+	}
+	if c.tunnelSend != nil {
+		return MaxRTPDatagram
+	}
+	if c.qc == nil || !c.qc.ConnectionState().SupportsDatagrams.Remote {
 		return 0
 	}
 	if v := c.maxDatagram.Load(); v > 0 {
@@ -313,13 +343,19 @@ func (c *Conn) SendRTCP(pkt []byte) bool {
 	return c.enqueue(FlowRTCP, pkt)
 }
 
+// ErrQueueFull is returned by SendStats in tunnel mode when the outbound media queue is full.
+var ErrQueueFull = errors.New("quicmedia: send queue full")
+
 // SendStats encodes r as a QST1 frame and sends it directly on FlowStats (flow 2)
 // so periodic and FINAL reports stay strictly ordered and are never dropped by
-// an RTP burst in the outbound media queue.
+// an RTP burst in the outbound media queue. In tunnel mode it routes through the
+// bounded non-blocking tunnel callback.
 func (c *Conn) SendStats(r StatsReport) error {
 	select {
 	case <-c.doneCh:
 		return context.Canceled
+	case <-c.ctx.Done():
+		return c.ctx.Err()
 	default:
 	}
 	var buf [1 + MaxStatsFrame]byte
@@ -327,6 +363,22 @@ func (c *Conn) SendStats(r StatsReport) error {
 	frame, err := AppendStatsReport(buf[:1], r)
 	if err != nil {
 		return err
+	}
+	if c.tunnelSend != nil {
+		if !c.tunnelSend(frame) {
+			select {
+			case <-c.doneCh:
+				return context.Canceled
+			case <-c.ctx.Done():
+				return c.ctx.Err()
+			default:
+				return ErrQueueFull
+			}
+		}
+		return nil
+	}
+	if c.qc == nil {
+		return context.Canceled
 	}
 	err = c.qc.SendDatagram(frame)
 	c.recordDatagramErr(err)
@@ -343,6 +395,17 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 	case <-c.ctx.Done():
 		return false
 	default:
+	}
+	if c.tunnelSend != nil {
+		bp := dgramPool.Get().(*[]byte)
+		d := AppendFlowDatagram((*bp)[:0], flow, pkt)
+		ok := c.tunnelSend(d)
+		*bp = d[:0]
+		dgramPool.Put(bp)
+		return ok
+	}
+	if c.qc == nil {
+		return false
 	}
 	select {
 	case idx := <-c.free:
@@ -396,6 +459,38 @@ func (c *Conn) writeLoop() {
 	}
 }
 
+// HandleDatagram parses one flow-prefixed media/stats/ephemeral frame and
+// dispatches it through the same validation, generation fencing, and stats gate
+// as the QUIC datagram reader loop. Safe to call from a tunnel ReadFrame loop.
+func (c *Conn) HandleDatagram(frame []byte) {
+	var statsScratch [MaxStatsTracks]TrackRxStats
+	c.handleDatagram(frame, statsScratch[:0])
+}
+
+func (c *Conn) handleDatagram(d []byte, statsScratch []TrackRxStats) {
+	select {
+	case <-c.doneCh:
+		return
+	case <-c.ctx.Done():
+		return
+	default:
+	}
+	flow, pkt, err := ParseFlowDatagram(d)
+	if err != nil {
+		return
+	}
+	switch flow {
+	case FlowRTP:
+		c.handleRTP(pkt)
+	case FlowRTCP:
+		c.handleRTCP(pkt)
+	case FlowStats:
+		c.handleStats(pkt, statsScratch[:0])
+	case FlowEphemeral:
+		c.handleEphemeral(pkt)
+	}
+}
+
 func (c *Conn) readLoop() {
 	defer c.wg.Done()
 	var statsScratch [MaxStatsTracks]TrackRxStats
@@ -404,20 +499,7 @@ func (c *Conn) readLoop() {
 		if err != nil {
 			return
 		}
-		flow, pkt, err := ParseFlowDatagram(d)
-		if err != nil {
-			continue
-		}
-		switch flow {
-		case FlowRTP:
-			c.handleRTP(pkt)
-		case FlowRTCP:
-			c.handleRTCP(pkt)
-		case FlowStats:
-			c.handleStats(pkt, statsScratch[:0])
-		case FlowEphemeral:
-			c.handleEphemeral(pkt)
-		}
+		c.handleDatagram(d, statsScratch[:0])
 	}
 }
 
@@ -453,7 +535,7 @@ func (c *Conn) handleRTCP(pkt []byte) {
 
 func (c *Conn) handleEphemeral(pkt []byte) {
 	c.mu.Lock()
-	_, ok := c.sink.(EphemeralSink)
+	es, ok := c.sink.(EphemeralSink)
 	if !ok {
 		c.mu.Unlock()
 		return
@@ -463,6 +545,11 @@ func (c *Conn) handleEphemeral(pkt []byte) {
 		c.mu.Unlock()
 		return
 	default:
+	}
+	if c.ephemNotify == nil {
+		c.mu.Unlock()
+		es.OnEphemeral(pkt)
+		return
 	}
 	c.ephemBuf = append(c.ephemBuf[:0], pkt...)
 	c.ephemHas = true
@@ -525,7 +612,10 @@ func (c *Conn) handleStats(pkt []byte, scratch []TrackRxStats) {
 	}
 	c.mu.Unlock()
 
-	rtt := c.Stats().SmoothedRTT
+	var rtt time.Duration
+	if c.qc != nil {
+		rtt = c.Stats().SmoothedRTT
+	}
 	if len(report.Tracks) > 0 {
 		tracks := make([]TrackRxStats, len(report.Tracks))
 		copy(tracks, report.Tracks)

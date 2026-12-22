@@ -152,7 +152,8 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		if wErr != nil {
 			return nil, nil, wErr
 		}
-		return cc.ReliableConn(), nil, nil
+		fc, mc := WrapMediaTunnel(context.Background(), cc.ReliableConn())
+		return fc, mc, nil
 	}
 
 	if wsOnly {
@@ -173,7 +174,8 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 	cc, err = DialTCP(tCtx, hostPort, tlsCfg)
 	tCancel()
 	if err == nil {
-		return cc.ReliableConn(), nil, nil
+		fc, mc := WrapMediaTunnel(context.Background(), cc.ReliableConn())
+		return fc, mc, nil
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
