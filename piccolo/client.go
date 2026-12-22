@@ -804,7 +804,7 @@ func (c *Client) SendEvent(ctx context.Context, name string, data []byte) error 
 	}
 	if len(data) <= MaxCustomEventSingleData {
 		err := lnk.fc.WriteFrame(ctx, raw)
-		if err != nil && !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, ErrInvalid) {
 			c.retireAndReconnect(lnk)
 		}
 		return err
@@ -836,7 +836,7 @@ func (c *Client) SendEvent(ctx context.Context, name string, data []byte) error 
 	// cancellation (bounded by UniStreamReadTimeout overall) and any failure
 	// retires the link instead of leaking a reassembly slot on the peer.
 	if err := lnk.fc.WriteFrame(ctx, frags[0]); err != nil {
-		if !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
+		if !errors.Is(err, ErrInvalid) {
 			c.retireAndReconnect(lnk)
 		}
 		return err
@@ -1851,7 +1851,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 			if len(b[1:]) > 1+MaxCustomEventName+MaxCustomEventSingleData {
 				continue
 			}
-			c.dispatchCustomEvent(lnk, b[1:])
+			c.dispatchCustomEvent(lnk, b[1:], MaxCustomEventSingleData)
 		case FrameFragment:
 			if lnk.qc != nil {
 				// 0x30 is a TCP/WSS-only envelope; QUIC carries large events on uni-streams.
@@ -1861,7 +1861,7 @@ func (c *Client) readLoop(lnk *clientLink) {
 			if fErr != nil || len(full) == 0 || full[0] != FrameServerEvent {
 				continue
 			}
-			c.dispatchCustomEvent(lnk, full[1:])
+			c.dispatchCustomEvent(lnk, full[1:], MaxCustomEventData)
 		case FrameMigrate:
 			mig := &piccolopb.Migrate{}
 			if mig.UnmarshalVT(b[1:]) == nil {
@@ -1890,12 +1890,12 @@ func (c *Client) readLoop(lnk *clientLink) {
 	}
 }
 
-func (c *Client) dispatchCustomEvent(lnk *clientLink, payload []byte) {
+func (c *Client) dispatchCustomEvent(lnk *clientLink, payload []byte, maxData int) {
 	if c.customLis == nil {
 		return
 	}
 	ce, err := DecodeCustomEvent(payload, true)
-	if err != nil {
+	if err != nil || len(ce.Data) > maxData {
 		return
 	}
 	if !c.beginDispatch(lnk) {
@@ -1931,12 +1931,14 @@ func (c *Client) acceptUniStreams(lnk *clientLink) {
 		innerWG.Add(1)
 		go func(rs *quic.ReceiveStream) {
 			defer innerWG.Done()
-			defer func() { <-sem }()
 			raw, rErr := ReadUniFrame(c.ctx, rs, MaxUniStreamMessageBytes)
+			// Release stream slot before invoking user callback so QUIC stream credit
+			// restored at EOF cannot starve subsequent valid uni-streams.
+			<-sem
 			if rErr != nil || len(raw) == 0 || raw[0] != FrameServerEvent {
 				return
 			}
-			c.dispatchCustomEvent(lnk, raw[1:])
+			c.dispatchCustomEvent(lnk, raw[1:], MaxCustomEventData)
 		}(st)
 	}
 }

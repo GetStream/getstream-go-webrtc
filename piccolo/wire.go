@@ -572,15 +572,15 @@ func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 	if len(frame) == 0 || len(frame) > MaxUniStreamMessageBytes {
 		return fmt.Errorf("%w: uni-stream frame size %d out of range", ErrInvalid, len(frame))
 	}
-	openCtx, cancel := context.WithTimeout(ctx, UniStreamReadTimeout)
+	dl := time.Now().Add(UniStreamReadTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	openCtx, cancel := context.WithDeadline(ctx, dl)
 	defer cancel()
 	st, err := qc.OpenUniStreamSync(openCtx)
 	if err != nil {
 		return err
-	}
-	dl := time.Now().Add(UniStreamReadTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
 	}
 	_ = st.SetWriteDeadline(dl)
 	if _, err := st.Write(frame); err != nil {

@@ -228,6 +228,8 @@ func (t *tunnelConn) writerLoop() {
 		select {
 		case <-t.stopCh:
 			return
+		case <-t.ctx.Done():
+			return
 		default:
 		}
 		// Strict signaling priority: always drain sigCh before considering mediaCh.
@@ -241,6 +243,8 @@ func (t *tunnelConn) writerLoop() {
 		}
 		select {
 		case <-t.stopCh:
+			return
+		case <-t.ctx.Done():
 			return
 		case req := <-t.sigCh:
 			if err := t.writeSig(req); err != nil {

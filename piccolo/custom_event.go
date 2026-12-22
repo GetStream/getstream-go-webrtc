@@ -292,7 +292,7 @@ func (a *WireFragmentAssembler) Push(body []byte) ([]byte, error) {
 		delete(a.inflight, msgID)
 		return nil, ErrWireFragment
 	}
-	if idx != entry.nextIndex || int(idx) >= MaxWireFragments {
+	if idx != entry.nextIndex || int(idx) >= MaxWireFragments || (more && int(idx) == MaxWireFragments-1) {
 		return drop()
 	}
 	if len(entry.data)+len(slice) > a.maxTotalBytes || a.inflightBytes+len(slice) > MaxInflightFragmentBytes {

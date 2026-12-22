@@ -759,6 +759,7 @@ func (s *CallStateStore) apply(cs *piccolopb.CallState, wantDelta bool) (ApplyRe
 	} else {
 		if epochChanged {
 			// Delta from a new epoch without a fresh snapshot: wait for snapshot.
+			s.needsResync = true
 			return ApplyResyncNeeded, true, CallStateDelta{}
 		}
 		if !s.hasSnapshot || s.needsResync {
