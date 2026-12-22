@@ -486,9 +486,7 @@ failed:
 func (c *Client) retireLink(retired *clientLink, code signalv2pb.CloseCode) {
 	closeCtx, cCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cCancel()
-	_ = c.sendReq(closeCtx, retired, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
-		Close: &signalv2pb.Close{Code: code},
-	}})
+	_ = c.sendTyped(closeCtx, retired, FrameClientClose, &signalv2pb.Close{Code: code})
 	// Source readLoop remains the sole reader; wait briefly for it to drain and exit.
 	timer := time.NewTimer(200 * time.Millisecond)
 	select {
@@ -571,9 +569,8 @@ func (c *Client) dialAndAttach(
 			Subscribe:       attSub,
 		}
 	}
-	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Attach{Attach: att}}
 	if att.Subscribe != nil {
-		if req.SizeVT() > MaxMessageBytes {
+		if TypedFrameSize(att) > MaxMessageBytes {
 			// Omit Attach.subscribe if it pushes Attach over MaxMessageBytes;
 			// post-snapshot reconcileDesired will send Subscribe separately.
 			att.Subscribe = nil
@@ -582,7 +579,7 @@ func (c *Client) dialAndAttach(
 			lnk.attachSentSubs = true
 		}
 	}
-	attached, staged, stagedOverflow, err := c.sendAttachAndWait(ctx, lnk, req)
+	attached, staged, stagedOverflow, err := c.sendAttachAndWait(ctx, lnk, att)
 	if err != nil {
 		lnk.closeNonBlocking()
 		return nil, nil, nil, false, 0, err
@@ -590,9 +587,9 @@ func (c *Client) dialAndAttach(
 	return lnk, attached, staged, stagedOverflow, tracksRev, nil
 }
 
-func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) (*signalv2pb.Attached, []*signalv2pb.CallState, bool, error) {
+func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *signalv2pb.Attach) (*signalv2pb.Attached, []*signalv2pb.CallState, bool, error) {
 	var stackBuf [512]byte
-	raw, err := MarshalFrameInto(stackBuf[:0], req)
+	raw, err := MarshalTypedFrameInto(stackBuf[:0], FrameAttach, att)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -609,27 +606,38 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, req *si
 			return nil, nil, false, err
 		}
 		rxBuf = b
-		ev, err := UnmarshalEvent(b)
-		if err != nil {
-			return nil, nil, false, err
+		if len(b) == 0 {
+			return nil, nil, false, ErrInvalid
 		}
-		switch p := ev.Payload.(type) {
-		case *signalv2pb.SfuEvent_Attached:
-			return p.Attached, staged, stagedOverflow, nil
-		case *signalv2pb.SfuEvent_Close:
-			return nil, nil, false, closeErr{code: p.Close.GetCode()}
-		case *signalv2pb.SfuEvent_CallState:
-			if p.CallState == nil || stagedOverflow {
+		switch b[0] {
+		case FrameAttached:
+			attached := &signalv2pb.Attached{}
+			if err := attached.UnmarshalVT(b[1:]); err != nil {
+				return nil, nil, false, err
+			}
+			return attached, staged, stagedOverflow, nil
+		case FrameServerClose:
+			cl := &signalv2pb.Close{}
+			if err := cl.UnmarshalVT(b[1:]); err != nil {
+				return nil, nil, false, err
+			}
+			return nil, nil, false, closeErr{code: cl.GetCode()}
+		case FrameCallState:
+			cs := &signalv2pb.CallState{}
+			if err := cs.UnmarshalVT(b[1:]); err != nil {
+				return nil, nil, false, err
+			}
+			if stagedOverflow {
 				continue
 			}
-			sz := p.CallState.SizeVT()
+			sz := cs.SizeVT()
 			if len(staged) >= maxPendingChunks || stagedBytes+sz > maxPendingBytes {
 				staged = nil
 				stagedBytes = 0
 				stagedOverflow = true
 				continue
 			}
-			staged = append(staged, cloneCallState(p.CallState))
+			staged = append(staged, cloneCallState(cs))
 			stagedBytes += sz
 		}
 	}

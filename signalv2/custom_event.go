@@ -1,50 +1,82 @@
 package signalv2
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+)
 
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+// Universal 1-byte wire frame type registry shared across QUIC datagrams,
+// QUIC Stream 0, TLS/TCP, WSS, and QUIC unidirectional streams.
+//   - 0x00..0x03: media & ephemeral datagrams (identical to 1-byte QUIC flow IDs)
+//   - 0x10..0x14: client -> SFU reliable control & CustomEvent
+//   - 0x20..0x25: SFU -> client reliable control & CustomEvent
+//   - 0x30:       TCP/WSS Stream-0 wire fragment envelope (never nested)
+const (
+	FrameRTP           byte = 0x00
+	FrameRTCP          byte = 0x01
+	FrameStats         byte = 0x02
+	FrameEphemeral     byte = 0x03
+	FrameAttach        byte = 0x10
+	FramePublish       byte = 0x11
+	FrameSubscribe     byte = 0x12
+	FrameClientClose   byte = 0x13
+	FrameClientEvent   byte = 0x14
+	FrameAttached      byte = 0x20
+	FrameCallState     byte = 0x21
+	FrameSessionUpdate byte = 0x22
+	FrameMigrate       byte = 0x23
+	FrameServerClose   byte = 0x24
+	FrameServerEvent   byte = 0x25
+	FrameFragment      byte = 0x30
 )
 
 const (
-	// MaxCustomEventName bounds CustomEvent.name in bytes (non-empty UTF-8, no NUL).
+	// FragmentHeaderBytes is the fixed header size after FrameFragment (0x30):
+	// [u32 BE msg_id][u8 chunk_idx][u8 flags].
+	FragmentHeaderBytes = 6
+	// FragmentFlagMore marks non-final chunks in a FrameFragment sequence.
+	FragmentFlagMore byte = 0x01
+
+	// MaxCustomEventName bounds CustomEvent.Name in bytes (non-empty UTF-8, no NUL).
 	MaxCustomEventName = 64
-	// MaxCustomEventSingleData bounds a single-frame reliable CustomEvent payload on Stream 0 (16 KiB).
-	MaxCustomEventSingleData = 16 * 1024
-	// MaxTunnelCustomEventChunkData bounds one chunk payload when chunking over TCP/WSS (4 KiB).
-	MaxTunnelCustomEventChunkData = 4 * 1024
+	// MaxCustomEventSingleData bounds a single-frame reliable CustomEvent payload on Stream 0 (4 KiB).
+	MaxCustomEventSingleData = 4 * 1024
+	// MaxTunnelFragmentPayload bounds one FrameFragment slice payload on TCP/WSS (4 KiB).
+	MaxTunnelFragmentPayload = 4 * 1024
 	// MaxCustomEventData bounds one complete reliable CustomEvent payload (256 KiB).
 	MaxCustomEventData = 256 * 1024
 	// MaxUnreliableCustomEventData bounds one unreliable (FlowEphemeral) CustomEvent payload.
 	MaxUnreliableCustomEventData = 1100
-	// MaxCustomEventChunks bounds the number of chunks allowed for a single msg_id on TCP/WSS.
-	MaxCustomEventChunks = 64
-	// MaxInflightCustomEvents bounds concurrent active reassemblies per link.
-	MaxInflightCustomEvents = 4
-	// MaxInflightCustomEventBytes bounds total buffered bytes across active reassemblies per link.
-	MaxInflightCustomEventBytes = 512 * 1024
-	// MaxUniStreamMessageBytes bounds one serialized SfuRequest/SfuEvent sent on a QUIC uni-stream.
-	MaxUniStreamMessageBytes = MaxCustomEventData + 256
+	// MaxWireFragments bounds the number of chunks allowed for a single msg_id on TCP/WSS.
+	MaxWireFragments = 65
+	// MaxInflightFragments bounds concurrent active wire fragment reassemblies per link.
+	MaxInflightFragments = 4
+	// MaxInflightFragmentBytes bounds total buffered bytes across active fragment reassemblies per link.
+	MaxInflightFragmentBytes = 512 * 1024
+	// MaxCustomEventWireBytes bounds [type][u8 name_len][name][data] for a max-size reliable event.
+	MaxCustomEventWireBytes = 1 + 1 + MaxCustomEventName + MaxCustomEventData
+	// MaxUniStreamMessageBytes bounds one raw [type][payload] carried on a QUIC uni-stream.
+	MaxUniStreamMessageBytes = MaxCustomEventData + 128
 	// MaxIncomingUniStreams bounds concurrent inbound QUIC unidirectional streams per connection.
 	MaxIncomingUniStreams = 16
-	// UniStreamReadTimeout bounds reading or writing one QUIC unidirectional CustomEvent stream.
+	// UniStreamReadTimeout bounds reading or writing one QUIC unidirectional stream.
 	UniStreamReadTimeout = 10 * time.Second
-	// InternalEventPrefix reserves "sys.*" event names for SFU <-> SDK internal use.
-	InternalEventPrefix = "sys."
 )
 
-// ErrCustomEventAssembly indicates an invalid, overflowing, or out-of-order chunk.
-var ErrCustomEventAssembly = errors.New("signalv2: invalid custom event chunk")
-
-// IsInternalEventName reports whether name uses the reserved "sys." internal namespace.
-func IsInternalEventName(name string) bool {
-	return strings.HasPrefix(name, InternalEventPrefix)
+// CustomEvent is a lightweight opaque app event carried directly on the wire as
+// [u8 name_len][utf8 name][data] without any protobuf envelope.
+type CustomEvent struct {
+	Name string
+	Data []byte
 }
+
+// ErrWireFragment indicates an invalid, overflowing, or out-of-order FrameFragment.
+var ErrWireFragment = errors.New("signalv2: invalid wire fragment")
 
 func validateEventName(name string) error {
 	if len(name) == 0 || len(name) > MaxCustomEventName || !utf8.ValidString(name) || strings.IndexByte(name, 0) >= 0 {
@@ -53,8 +85,7 @@ func validateEventName(name string) error {
 	return nil
 }
 
-// ValidateCustomEvent validates full (reassembled) CustomEvent name and data bounds.
-// Allows reserved "sys.*" names (use ValidateClientCustomEvent for client-originated events).
+// ValidateCustomEvent validates CustomEvent name and data bounds for reliable or unreliable delivery.
 func ValidateCustomEvent(name string, data []byte, reliable bool) error {
 	if err := validateEventName(name); err != nil {
 		return err
@@ -69,99 +100,131 @@ func ValidateCustomEvent(name string, data []byte, reliable bool) error {
 	return nil
 }
 
-// ValidateClientCustomEvent validates a client-originated CustomEvent, rejecting reserved "sys.*" names.
-func ValidateClientCustomEvent(name string, data []byte, reliable bool) error {
+// EncodeCustomEventPayloadInto writes [u8 name_len][utf8 name][data] into dst[:0].
+func EncodeCustomEventPayloadInto(dst []byte, name string, data []byte, reliable bool) ([]byte, error) {
 	if err := ValidateCustomEvent(name, data, reliable); err != nil {
-		return err
+		return nil, err
 	}
-	if IsInternalEventName(name) {
-		return fmt.Errorf("%w: event name prefix %q is reserved", ErrInvalid, InternalEventPrefix)
-	}
-	return nil
+	total := 1 + len(name) + len(data)
+	buf := reuseOrGrow(dst, total)
+	buf[0] = byte(len(name))
+	copy(buf[1:], name)
+	copy(buf[1+len(name):], data)
+	return buf[:total], nil
 }
 
-// IsSingleFrameCustomEvent reports whether ev carries no chunking metadata.
-func IsSingleFrameCustomEvent(ev *signalv2pb.CustomEvent) bool {
-	return ev != nil && ev.MsgId == 0 && ev.ChunkIndex == 0 && !ev.MoreChunks
-}
-
-// SplitCustomEvent encodes (name, data) into one wire frame (msg_id=0, zero overhead)
-// when len(data) <= MaxCustomEventSingleData, or contiguous <= chunkSize chunks with a
-// non-zero msg_id obtained from nextMsgID. When chunkSize <= 0 or > MaxTunnelCustomEventChunkData,
-// MaxTunnelCustomEventChunkData (4 KiB) is used.
-func SplitCustomEvent(name string, data []byte, chunkSize int, nextMsgID func() uint32) ([]*signalv2pb.CustomEvent, error) {
+// EncodeCustomEventInto writes [frameType][u8 name_len][utf8 name][data] into dst[:0].
+func EncodeCustomEventInto(dst []byte, frameType byte, name string, data []byte) ([]byte, error) {
+	if frameType != FrameClientEvent && frameType != FrameServerEvent {
+		return nil, fmt.Errorf("%w: invalid custom event frame type 0x%02x", ErrInvalid, frameType)
+	}
 	if err := ValidateCustomEvent(name, data, true); err != nil {
 		return nil, err
 	}
-	if len(data) <= MaxCustomEventSingleData {
-		return []*signalv2pb.CustomEvent{{Name: name, Data: data}}, nil
+	total := 2 + len(name) + len(data)
+	buf := reuseOrGrow(dst, total)
+	buf[0] = frameType
+	buf[1] = byte(len(name))
+	copy(buf[2:], name)
+	copy(buf[2+len(name):], data)
+	return buf[:total], nil
+}
+
+// DecodeCustomEvent decodes [u8 name_len][utf8 name][data] (without the leading frame type byte).
+// Returned Data aliases payload when non-empty.
+func DecodeCustomEvent(payload []byte, reliable bool) (CustomEvent, error) {
+	if len(payload) < 2 {
+		return CustomEvent{}, fmt.Errorf("%w: truncated custom event", ErrInvalid)
 	}
-	if chunkSize <= 0 || chunkSize > MaxTunnelCustomEventChunkData {
-		chunkSize = MaxTunnelCustomEventChunkData
+	nameLen := int(payload[0])
+	if nameLen == 0 || nameLen > MaxCustomEventName || 1+nameLen > len(payload) {
+		return CustomEvent{}, fmt.Errorf("%w: invalid custom event name length %d", ErrInvalid, nameLen)
+	}
+	name := string(payload[1 : 1+nameLen])
+	data := payload[1+nameLen:]
+	if err := ValidateCustomEvent(name, data, reliable); err != nil {
+		return CustomEvent{}, err
+	}
+	return CustomEvent{Name: name, Data: data}, nil
+}
+
+// SplitWireFragments splits raw ([inner_type][inner_payload]) into contiguous
+// FrameFragment (0x30) frames of at most chunkSize payload bytes each.
+func SplitWireFragments(raw []byte, chunkSize int, nextMsgID func() uint32) ([][]byte, error) {
+	if len(raw) == 0 || len(raw) > MaxUniStreamMessageBytes {
+		return nil, fmt.Errorf("%w: fragmented frame size %d out of range", ErrInvalid, len(raw))
+	}
+	if raw[0] == FrameFragment {
+		return nil, fmt.Errorf("%w: nested fragment forbidden", ErrInvalid)
+	}
+	if chunkSize <= 0 || chunkSize > MaxTunnelFragmentPayload {
+		chunkSize = MaxTunnelFragmentPayload
 	}
 	if nextMsgID == nil {
-		return nil, fmt.Errorf("%w: missing message id generator for chunked event", ErrInvalid)
+		return nil, fmt.Errorf("%w: missing message id generator", ErrInvalid)
 	}
 	id := nextMsgID()
 	if id == 0 {
 		id = nextMsgID()
 	}
 	if id == 0 {
-		return nil, fmt.Errorf("%w: invalid zero custom event msg_id", ErrInvalid)
+		return nil, fmt.Errorf("%w: invalid zero fragment msg_id", ErrInvalid)
 	}
-	numChunks := (len(data) + chunkSize - 1) / chunkSize
-	if numChunks > MaxCustomEventChunks {
-		return nil, fmt.Errorf("%w: custom event chunk count %d exceeds %d", ErrInvalid, numChunks, MaxCustomEventChunks)
+	numChunks := (len(raw) + chunkSize - 1) / chunkSize
+	if numChunks > MaxWireFragments {
+		return nil, fmt.Errorf("%w: fragment count %d exceeds %d", ErrInvalid, numChunks, MaxWireFragments)
 	}
-	out := make([]*signalv2pb.CustomEvent, numChunks)
+	if numChunks == 1 {
+		return nil, fmt.Errorf("%w: single-chunk payload should not be fragmented", ErrInvalid)
+	}
+	out := make([][]byte, numChunks)
 	for i := range numChunks {
 		start := i * chunkSize
-		end := min(start+chunkSize, len(data))
-		ev := &signalv2pb.CustomEvent{
-			Data:       data[start:end],
-			MsgId:      id,
-			ChunkIndex: uint32(i),
-			MoreChunks: i < numChunks-1,
+		end := min(start+chunkSize, len(raw))
+		slice := raw[start:end]
+		frame := make([]byte, 1+FragmentHeaderBytes+len(slice))
+		frame[0] = FrameFragment
+		binary.BigEndian.PutUint32(frame[1:5], id)
+		frame[5] = byte(i)
+		if i < numChunks-1 {
+			frame[6] = FragmentFlagMore
 		}
-		if i == 0 {
-			ev.Name = name
-		}
-		out[i] = ev
+		copy(frame[7:], slice)
+		out[i] = frame
 	}
 	return out, nil
 }
 
-type inflightCustomEvent struct {
-	name      string
+type inflightFragment struct {
 	data      []byte
-	nextIndex uint32
+	nextIndex uint8
 }
 
-// CustomEventAssembler reassembles chunked reliable CustomEvent frames per link
-// with strict ordering, count, and memory caps. Safe for concurrent Push/Reset.
-type CustomEventAssembler struct {
+// WireFragmentAssembler reassembles FrameFragment (0x30) frames per link with
+// strict ordering, count, and memory bounds. Safe for concurrent Push/Reset.
+type WireFragmentAssembler struct {
 	mu            sync.Mutex
 	maxTotalBytes int
-	rejectSys     bool
-	inflight      map[uint32]*inflightCustomEvent
+	allowedType   byte
+	inflight      map[uint32]*inflightFragment
 	inflightBytes int
 }
 
-// NewCustomEventAssembler creates a per-link assembler capped at maxTotalBytes
-// (defaults to MaxCustomEventData when <= 0 or > MaxCustomEventData).
-// When rejectSys is true, reserved "sys.*" names are rejected on ingress.
-func NewCustomEventAssembler(maxTotalBytes int, rejectSys bool) *CustomEventAssembler {
-	if maxTotalBytes <= 0 || maxTotalBytes > MaxCustomEventData {
-		maxTotalBytes = MaxCustomEventData
+// NewWireFragmentAssembler creates a per-link fragment assembler capped at maxTotalBytes
+// (defaults to MaxUniStreamMessageBytes when <= 0 or > MaxUniStreamMessageBytes).
+// When allowedType != 0, only fragments whose reassembled byte 0 equals allowedType are accepted.
+func NewWireFragmentAssembler(maxTotalBytes int, allowedType byte) *WireFragmentAssembler {
+	if maxTotalBytes <= 0 || maxTotalBytes > MaxUniStreamMessageBytes {
+		maxTotalBytes = MaxUniStreamMessageBytes
 	}
-	return &CustomEventAssembler{
+	return &WireFragmentAssembler{
 		maxTotalBytes: maxTotalBytes,
-		rejectSys:     rejectSys,
+		allowedType:   allowedType,
 	}
 }
 
-// Reset discards all incomplete reassemblies (call on link close, handover, or reconnect).
-func (a *CustomEventAssembler) Reset() {
+// Reset discards all incomplete reassemblies (call on link close or reconnect).
+func (a *WireFragmentAssembler) Reset() {
 	if a == nil {
 		return
 	}
@@ -171,106 +234,83 @@ func (a *CustomEventAssembler) Reset() {
 	a.mu.Unlock()
 }
 
-// Push feeds one reliable wire CustomEvent frame. Returns the completed event once
-// the final chunk arrives, (nil, nil) when buffered awaiting more chunks, or an error
-// when the frame violates protocol or budget invariants (dropping that msg_id).
-func (a *CustomEventAssembler) Push(ev *signalv2pb.CustomEvent) (*signalv2pb.CustomEvent, error) {
-	if a == nil || ev == nil {
-		return nil, ErrCustomEventAssembly
+// Push feeds one FrameFragment payload (excluding the leading 0x30 byte).
+// Returns the completed raw [inner_type][inner_payload] when the final chunk arrives,
+// (nil, nil) while awaiting more chunks, or ErrWireFragment on any protocol violation.
+func (a *WireFragmentAssembler) Push(body []byte) ([]byte, error) {
+	if a == nil || len(body) < FragmentHeaderBytes {
+		return nil, ErrWireFragment
 	}
-	// Single-frame fast path (zero overhead, no reassembly state).
-	if ev.MsgId == 0 {
-		if ev.ChunkIndex != 0 || ev.MoreChunks || len(ev.Data) > MaxCustomEventSingleData {
-			return nil, ErrCustomEventAssembly
-		}
-		if err := validateEventName(ev.Name); err != nil {
-			return nil, err
-		}
-		if a.rejectSys && IsInternalEventName(ev.Name) {
-			return nil, ErrCustomEventAssembly
-		}
-		if len(ev.Data) > a.maxTotalBytes {
-			return nil, ErrCustomEventAssembly
-		}
-		return &signalv2pb.CustomEvent{Name: ev.Name, Data: ev.Data}, nil
+	msgID := binary.BigEndian.Uint32(body[0:4])
+	idx := body[4]
+	flags := body[5]
+	slice := body[6:]
+	if msgID == 0 || (flags&^FragmentFlagMore) != 0 || len(slice) > MaxTunnelFragmentPayload {
+		a.dropIfActive(msgID)
+		return nil, ErrWireFragment
 	}
-
-	if len(ev.Data) > MaxTunnelCustomEventChunkData {
-		a.dropIfActive(ev.MsgId)
-		return nil, ErrCustomEventAssembly
-	}
+	more := (flags & FragmentFlagMore) != 0
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if ev.ChunkIndex == 0 {
-		// Duplicate active msg_id: drop stale entry and reject.
-		if old, exists := a.inflight[ev.MsgId]; exists {
+	if idx == 0 {
+		if old, exists := a.inflight[msgID]; exists {
 			a.inflightBytes -= len(old.data)
-			delete(a.inflight, ev.MsgId)
-			return nil, ErrCustomEventAssembly
+			delete(a.inflight, msgID)
+			return nil, ErrWireFragment
 		}
-		// Multi-chunk messages must set more_chunks=true on chunk 0.
-		if !ev.MoreChunks {
-			return nil, ErrCustomEventAssembly
+		if !more || len(slice) == 0 {
+			return nil, ErrWireFragment
 		}
-		if err := validateEventName(ev.Name); err != nil {
-			return nil, err
+		if slice[0] == FrameFragment || (a.allowedType != 0 && slice[0] != a.allowedType) {
+			return nil, ErrWireFragment
 		}
-		if a.rejectSys && IsInternalEventName(ev.Name) {
-			return nil, ErrCustomEventAssembly
+		if len(a.inflight) >= MaxInflightFragments {
+			return nil, ErrWireFragment
 		}
-		if len(a.inflight) >= MaxInflightCustomEvents {
-			return nil, ErrCustomEventAssembly
+		if len(slice) > a.maxTotalBytes || a.inflightBytes+len(slice) > MaxInflightFragmentBytes {
+			return nil, ErrWireFragment
 		}
-		if len(ev.Data) > a.maxTotalBytes || a.inflightBytes+len(ev.Data) > MaxInflightCustomEventBytes {
-			return nil, ErrCustomEventAssembly
-		}
-		buf := make([]byte, len(ev.Data))
-		copy(buf, ev.Data)
+		buf := make([]byte, len(slice))
+		copy(buf, slice)
 		if a.inflight == nil {
-			a.inflight = make(map[uint32]*inflightCustomEvent, MaxInflightCustomEvents)
+			a.inflight = make(map[uint32]*inflightFragment, MaxInflightFragments)
 		}
-		a.inflight[ev.MsgId] = &inflightCustomEvent{
-			name:      ev.Name,
-			data:      buf,
-			nextIndex: 1,
-		}
+		a.inflight[msgID] = &inflightFragment{data: buf, nextIndex: 1}
 		a.inflightBytes += len(buf)
 		return nil, nil
 	}
 
-	// Continuation chunk (chunk_index > 0).
-	entry, exists := a.inflight[ev.MsgId]
+	entry, exists := a.inflight[msgID]
 	if !exists {
-		return nil, ErrCustomEventAssembly
+		return nil, ErrWireFragment
 	}
-	drop := func() (*signalv2pb.CustomEvent, error) {
+	drop := func() ([]byte, error) {
 		a.inflightBytes -= len(entry.data)
-		delete(a.inflight, ev.MsgId)
-		return nil, ErrCustomEventAssembly
+		delete(a.inflight, msgID)
+		return nil, ErrWireFragment
 	}
-	if ev.Name != "" || ev.ChunkIndex != entry.nextIndex || ev.ChunkIndex >= MaxCustomEventChunks {
+	if idx != entry.nextIndex || int(idx) >= MaxWireFragments {
 		return drop()
 	}
-	newLen := len(entry.data) + len(ev.Data)
-	if newLen > a.maxTotalBytes || a.inflightBytes+len(ev.Data) > MaxInflightCustomEventBytes {
+	if len(entry.data)+len(slice) > a.maxTotalBytes || a.inflightBytes+len(slice) > MaxInflightFragmentBytes {
 		return drop()
 	}
-	entry.data = append(entry.data, ev.Data...)
-	a.inflightBytes += len(ev.Data)
+	entry.data = append(entry.data, slice...)
+	a.inflightBytes += len(slice)
 	entry.nextIndex++
 
-	if !ev.MoreChunks {
-		completed := &signalv2pb.CustomEvent{Name: entry.name, Data: entry.data}
+	if !more {
+		out := entry.data
 		a.inflightBytes -= len(entry.data)
-		delete(a.inflight, ev.MsgId)
-		return completed, nil
+		delete(a.inflight, msgID)
+		return out, nil
 	}
 	return nil, nil
 }
 
-func (a *CustomEventAssembler) dropIfActive(msgID uint32) {
+func (a *WireFragmentAssembler) dropIfActive(msgID uint32) {
 	if msgID == 0 {
 		return
 	}

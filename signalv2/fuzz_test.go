@@ -19,8 +19,8 @@ func FuzzWire(f *testing.F) {
 	f.Add([]byte{0xff, 0xff, 0xff})
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = ReadVarintFrame(bufio.NewReader(bytes.NewReader(data)), nil)
-		_, _ = UnmarshalRequest(data)
-		_, _ = UnmarshalEvent(data)
+		_, _ = testUnmarshalRequest(data)
+		_, _ = testUnmarshalEvent(data)
 	})
 }
 
@@ -213,15 +213,15 @@ func FuzzClientStateMachine(f *testing.F) {
 					if err != nil {
 						return
 					}
-					if _, err := UnmarshalRequest(b); err != nil {
+					if _, err := testUnmarshalRequest(b); err != nil {
 						return
 					}
-					raw, err := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+					raw, err := testMarshalEvent(&testSfuEvent{
 						Attached: &signalv2pb.Attached{
 							SessionId: "s1", ResumeToken: []byte("r1"),
-							SelfParticipantId: 1, Epoch: 1, StateVersion: 1,
+							SelfParticipantId: 1, Epoch: 1,
 						},
-					}})
+					})
 					if err == nil {
 						_ = s.WriteFrame(ctx, raw)
 					}
@@ -247,9 +247,9 @@ func FuzzClientStateMachine(f *testing.F) {
 				s := activeSrv
 				mu.Unlock()
 				if s != nil {
-					raw, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+					raw, _ := testMarshalEvent(&testSfuEvent{
 						CallState: &signalv2pb.CallState{Epoch: 1, Version: uint32(i + 2), IsSnapshot: true},
-					}})
+					})
 					_ = s.WriteFrame(ctx, raw)
 				}
 			case 2: // Leave

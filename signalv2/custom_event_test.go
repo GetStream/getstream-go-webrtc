@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,40 +17,26 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/require"
-	"sync/atomic"
 
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 )
 
 type customEventTestListener struct {
 	NopListener
-	mu       sync.Mutex
-	events   []*signalv2pb.CustomEvent
-	internal []*signalv2pb.CustomEvent
+	mu     sync.Mutex
+	events []CustomEvent
 }
 
-func (l *customEventTestListener) OnCustomEvent(ev *signalv2pb.CustomEvent) {
+func (l *customEventTestListener) OnCustomEvent(ev CustomEvent) {
 	l.mu.Lock()
-	l.events = append(l.events, ev)
+	l.events = append(l.events, CustomEvent{Name: ev.Name, Data: append([]byte(nil), ev.Data...)})
 	l.mu.Unlock()
 }
 
-func (l *customEventTestListener) OnInternalEvent(ev *signalv2pb.CustomEvent) {
-	l.mu.Lock()
-	l.internal = append(l.internal, ev)
-	l.mu.Unlock()
-}
-
-func (l *customEventTestListener) snapshot() []*signalv2pb.CustomEvent {
+func (l *customEventTestListener) snapshot() []CustomEvent {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]*signalv2pb.CustomEvent(nil), l.events...)
-}
-
-func (l *customEventTestListener) snapshotInternal() []*signalv2pb.CustomEvent {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]*signalv2pb.CustomEvent(nil), l.internal...)
+	return append([]CustomEvent(nil), l.events...)
 }
 
 type ephemEchoSink struct {
@@ -60,24 +47,18 @@ func (s ephemEchoSink) OnRTP([]byte)                    {}
 func (s ephemEchoSink) OnRTCP([]rtcp.Packet)            {}
 func (s ephemEchoSink) OnStats(quicmedia.StatsSnapshot) {}
 func (s ephemEchoSink) OnEphemeral(frame []byte) {
-	req, err := UnmarshalRequest(frame)
+	ce, err := DecodeCustomEvent(frame, false)
 	if err != nil {
 		return
 	}
-	ce := req.GetCustomEvent()
-	if ce == nil {
-		return
-	}
-	out, err := MarshalFrame(&signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_CustomEvent{CustomEvent: ce},
-	})
+	out, err := EncodeCustomEventPayloadInto(nil, ce.Name, ce.Data, false)
 	if err != nil {
 		return
 	}
 	_ = s.send(out)
 }
 
-func TestValidateCustomEventBounds(t *testing.T) {
+func TestValidateAndEncodeCustomEvent(t *testing.T) {
 	validName := strings.Repeat("a", MaxCustomEventName)
 	tooLongName := strings.Repeat("a", MaxCustomEventName+1)
 	badUTF8 := string([]byte{0xff, 0xfe})
@@ -96,127 +77,126 @@ func TestValidateCustomEventBounds(t *testing.T) {
 	require.ErrorIs(t, ValidateCustomEvent("ev", make([]byte, MaxCustomEventData+1), true), ErrInvalid)
 	require.ErrorIs(t, ValidateCustomEvent("ev", make([]byte, MaxUnreliableCustomEventData+1), false), ErrInvalid)
 	require.ErrorIs(t, ValidateCustomEvent("a\x00b", nil, true), ErrInvalid)
-	require.NoError(t, ValidateCustomEvent("sys.health", []byte("ok"), true))
-	require.ErrorIs(t, ValidateClientCustomEvent("sys.health", []byte("ok"), true), ErrInvalid)
-	require.ErrorIs(t, ValidateClientCustomEvent("sys.health", []byte("ok"), false), ErrInvalid)
-	require.NoError(t, ValidateClientCustomEvent("app.chat", []byte("hi"), true))
+
+	// Binary [type][u8 name_len][name][data] round-trip with zero proto overhead.
+	payload := []byte("hello-binary")
+	raw, err := EncodeCustomEventInto(nil, FrameClientEvent, "app.chat", payload)
+	require.NoError(t, err)
+	require.Equal(t, FrameClientEvent, raw[0])
+	require.Equal(t, byte(len("app.chat")), raw[1])
+	got, err := DecodeCustomEvent(raw[1:], true)
+	require.NoError(t, err)
+	require.Equal(t, "app.chat", got.Name)
+	require.Equal(t, payload, got.Data)
+
+	// Reject wrong frame type.
+	_, err = EncodeCustomEventInto(nil, FrameAttach, "app.chat", payload)
+	require.ErrorIs(t, err, ErrInvalid)
+
+	// Reject truncated/invalid decoded payloads.
+	_, err = DecodeCustomEvent([]byte{0x01}, true)
+	require.ErrorIs(t, err, ErrInvalid)
+	_, err = DecodeCustomEvent([]byte{0x00, 'a'}, true)
+	require.ErrorIs(t, err, ErrInvalid)
+	_, err = DecodeCustomEvent([]byte{0x05, 'a', 'b'}, true)
+	require.ErrorIs(t, err, ErrInvalid)
 }
 
-func TestCustomEventAssemblerAndChunking(t *testing.T) {
-	// Small payload (<= 16 KiB) uses single frame with zero chunk overhead.
-	small := bytes.Repeat([]byte("s"), MaxCustomEventSingleData)
-	chunks, err := SplitCustomEvent("app.small", small, MaxTunnelCustomEventChunkData, func() uint32 { return 1 })
-	require.NoError(t, err)
-	require.Len(t, chunks, 1)
-	require.True(t, IsSingleFrameCustomEvent(chunks[0]))
-
-	// Large 48 KiB and max 256 KiB payloads split cleanly into <= 4 KiB TCP/WSS chunks.
+func TestWireFragmentAssembler(t *testing.T) {
 	var nextID uint32
 	genID := func() uint32 { nextID++; return nextID }
-	payloadA := bytes.Repeat([]byte("A"), 48*1024+123)
-	payloadB := bytes.Repeat([]byte("B"), MaxCustomEventData)
-	chunksA, err := SplitCustomEvent("app.a", payloadA, MaxTunnelCustomEventChunkData, genID)
-	require.NoError(t, err)
-	require.Len(t, chunksA, 13)
-	chunksB, err := SplitCustomEvent("app.b", payloadB, MaxTunnelCustomEventChunkData, genID)
-	require.NoError(t, err)
-	require.Len(t, chunksB, 64)
-	require.Equal(t, "app.b", chunksB[0].Name)
-	require.Empty(t, chunksB[1].Name)
 
-	// Interleave chunks from A and B concurrently.
-	a := NewCustomEventAssembler(MaxCustomEventData, true)
-	var gotA, gotB *signalv2pb.CustomEvent
-	for i := 0; i < max(len(chunksA), len(chunksB)); i++ {
-		if i < len(chunksA) {
-			ev, err := a.Push(chunksA[i])
-			require.NoError(t, err)
-			if ev != nil {
-				gotA = ev
+	rawA, err := EncodeCustomEventInto(nil, FrameServerEvent, "app.a", bytes.Repeat([]byte("A"), 48*1024+123))
+	require.NoError(t, err)
+	rawB, err := EncodeCustomEventInto(nil, FrameServerEvent, "app.b", bytes.Repeat([]byte("B"), MaxCustomEventData))
+	require.NoError(t, err)
+
+	fragsA, err := SplitWireFragments(rawA, MaxTunnelFragmentPayload, genID)
+	require.NoError(t, err)
+	require.Equal(t, FrameFragment, fragsA[0][0])
+	fragsB, err := SplitWireFragments(rawB, MaxTunnelFragmentPayload, genID)
+	require.NoError(t, err)
+	require.Len(t, fragsB, 65)
+
+	// Interleave fragments from A and B concurrently.
+	a := NewWireFragmentAssembler(MaxCustomEventWireBytes, FrameServerEvent)
+	var gotA, gotB []byte
+	for i := 0; i < max(len(fragsA), len(fragsB)); i++ {
+		if i < len(fragsA) {
+			out, pErr := a.Push(fragsA[i][1:])
+			require.NoError(t, pErr)
+			if out != nil {
+				gotA = out
 			}
 		}
-		if i < len(chunksB) {
-			ev, err := a.Push(chunksB[i])
-			require.NoError(t, err)
-			if ev != nil {
-				gotB = ev
+		if i < len(fragsB) {
+			out, pErr := a.Push(fragsB[i][1:])
+			require.NoError(t, pErr)
+			if out != nil {
+				gotB = out
 			}
 		}
 	}
-	require.NotNil(t, gotA)
-	require.Equal(t, "app.a", gotA.Name)
-	require.Equal(t, payloadA, gotA.Data)
-	require.NotNil(t, gotB)
-	require.Equal(t, "app.b", gotB.Name)
-	require.Equal(t, payloadB, gotB.Data)
+	require.Equal(t, rawA, gotA)
+	require.Equal(t, rawB, gotB)
 
-	// Reject sys.* when rejectSys=true.
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "sys.spoof", Data: []byte("x")})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "sys.spoof", Data: []byte("x"), MsgId: 99, MoreChunks: true})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	// Reject nested FrameFragment (0x30) and disallowed inner type.
+	_, err = a.Push([]byte{0, 0, 0, 10, 0, FragmentFlagMore, FrameFragment, 1})
+	require.ErrorIs(t, err, ErrWireFragment)
+	_, err = a.Push([]byte{0, 0, 0, 11, 0, FragmentFlagMore, FrameClientEvent, 1})
+	require.ErrorIs(t, err, ErrWireFragment)
 
-	// Reject msg_id != 0 with more_chunks == false on chunk 0.
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.bad", Data: []byte("x"), MsgId: 50, ChunkIndex: 0, MoreChunks: false})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	// Reject zero msg_id, unknown flags, and chunk 0 without more flag.
+	_, err = a.Push([]byte{0, 0, 0, 0, 0, FragmentFlagMore, FrameServerEvent, 1})
+	require.ErrorIs(t, err, ErrWireFragment)
+	_, err = a.Push([]byte{0, 0, 0, 12, 0, 0x02, FrameServerEvent, 1})
+	require.ErrorIs(t, err, ErrWireFragment)
+	_, err = a.Push([]byte{0, 0, 0, 13, 0, 0x00, FrameServerEvent, 1})
+	require.ErrorIs(t, err, ErrWireFragment)
 
-	// Reject mid-message name mutation and out-of-order chunk index.
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.x", Data: []byte("1"), MsgId: 60, ChunkIndex: 0, MoreChunks: true})
+	// Reject out-of-order chunk index.
+	_, err = a.Push([]byte{0, 0, 0, 20, 0, FragmentFlagMore, FrameServerEvent, 1})
 	require.NoError(t, err)
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.mutated", Data: []byte("2"), MsgId: 60, ChunkIndex: 1, MoreChunks: false})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	_, err = a.Push([]byte{0, 0, 0, 20, 2, 0x00, 2})
+	require.ErrorIs(t, err, ErrWireFragment)
 
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.x", Data: []byte("1"), MsgId: 61, ChunkIndex: 0, MoreChunks: true})
-	require.NoError(t, err)
-	_, err = a.Push(&signalv2pb.CustomEvent{Data: []byte("2"), MsgId: 61, ChunkIndex: 2, MoreChunks: false})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
-
-	// Reject > MaxInflightCustomEvents concurrent reassemblies.
-	for id := uint32(1); id <= MaxInflightCustomEvents; id++ {
-		_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.open", Data: []byte("1"), MsgId: 100 + id, ChunkIndex: 0, MoreChunks: true})
+	// Reject > MaxInflightFragments concurrent reassemblies.
+	a.Reset()
+	for id := uint32(1); id <= MaxInflightFragments; id++ {
+		_, err = a.Push([]byte{0, 0, 0, byte(id), 0, FragmentFlagMore, FrameServerEvent, 1})
 		require.NoError(t, err)
 	}
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.overflow", Data: []byte("1"), MsgId: 200, ChunkIndex: 0, MoreChunks: true})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	_, err = a.Push([]byte{0, 0, 0, 99, 0, FragmentFlagMore, FrameServerEvent, 1})
+	require.ErrorIs(t, err, ErrWireFragment)
 
-	// Reject > MaxCustomEventChunks.
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.many", Data: []byte("0"), MsgId: 300, ChunkIndex: 0, MoreChunks: true})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	// Reject > MaxInflightFragmentBytes across active reassemblies.
 	a.Reset()
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.many", Data: []byte("0"), MsgId: 300, ChunkIndex: 0, MoreChunks: true})
-	require.NoError(t, err)
-	for idx := uint32(1); idx < MaxCustomEventChunks; idx++ {
-		_, err = a.Push(&signalv2pb.CustomEvent{Data: []byte{byte(idx)}, MsgId: 300, ChunkIndex: idx, MoreChunks: true})
-		require.NoError(t, err)
-	}
-	_, err = a.Push(&signalv2pb.CustomEvent{Data: []byte("x"), MsgId: 300, ChunkIndex: MaxCustomEventChunks, MoreChunks: false})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
-
-	// Reject > MaxInflightCustomEventBytes across 4 open reassemblies.
-	a.Reset()
-	chunk4k := bytes.Repeat([]byte("Z"), MaxTunnelCustomEventChunkData)
+	chunk4k := bytes.Repeat([]byte("Z"), MaxTunnelFragmentPayload)
 	for id := uint32(1); id <= 2; id++ {
-		_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.big", Data: chunk4k, MsgId: 400 + id, ChunkIndex: 0, MoreChunks: true})
+		first := append([]byte{0, 0, 0, byte(id), 0, FragmentFlagMore, FrameServerEvent}, chunk4k[:len(chunk4k)-1]...)
+		_, err = a.Push(first)
 		require.NoError(t, err)
-		for idx := uint32(1); idx < 64; idx++ {
-			_, err = a.Push(&signalv2pb.CustomEvent{Data: chunk4k, MsgId: 400 + id, ChunkIndex: idx, MoreChunks: true})
+		for idx := byte(1); idx < 64; idx++ {
+			cont := append([]byte{0, 0, 0, byte(id), idx, FragmentFlagMore}, chunk4k...)
+			_, err = a.Push(cont)
 			require.NoError(t, err)
 		}
 	}
-	// Now 2 * 256 KiB = 512 KiB buffered; any additional chunk must fail.
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.cap", Data: []byte("1"), MsgId: 403, ChunkIndex: 0, MoreChunks: true})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	// Total buffered is just under 512 KiB; one more 4 KiB chunk exceeds MaxInflightFragmentBytes.
+	_, err = a.Push(append([]byte{0, 0, 0, 3, 0, FragmentFlagMore, FrameServerEvent}, chunk4k...))
+	require.ErrorIs(t, err, ErrWireFragment)
 
-	// Reject chunked frame exceeding MaxTunnelCustomEventChunkData (4 KiB).
+	// Reject chunk slice > MaxTunnelFragmentPayload.
 	a.Reset()
-	_, err = a.Push(&signalv2pb.CustomEvent{Name: "app.bigchunk", Data: make([]byte, MaxTunnelCustomEventChunkData+1), MsgId: 500, ChunkIndex: 0, MoreChunks: true})
-	require.ErrorIs(t, err, ErrCustomEventAssembly)
+	tooBig := append([]byte{0, 0, 0, 4, 0, FragmentFlagMore, FrameServerEvent}, make([]byte, MaxTunnelFragmentPayload)...)
+	_, err = a.Push(tooBig)
+	require.ErrorIs(t, err, ErrWireFragment)
 }
 
 func TestCustomEventRoundTripAllTransports(t *testing.T) {
 	srvTLS, cliTLS := tunnelTestTLS(t)
 
-	serveEcho := func(fc ReliableConn, mc *quicmedia.Conn, dgram EphemeralSender, qc *quic.Conn, sawUni *atomic.Bool, sawStream0Chunks *atomic.Int32) func() {
+	serveEcho := func(fc ReliableConn, mc *quicmedia.Conn, dgram EphemeralSender, qc *quic.Conn, sawUni *atomic.Bool, sawStream0Frags *atomic.Int32) func() {
 		mc.SetSink(ephemEchoSink{send: dgram.SendDatagram}, 1)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
@@ -228,30 +208,14 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 						return
 					}
 					raw, rErr := ReadUniFrame(ctx, st, MaxUniStreamMessageBytes)
-					if rErr != nil {
+					if rErr != nil || len(raw) == 0 || raw[0] != FrameClientEvent {
 						continue
 					}
-					req, uErr := UnmarshalRequest(raw)
-					if uErr != nil {
-						continue
-					}
-					ce := req.GetCustomEvent()
-					if ce == nil {
-						continue
-					}
-					if sawUni != nil && IsSingleFrameCustomEvent(ce) {
+					if sawUni != nil {
 						sawUni.Store(true)
 					}
-					// Echo sys.* over a QUIC uni-stream as well to verify client inbound uni-streams.
-					if ce.Name == "reliable-ev" {
-						sysRaw, _ := MarshalFrameIntoMax(nil, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
-							CustomEvent: &signalv2pb.CustomEvent{Name: "sys.notice", Data: []byte("ok")},
-						}}, MaxUniStreamMessageBytes)
-						_ = WriteUniFrame(ctx, qc, sysRaw)
-					}
-					out, _ := MarshalFrameIntoMax(nil, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
-						CustomEvent: ce,
-					}}, MaxUniStreamMessageBytes)
+					out := append([]byte(nil), raw...)
+					out[0] = FrameServerEvent
 					_ = WriteUniFrame(ctx, qc, out)
 				}
 			}()
@@ -266,48 +230,38 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 					return
 				}
 				buf = b
-				req, err := UnmarshalRequest(b)
-				if err != nil {
+				if len(b) == 0 {
 					continue
 				}
-				switch p := req.Payload.(type) {
-				case *signalv2pb.SfuRequest_Attach:
-					out, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-						Attached: &signalv2pb.Attached{
-							SessionId:    "sess-ce",
-							Epoch:        1,
-							StateVersion: 1,
-							ResumeToken:  []byte("res-ce"),
-						},
-					}})
+				switch b[0] {
+				case FrameAttach:
+					out, _ := MarshalTypedFrame(FrameAttached, &signalv2pb.Attached{
+						SessionId:   "sess-ce",
+						Epoch:       1,
+						ResumeToken: []byte("res-ce"),
+					})
 					if err := fc.WriteFrame(ctx, out); err != nil {
 						return
 					}
-				case *signalv2pb.SfuRequest_CustomEvent:
-					if sawStream0Chunks != nil && p.CustomEvent.MsgId != 0 {
-						sawStream0Chunks.Add(1)
-					}
-					// First inject an invalid oversized single-frame event (must be dropped by client).
-					if p.CustomEvent.ChunkIndex == 0 {
-						bad, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
-							CustomEvent: &signalv2pb.CustomEvent{Name: "bad", Data: make([]byte, MaxCustomEventSingleData+1)},
-						}})
-						_ = fc.WriteFrame(ctx, bad)
-						// Also inject a server-originated sys.* event once when echoing reliable-ev on Stream 0.
-						if p.CustomEvent.Name == "reliable-ev" {
-							sysEv, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
-								CustomEvent: &signalv2pb.CustomEvent{Name: "sys.notice", Data: []byte("ok")},
-							}})
-							_ = fc.WriteFrame(ctx, sysEv)
-						}
-					}
-					out, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
-						CustomEvent: p.CustomEvent,
-					}})
+				case FrameClientEvent:
+					out := append([]byte(nil), b...)
+					out[0] = FrameServerEvent
 					if err := fc.WriteFrame(ctx, out); err != nil {
 						return
 					}
-				case *signalv2pb.SfuRequest_Close:
+				case FrameFragment:
+					if sawStream0Frags != nil {
+						sawStream0Frags.Add(1)
+					}
+					// Swap inner type 0x14 -> 0x25 on fragment 0 and echo straight back.
+					out := append([]byte(nil), b...)
+					if len(out) > 1+FragmentHeaderBytes && out[5] == 0 && out[7] == FrameClientEvent {
+						out[7] = FrameServerEvent
+					}
+					if err := fc.WriteFrame(ctx, out); err != nil {
+						return
+					}
+				case FrameClientClose:
 					return
 				}
 			}
@@ -340,7 +294,7 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 			}()
 
 			var sawUni atomic.Bool
-			var sawStream0Chunks atomic.Int32
+			var sawStream0Frags atomic.Int32
 			switch mode {
 			case "quic":
 				ln, err := quic.ListenAddr("127.0.0.1:0", srvTLS, &quic.Config{
@@ -366,7 +320,7 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 						mc.Wait()
 						return e
 					})
-					setStop(serveEcho(fc, mc, mc, qc, &sawUni, &sawStream0Chunks))
+					setStop(serveEcho(fc, mc, mc, qc, &sawUni, &sawStream0Frags))
 				}()
 				target = ln.Addr().String()
 				conn = funcConnector(func(ctx context.Context, addr string) (ReliableConn, *quicmedia.Conn, error) {
@@ -391,7 +345,7 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 						return
 					}
 					fc, mc := WrapMediaTunnel(context.Background(), NewTCPConn(tc))
-					setStop(serveEcho(fc, mc, mc, nil, nil, &sawStream0Chunks))
+					setStop(serveEcho(fc, mc, mc, nil, nil, &sawStream0Frags))
 				}()
 				target = ln.Addr().String()
 				conn = DefaultConnector{TLS: cliTLS}
@@ -408,7 +362,7 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 						return
 					}
 					fc, mc := WrapMediaTunnel(context.Background(), &gobwasServerWSConn{conn: c, br: bufio.NewReader(c)})
-					setStop(serveEcho(fc, mc, mc, nil, nil, &sawStream0Chunks))
+					setStop(serveEcho(fc, mc, mc, nil, nil, &sawStream0Frags))
 				})
 				srv := &http.Server{Handler: mux}
 				go func() { _ = srv.Serve(ln) }()
@@ -430,22 +384,19 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 			require.NoError(t, cli.Join(ctx))
 			defer func() { _ = cli.Leave(ctx, nil) }()
 
-			// Outbound bounds and reserved sys.* prefix enforced client-side.
 			require.ErrorIs(t, cli.SendEvent(ctx, "", nil), ErrInvalid)
-			require.ErrorIs(t, cli.SendEvent(ctx, "sys.spoof", []byte("no")), ErrInvalid)
 			require.ErrorIs(t, cli.SendEvent(ctx, "rel", make([]byte, MaxCustomEventData+1)), ErrInvalid)
 			require.False(t, cli.SendUnreliableEvent("", nil))
-			require.False(t, cli.SendUnreliableEvent("sys.spoof", []byte("no")))
 			require.False(t, cli.SendUnreliableEvent("eph", make([]byte, MaxUnreliableCustomEventData+1)))
 
-			// Max-size chunked reliable (256 KiB) + max-size unreliable round-trip.
+			// Max-size reliable (256 KiB) + max-size unreliable (1100 B) round-trip.
 			relPayload := bytes.Repeat([]byte("R"), MaxCustomEventData)
 			ephPayload := bytes.Repeat([]byte("U"), MaxUnreliableCustomEventData)
 			require.NoError(t, cli.SendEvent(ctx, "reliable-ev", relPayload))
 			require.True(t, cli.SendUnreliableEvent("ephemeral-ev", ephPayload))
 
 			require.Eventually(t, func() bool {
-				return len(lis.snapshot()) == 2 && len(lis.snapshotInternal()) == 1
+				return len(lis.snapshot()) == 2
 			}, 3*time.Second, 10*time.Millisecond)
 
 			got := make(map[string][]byte, 2)
@@ -454,13 +405,11 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 			}
 			require.Equal(t, relPayload, got["reliable-ev"])
 			require.Equal(t, ephPayload, got["ephemeral-ev"])
-			require.Equal(t, "sys.notice", lis.snapshotInternal()[0].Name)
-			require.Equal(t, []byte("ok"), lis.snapshotInternal()[0].Data)
 			if mode == "quic" {
-				require.True(t, sawUni.Load(), "expected 256 KiB event on QUIC uni-stream with msg_id=0")
-				require.Zero(t, sawStream0Chunks.Load(), "expected zero chunked frames on QUIC Stream 0")
+				require.True(t, sawUni.Load(), "expected 256 KiB event on QUIC uni-stream")
+				require.Zero(t, sawStream0Frags.Load(), "expected zero 0x30 fragments on QUIC Stream 0")
 			} else {
-				require.Equal(t, int32(64), sawStream0Chunks.Load(), "expected 64 x 4 KiB chunks on %s", mode)
+				require.Equal(t, int32(65), sawStream0Frags.Load(), "expected 65 x 4 KiB 0x30 fragments on %s", mode)
 			}
 		})
 	}

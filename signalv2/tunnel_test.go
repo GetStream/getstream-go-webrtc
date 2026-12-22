@@ -136,19 +136,18 @@ func startTunnelEchoPeer(t *testing.T, raw ReliableConn, sendReserved bool) (fun
 				return
 			}
 			buf = b
-			req, err := UnmarshalRequest(b)
+			req, err := testUnmarshalRequest(b)
 			if err != nil {
 				continue
 			}
-			switch req.Payload.(type) {
-			case *signalv2pb.SfuRequest_Attach:
-				att := &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+			switch {
+			case req.Attach != nil:
+				att := &testSfuEvent{Attached: &signalv2pb.Attached{
 					SessionId:    "sess-1",
 					Epoch:        1,
-					StateVersion: 1,
 					ResumeToken:  []byte("res-1"),
-				}}}
-				out, err := MarshalFrame(att)
+				}}
+				out, err := testMarshalEvent(att)
 				if err != nil {
 					return
 				}
@@ -163,7 +162,7 @@ func startTunnelEchoPeer(t *testing.T, raw ReliableConn, sendReserved bool) (fun
 					// Also inject a reserved 0x03 frame with non-proto bytes (ignored cleanly by clientMediaBridge).
 					_ = raw.WriteFrame(ctx, []byte{0x03, 0xff, 0xff})
 				}
-			case *signalv2pb.SfuRequest_Close:
+			case req.Close != nil:
 				return
 			}
 		}
@@ -426,18 +425,18 @@ func TestMediaTunnelReservedFlowsIgnored(t *testing.T) {
 		for flow := byte(0x03); flow <= 0x07; flow++ {
 			_ = c2.WriteFrame(ctx, []byte{flow, 0xaa, 0xbb})
 		}
-		ev := &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
-			CustomEvent: &signalv2pb.CustomEvent{Name: "tunnel.ok", Data: []byte("9")},
-		}}
-		b, _ := MarshalFrame(ev)
+		ev := &testSfuEvent{
+			CustomEvent: &CustomEvent{Name: "tunnel.ok", Data: []byte("9")},
+		}
+		b, _ := testMarshalEvent(ev)
 		_ = c2.WriteFrame(ctx, b)
 	}()
 
 	got, err := fc.ReadFrame(ctx, nil)
 	require.NoError(t, err)
-	ev, err := UnmarshalEvent(got)
+	ev, err := testUnmarshalEvent(got)
 	require.NoError(t, err)
-	require.Equal(t, "tunnel.ok", ev.GetCustomEvent().GetName())
+	require.Equal(t, "tunnel.ok", ev.GetCustomEvent().Name)
 }
 
 func TestMediaTunnelCloseNeverDeadlocksWithBlockedWriter(t *testing.T) {
@@ -536,19 +535,19 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 				if rErr != nil {
 					return
 				}
-				req, uErr := UnmarshalRequest(raw)
+				req, uErr := testUnmarshalRequest(raw)
 				if uErr != nil || req.GetAttach() == nil {
 					return
 				}
-				att, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-					SessionId: "sess-ho", Epoch: 1, StateVersion: 1, ResumeToken: []byte("res-ho"),
-				}}})
+				att, _ := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+					SessionId: "sess-ho", Epoch: 1, ResumeToken: []byte("res-ho"),
+				}})
 				_ = fc.WriteFrame(ctx, att)
 				if n == 1 {
 					target := <-qMigrateTarget
-					mig, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+					mig, _ := testMarshalEvent(&testSfuEvent{Migrate: &signalv2pb.Migrate{
 						Url: target, ResumeToken: []byte("res-ho"), DeadlineMs: 3000,
-					}}})
+					}})
 					_ = fc.WriteFrame(ctx, mig)
 				}
 				for {
@@ -580,12 +579,12 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 		if rErr != nil {
 			return
 		}
-		if req, uErr := UnmarshalRequest(raw); uErr != nil || req.GetAttach() == nil {
+		if req, uErr := testUnmarshalRequest(raw); uErr != nil || req.GetAttach() == nil {
 			return
 		}
-		att, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-			SessionId: "sess-ho", Epoch: 1, StateVersion: 1, ResumeToken: []byte("res-ho-2"),
-		}}})
+		att, _ := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+			SessionId: "sess-ho", Epoch: 1, ResumeToken: []byte("res-ho-2"),
+		}})
 		_ = fc.WriteFrame(ctx, att)
 		// Wait until RTP echoed over TCP before migrating back to QUIC.
 		for {
@@ -593,11 +592,11 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 			if rErr != nil {
 				return
 			}
-			req, uErr := UnmarshalRequest(b)
+			req, uErr := testUnmarshalRequest(b)
 			if uErr == nil && req.GetPublish() != nil {
-				mig, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+				mig, _ := testMarshalEvent(&testSfuEvent{Migrate: &signalv2pb.Migrate{
 					Url: qLn.Addr().String(), ResumeToken: []byte("res-ho-2"), DeadlineMs: 3000,
-				}}})
+				}})
 				_ = fc.WriteFrame(ctx, mig)
 			}
 		}

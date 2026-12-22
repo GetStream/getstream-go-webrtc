@@ -38,7 +38,7 @@ type recListener struct {
 	attached       []AttachedInfo
 	states         []CallSnapshot
 	sessionUpdates []*signalv2pb.SessionUpdate
-	customEvents   []*signalv2pb.CustomEvent
+	customEvents   []*CustomEvent
 	closedCode     signalv2pb.CloseCode
 	closed         bool
 }
@@ -61,9 +61,10 @@ func (l *recListener) OnSessionUpdate(u *signalv2pb.SessionUpdate) {
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnCustomEvent(ev *signalv2pb.CustomEvent) {
+func (l *recListener) OnCustomEvent(ev CustomEvent) {
+	cp := CustomEvent{Name: ev.Name, Data: append([]byte(nil), ev.Data...)}
 	l.mu.Lock()
-	l.customEvents = append(l.customEvents, ev)
+	l.customEvents = append(l.customEvents, &cp)
 	l.mu.Unlock()
 }
 
@@ -124,20 +125,20 @@ func (f funcConnector) Connect(ctx context.Context, target string) (ReliableConn
 	return f(ctx, target)
 }
 
-func sendEv(t *testing.T, fc ReliableConn, ev *signalv2pb.SfuEvent) {
+func sendEv(t *testing.T, fc ReliableConn, ev *testSfuEvent) {
 	t.Helper()
-	b, err := MarshalFrame(ev)
+	b, err := testMarshalEvent(ev)
 	require.NoError(t, err)
 	require.NoError(t, fc.WriteFrame(context.Background(), b))
 }
 
-func readReq(t *testing.T, fc ReliableConn) *signalv2pb.SfuRequest {
+func readReq(t *testing.T, fc ReliableConn) *testSfuRequest {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	b, err := fc.ReadFrame(ctx, nil)
 	require.NoError(t, err)
-	req, err := UnmarshalRequest(b)
+	req, err := testUnmarshalRequest(b)
 	require.NoError(t, err)
 	return req
 }
@@ -184,37 +185,36 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 
 	req := readReq(t, srvA)
 	require.Equal(t, []byte("jwt-1"), req.GetAttach().GetJoin().GetToken())
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
+	sendEv(t, srvA, &testSfuEvent{Attached: &signalv2pb.Attached{
 		SessionId:         "sess-1",
 		ResumeToken:       []byte("res-1"),
 		SelfParticipantId: 1,
 		Epoch:             10,
-		StateVersion:      1,
-	}}})
+	}})
 	require.NoError(t, <-joinDone)
 	require.Equal(t, StateAttached, cli.State())
 
 	// Chunked CallState snapshot commits atomically.
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+	sendEv(t, srvA, &testSfuEvent{CallState: &signalv2pb.CallState{
 		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 0, MoreChunks: true,
 		ParticipantCount: &signalv2pb.ParticipantCount{Total: 2},
 		Participants:     []*signalv2pb.Participant{{ParticipantId: 1, UserId: "alice", SessionId: "sess-1"}},
-	}}})
+	}})
 	require.Equal(t, uint32(0), cli.Snapshot().Version)
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+	sendEv(t, srvA, &testSfuEvent{CallState: &signalv2pb.CallState{
 		Epoch: 10, Version: 1, IsSnapshot: true, ChunkIndex: 1, MoreChunks: false,
 		Participants: []*signalv2pb.Participant{{ParticipantId: 2, UserId: "bob", SessionId: "sess-2"}},
-	}}})
+	}})
 	require.Eventually(t, func() bool { return len(cli.Snapshot().Participants) == 2 }, 2*time.Second, 5*time.Millisecond)
 
 	// Migrate to failing target rolls back to StateAttached on sfu-a.
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+	sendEv(t, srvA, &testSfuEvent{Migrate: &signalv2pb.Migrate{
 		Url: "sfu-bad", ResumeToken: []byte("res-mig"), DeadlineMs: 1000,
-	}}})
+	}})
 	// CustomEvent still arrives on sfu-a after rollback, proving old link stayed alive!
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{CustomEvent: &signalv2pb.CustomEvent{
+	sendEv(t, srvA, &testSfuEvent{CustomEvent: &CustomEvent{
 		Name: "after.rollback", Data: []byte("2"),
-	}}})
+	}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
 		defer lis.mu.Unlock()
@@ -223,9 +223,9 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 
 	// Migrate to healthy target completes make-before-break handover and closes old link.
 	failTarget = false
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+	sendEv(t, srvA, &testSfuEvent{Migrate: &signalv2pb.Migrate{
 		Url: "sfu-bad", ResumeToken: []byte("res-mig2"), DeadlineMs: 2000,
-	}}})
+	}})
 	var srvB *pipeFrameConn
 	require.Eventually(t, func() bool {
 		mu.Lock()
@@ -236,17 +236,17 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	migReq := readReq(t, srvB)
 	require.Equal(t, []byte("res-mig2"), migReq.GetAttach().GetResume().GetToken())
 	require.Greater(t, migReq.GetAttach().GetGeneration(), uint32(1))
-	sendEv(t, srvB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-		SessionId: "sess-1", ResumeToken: []byte("res-2"), SelfParticipantId: 1, Epoch: 20, StateVersion: 1,
-	}}})
+	sendEv(t, srvB, &testSfuEvent{Attached: &signalv2pb.Attached{
+		SessionId: "sess-1", ResumeToken: []byte("res-2"), SelfParticipantId: 1, Epoch: 20,
+	}})
 	oldClose := readReq(t, srvA)
 	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
 
 	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join on the active
 	// post-migration target ("sfu-bad"), not the retired source ("sfu-a").
-	sendEv(t, srvB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+	sendEv(t, srvB, &testSfuEvent{Close: &signalv2pb.Close{
 		Code: signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
-	}}})
+	}})
 	var srvB2 *pipeFrameConn
 	require.Eventually(t, func() bool {
 		mu.Lock()
@@ -260,9 +260,9 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	refreshReq := readReq(t, srvB2)
 	require.NotNil(t, refreshReq.GetAttach().GetJoin())
-	sendEv(t, srvB2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-		SessionId: "sess-1", ResumeToken: []byte("res-3"), SelfParticipantId: 1, Epoch: 30, StateVersion: 1,
-	}}})
+	sendEv(t, srvB2, &testSfuEvent{Attached: &signalv2pb.Attached{
+		SessionId: "sess-1", ResumeToken: []byte("res-3"), SelfParticipantId: 1, Epoch: 30,
+	}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
 		defer lis.mu.Unlock()
@@ -312,10 +312,10 @@ func TestGobwasWSAndQUICAndTCPDialers(t *testing.T) {
 	cc, err := DialWS(ctx, "ws://"+ln.Addr().String(), nil)
 	require.NoError(t, err)
 	defer cc.Close()
-	require.NoError(t, cc.SendRequest(ctx, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE}}}))
+	require.NoError(t, cc.testSendReq(ctx, &testSfuRequest{Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE}}))
 	raw, err := cc.ReliableConn().ReadFrame(ctx, nil)
 	require.NoError(t, err)
-	got, err := UnmarshalRequest(raw)
+	got, err := testUnmarshalRequest(raw)
 	require.NoError(t, err)
 	require.Equal(t, signalv2pb.CloseCode_CLOSE_CODE_LEAVE, got.GetClose().GetCode())
 
@@ -572,9 +572,9 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 				lateCli = c
 				close(migStarted)
 				<-releaseMig
-				if b, err := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-					SessionId: "sess-late", SelfParticipantId: 1, Epoch: 2, StateVersion: 1,
-				}}}); err == nil {
+				if b, err := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+					SessionId: "sess-late", SelfParticipantId: 1, Epoch: 2,
+				}}); err == nil {
 					_ = s.WriteFrame(context.Background(), b)
 				}
 				return c, nil, nil
@@ -586,14 +586,14 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		go func() { joinErr <- cli.Join(ctx) }()
 		srvA := <-srvACh
 		_ = readReq(t, srvA)
-		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1, StateVersion: 1,
-		}}})
+		sendEv(t, srvA, &testSfuEvent{Attached: &signalv2pb.Attached{
+			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1,
+		}})
 		require.NoError(t, <-joinErr)
 
-		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+		sendEv(t, srvA, &testSfuEvent{Migrate: &signalv2pb.Migrate{
 			Url: "sfu-b", ResumeToken: []byte("r2"), DeadlineMs: 2000,
-		}}})
+		}})
 		<-migStarted
 
 		leaveDone := make(chan error, 1)
@@ -641,9 +641,9 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 				lateCli = c
 				close(recStarted)
 				<-releaseRec
-				if b, err := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-					SessionId: "sess-late-rec", SelfParticipantId: 1, Epoch: 2, StateVersion: 1,
-				}}}); err == nil {
+				if b, err := testMarshalEvent(&testSfuEvent{Attached: &signalv2pb.Attached{
+					SessionId: "sess-late-rec", SelfParticipantId: 1, Epoch: 2,
+				}}); err == nil {
 					_ = s.WriteFrame(context.Background(), b)
 				}
 				return c, nil, nil
@@ -655,15 +655,15 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		go func() { joinErr <- cli.Join(ctx) }()
 		srvA := <-srvACh
 		_ = readReq(t, srvA)
-		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1, StateVersion: 1,
-		}}})
+		sendEv(t, srvA, &testSfuEvent{Attached: &signalv2pb.Attached{
+			SessionId: "sess-1", ResumeToken: []byte("r1"), SelfParticipantId: 1, Epoch: 1,
+		}})
 		require.NoError(t, <-joinErr)
 
 		// Trigger reconnect via DRAIN close code.
-		sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+		sendEv(t, srvA, &testSfuEvent{Close: &signalv2pb.Close{
 			Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN,
-		}}})
+		}})
 		<-recStarted
 
 		leaveDone := make(chan error, 1)
@@ -766,14 +766,14 @@ func BenchmarkReadVarintFrame(b *testing.B) {
 	}
 }
 
-func BenchmarkMarshalFrameInto(b *testing.B) {
-	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Close{
+func BenchmarkMarshalTypedFrameInto(b *testing.B) {
+	req := &testSfuRequest{
 		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE},
-	}}
+	}
 	var dst [256]byte
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := MarshalFrameInto(dst[:0], req); err != nil {
+		if _, err := testMarshalRequestInto(dst[:0], req); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1036,20 +1036,20 @@ func TestCallStateStoreInboundTracksRemapping(t *testing.T) {
 	}
 }
 
-func sendMockEv(t *testing.T, p *pipeFrameConn, ev *signalv2pb.SfuEvent) {
+func sendMockEv(t *testing.T, p *pipeFrameConn, ev *testSfuEvent) {
 	t.Helper()
-	b, err := MarshalFrameInto(nil, ev)
+	b, err := testMarshalEventInto(nil, ev)
 	require.NoError(t, err)
 	require.NoError(t, p.WriteFrame(context.Background(), b))
 }
 
-func readMockReq(t *testing.T, p *pipeFrameConn) *signalv2pb.SfuRequest {
+func readMockReq(t *testing.T, p *pipeFrameConn) *testSfuRequest {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	b, err := p.ReadFrame(ctx, nil)
 	require.NoError(t, err)
-	req, err := UnmarshalRequest(b)
+	req, err := testUnmarshalRequest(b)
 	require.NoError(t, err)
 	return req
 }
@@ -1110,17 +1110,17 @@ func TestLeaveFromOnAttachedAndPreAttachedIsolation(t *testing.T) {
 			mockErr <- fmt.Errorf("read attach: %w", err)
 			return
 		}
-		for _, ev := range []*signalv2pb.SfuEvent{
-			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+		for _, ev := range []*testSfuEvent{
+			{CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{ParticipantId: 1, UserId: "u1"}},
-			}}},
-			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
+			}},
+			{Attached: &signalv2pb.Attached{
+				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1,
 				SessionUpdate: &signalv2pb.SessionUpdate{},
-			}}},
+			}},
 		} {
-			b, err := MarshalFrameInto(nil, ev)
+			b, err := testMarshalEventInto(nil, ev)
 			if err != nil {
 				mockErr <- err
 				return
@@ -1240,16 +1240,16 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 			s1Err <- err
 			return
 		}
-		for _, ev := range []*signalv2pb.SfuEvent{
-			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
-			}}},
-			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+		for _, ev := range []*testSfuEvent{
+			{Attached: &signalv2pb.Attached{
+				SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1,
+			}},
+			{CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{ParticipantId: 7, UserId: "p7", SessionId: "sess-p7"}},
-			}}},
+			}},
 		} {
-			b, err := MarshalFrameInto(nil, ev)
+			b, err := testMarshalEventInto(nil, ev)
 			if err != nil {
 				s1Err <- err
 				return
@@ -1280,16 +1280,16 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 			return
 		}
 		close(resumeSeen)
-		for _, ev := range []*signalv2pb.SfuEvent{
-			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+		for _, ev := range []*testSfuEvent{
+			{CallState: &signalv2pb.CallState{
 				Epoch: 99, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{ParticipantId: 99, UserId: "ghost"}},
-			}}},
-			{Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{
+			}},
+			{Close: &signalv2pb.Close{
 				Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE,
-			}}},
+			}},
 		} {
-			b, err := MarshalFrameInto(nil, ev)
+			b, err := testMarshalEventInto(nil, ev)
 			if err != nil {
 				s2Err <- err
 				return
@@ -1301,9 +1301,9 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 		}
 		s2Err <- nil
 	}()
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
+	sendMockEv(t, s1, &testSfuEvent{Migrate: &signalv2pb.Migrate{
 		Url: "sfu-b:443", DeadlineMs: 1000,
-	}}})
+	}})
 	select {
 	case <-resumeSeen:
 	case <-time.After(2 * time.Second):
@@ -1319,9 +1319,9 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 		return cli.State() == StateAttached
 	}, 2*time.Second, 10*time.Millisecond)
 	// Confirm the source link remains active after rollback.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{CustomEvent: &signalv2pb.CustomEvent{
+	sendMockEv(t, s1, &testSfuEvent{CustomEvent: &CustomEvent{
 		Name: "after.rollback", Data: []byte("7"),
-	}}})
+	}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
 		defer lis.mu.Unlock()
@@ -1402,9 +1402,9 @@ func TestLeaveInsideMediaCallbackAndFinalStatsDelivery(t *testing.T) {
 		if _, rErr := ReadVarintFrame(br, nil); rErr != nil {
 			return
 		}
-		attRaw, _ := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		attRaw, _ := testMarshalEvent(&testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 		if wErr := WriteVarintFrame(st, attRaw); wErr != nil {
 			return
 		}
@@ -1484,7 +1484,7 @@ func TestConcurrentClientConnSendRequest(t *testing.T) {
 				readErr <- err
 				return
 			}
-			if _, err := UnmarshalRequest(b); err != nil {
+			if _, err := testUnmarshalRequest(b); err != nil {
 				readErr <- err
 				return
 			}
@@ -1498,10 +1498,10 @@ func TestConcurrentClientConnSendRequest(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := range 10 {
-				req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
+				req := &testSfuRequest{
 					Publish: &signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: uint32(id*100 + j + 1)}}},
-				}}
-				_ = cc.SendRequest(context.Background(), req)
+				}
+				_ = cc.testSendReq(context.Background(), req)
 			}
 		}(i)
 	}
@@ -1586,14 +1586,14 @@ func TestPublicJoinRejectedDuringReconnect(t *testing.T) {
 	go func() { joinDone <- cli.Join(context.Background()) }()
 	srvA := <-srvACh
 	_ = readMockReq(t, srvA)
-	sendMockEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-	}})
+	sendMockEv(t, srvA, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+	})
 	require.NoError(t, <-joinDone)
 
-	sendMockEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+	sendMockEv(t, srvA, &testSfuEvent{
 		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_DRAIN},
-	}})
+	})
 	<-recStarted
 	// Public Join must fail while client is reconnecting.
 	require.ErrorIs(t, cli.Join(context.Background()), ErrInvalid)
@@ -1701,35 +1701,31 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 	var layers []*signalv2pb.Layer
 	for i := uint32(1); i <= 7000; i++ {
 		layers = append(layers, &signalv2pb.Layer{Ssrc: i, RtxSsrc: i + 10000})
-		if (&signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
-			Publish: &signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: 1, Layers: layers}}},
-		}}).SizeVT() >= MaxMessageBytes-1024 {
+		if TypedFrameSize(&signalv2pb.Publish{Tracks: []*signalv2pb.Track{{TrackId: 1, Layers: layers}}}) >= MaxMessageBytes-1024 {
 			break
 		}
 	}
 	bigTracks := []*signalv2pb.Track{{TrackId: 1, Layers: layers}}
-	require.LessOrEqual(t, (&signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
-		Publish: &signalv2pb.Publish{Tracks: bigTracks},
-	}}).SizeVT(), MaxMessageBytes)
+	require.LessOrEqual(t, TypedFrameSize(&signalv2pb.Publish{Tracks: bigTracks}), MaxMessageBytes)
 	require.ErrorIs(t, cli.Publish(context.Background(), bigTracks), ErrInvalid)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_, _ = s1.ReadFrame(ctx, nil)
-		for _, ev := range []*signalv2pb.SfuEvent{
-			{Payload: &signalv2pb.SfuEvent_Attached{Attached: &signalv2pb.Attached{
-				SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1,
-			}}},
-			{Payload: &signalv2pb.SfuEvent_CallState{CallState: &signalv2pb.CallState{
+		for _, ev := range []*testSfuEvent{
+			{Attached: &signalv2pb.Attached{
+				SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1,
+			}},
+			{CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{
 					{ParticipantId: 7, UserId: "bob", SessionId: "sess-bob"},
 					{ParticipantId: 8, UserId: "carol", SessionId: "sess-carol"},
 				},
-			}}},
+			}},
 		} {
-			b, _ := MarshalFrameInto(nil, ev)
+			b, _ := testMarshalEventInto(nil, ev)
 			_ = s1.WriteFrame(ctx, b)
 		}
 	}()
@@ -1745,14 +1741,14 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 	require.Len(t, req1.GetSubscribe().GetSubscriptions(), 2)
 
 	// Epoch 2 snapshot moves Bob to ParticipantId 42 and removes Carol.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{
 				{ParticipantId: 42, UserId: "bob", SessionId: "sess-bob"},
 			},
 		},
-	}})
+	})
 	req2 := readMockReq(t, s1)
 	gotSubs := req2.GetSubscribe().GetSubscriptions()
 	require.Len(t, gotSubs, 1)

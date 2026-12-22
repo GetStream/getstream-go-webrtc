@@ -180,63 +180,37 @@ func ReadVarintFrame(r *bufio.Reader, dst []byte) ([]byte, error) {
 	return buf, nil
 }
 
-// MarshalFrameIntoMax marshals a vtproto message into dst[:0], reusing dst when its
-// capacity is sufficient, and enforces maxBytes.
-func MarshalFrameIntoMax(dst []byte, m interface {
+type vtMessage interface {
 	SizeVT() int
 	MarshalToSizedBufferVT([]byte) (int, error)
-}, maxBytes int,
-) ([]byte, error) {
+}
+
+// MarshalTypedFrameInto encodes [frameType][proto3 bytes] into dst[:0], allowing
+// zero-length proto3 payloads (e.g. empty Publish/Subscribe/Close), and enforces MaxMessageBytes.
+func MarshalTypedFrameInto(dst []byte, frameType byte, m vtMessage) ([]byte, error) {
 	sz := m.SizeVT()
-	if sz == 0 || sz > maxBytes {
-		return nil, fmt.Errorf("signalv2: message size %d out of range", sz)
+	total := 1 + sz
+	if total > MaxMessageBytes {
+		return nil, fmt.Errorf("signalv2: frame size %d out of range", total)
 	}
-	buf := reuseOrGrow(dst, sz)
-	n, err := m.MarshalToSizedBufferVT(buf)
-	if err != nil {
-		return nil, err
+	buf := reuseOrGrow(dst, total)
+	buf[0] = frameType
+	if sz > 0 {
+		if _, err := m.MarshalToSizedBufferVT(buf[1:]); err != nil {
+			return nil, err
+		}
 	}
-	if n == 0 || n > maxBytes {
-		return nil, fmt.Errorf("signalv2: message size %d out of range", n)
-	}
-	return buf[:n], nil
+	return buf[:total], nil
 }
 
-// MarshalFrameInto marshals a vtproto message into dst[:0], reusing dst when its
-// capacity is sufficient, and enforces MaxMessageBytes.
-func MarshalFrameInto(dst []byte, m interface {
-	SizeVT() int
-	MarshalToSizedBufferVT([]byte) (int, error)
-},
-) ([]byte, error) {
-	return MarshalFrameIntoMax(dst, m, MaxMessageBytes)
+// MarshalTypedFrame encodes [frameType][proto3 bytes] and enforces MaxMessageBytes.
+func MarshalTypedFrame(frameType byte, m vtMessage) ([]byte, error) {
+	return MarshalTypedFrameInto(nil, frameType, m)
 }
 
-// MarshalFrame marshals a vtproto message and enforces MaxMessageBytes.
-func MarshalFrame(m interface {
-	SizeVT() int
-	MarshalToSizedBufferVT([]byte) (int, error)
-},
-) ([]byte, error) {
-	return MarshalFrameInto(nil, m)
-}
-
-// UnmarshalRequest decodes a binary SfuRequest frame.
-func UnmarshalRequest(b []byte) (*signalv2pb.SfuRequest, error) {
-	req := &signalv2pb.SfuRequest{}
-	if err := req.UnmarshalVT(b); err != nil {
-		return nil, err
-	}
-	return req, nil
-}
-
-// UnmarshalEvent decodes a binary SfuEvent frame.
-func UnmarshalEvent(b []byte) (*signalv2pb.SfuEvent, error) {
-	ev := &signalv2pb.SfuEvent{}
-	if err := ev.UnmarshalVT(b); err != nil {
-		return nil, err
-	}
-	return ev, nil
+// TypedFrameSize returns the serialized wire size (1 + proto3 payload size).
+func TypedFrameSize(m vtMessage) int {
+	return 1 + m.SizeVT()
 }
 
 // WithReadDeadline runs fn with ctx's deadline/cancellation synchronized so a
@@ -549,8 +523,8 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 
 func (c *gobwasWSConn) Close() error { return c.conn.Close() }
 
-// ClientConn wraps a client-side ReliableConn with typed SfuRequest/SfuEvent helpers
-// and reusable scratch buffers for zero-alloc steady-state reads and writes.
+// ClientConn wraps a client-side ReliableConn with typed frame helpers and
+// reusable scratch buffers for zero-alloc steady-state reads and writes.
 type ClientConn struct {
 	fc         ReliableConn
 	sendMu     sync.Mutex
@@ -565,11 +539,11 @@ func NewClientConn(fc ReliableConn) *ClientConn { return &ClientConn{fc: fc} }
 // ReliableConn returns the underlying ReliableConn.
 func (c *ClientConn) ReliableConn() ReliableConn { return c.fc }
 
-// SendRequest marshals and writes req using c.txBuf when large enough.
-func (c *ClientConn) SendRequest(ctx context.Context, req *signalv2pb.SfuRequest) error {
+// SendTypedFrame marshals and writes [frameType][proto3 bytes] using c.txBuf when large enough.
+func (c *ClientConn) SendTypedFrame(ctx context.Context, frameType byte, m vtMessage) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	b, err := MarshalFrameInto(c.txBuf[:0], req)
+	b, err := MarshalTypedFrameInto(c.txBuf[:0], frameType, m)
 	if err != nil {
 		return err
 	}
@@ -577,21 +551,21 @@ func (c *ClientConn) SendRequest(ctx context.Context, req *signalv2pb.SfuRequest
 	return c.fc.WriteFrame(ctx, b)
 }
 
-// ReadEvent reads and unmarshals the next reliable SfuEvent, reusing c.rxBuf.
-func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error) {
+// ReadRawFrame reads the next raw [type][payload] frame, reusing c.rxBuf.
+func (c *ClientConn) ReadRawFrame(ctx context.Context) ([]byte, error) {
 	b, err := c.fc.ReadFrame(ctx, c.rxBuf[:0])
 	if err != nil {
 		return nil, err
 	}
 	c.rxBuf = b[:0]
-	return UnmarshalEvent(b)
+	return b, nil
 }
 
 // Close closes the underlying ReliableConn.
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
-// WriteUniFrame writes one length-prefixed frame on a fresh QUIC unidirectional
-// stream and closes it with FIN. Zero Stream-0 HoL blocking, zero extra RTT.
+// WriteUniFrame writes one raw [type][payload] frame on a fresh QUIC unidirectional
+// stream and closes it with FIN (FIN terminates the frame — no length prefix needed).
 func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 	if qc == nil {
 		return ErrUnavailable
@@ -610,12 +584,6 @@ func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 		dl = ctxDL
 	}
 	_ = st.SetWriteDeadline(dl)
-	var hdr [binary.MaxVarintLen64]byte
-	n := binary.PutUvarint(hdr[:], uint64(len(frame)))
-	if _, err := st.Write(hdr[:n]); err != nil {
-		st.CancelWrite(0)
-		return err
-	}
 	if _, err := st.Write(frame); err != nil {
 		st.CancelWrite(0)
 		return err
@@ -627,8 +595,8 @@ func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 	return nil
 }
 
-// ReadUniFrame reads one bounded uvarint length-prefixed frame from a QUIC
-// unidirectional stream, verifying the declared length <= maxBytes before allocating.
+// ReadUniFrame reads one raw [type][payload] frame terminated by FIN from a QUIC
+// unidirectional stream, enforcing 1..=maxBytes with UniStreamReadTimeout.
 func ReadUniFrame(ctx context.Context, st *quic.ReceiveStream, maxBytes int) ([]byte, error) {
 	if st == nil {
 		return nil, ErrInvalid
@@ -646,27 +614,14 @@ func ReadUniFrame(ctx context.Context, st *quic.ReceiveStream, maxBytes int) ([]
 	})
 	defer stop()
 
-	limit := int64(binary.MaxVarintLen64 + maxBytes)
-	br := bufio.NewReaderSize(io.LimitReader(st, limit), 4096)
-	n, err := binary.ReadUvarint(br)
+	buf, err := io.ReadAll(io.LimitReader(st, int64(maxBytes)+1))
 	if err != nil {
 		st.CancelRead(0)
 		return nil, err
 	}
-	if n == 0 || n > uint64(maxBytes) {
+	if len(buf) == 0 || len(buf) > maxBytes {
 		st.CancelRead(0)
-		return nil, fmt.Errorf("signalv2: invalid uni-stream frame length %d", n)
-	}
-	buf := make([]byte, int(n))
-	if _, err := io.ReadFull(br, buf); err != nil {
-		st.CancelRead(0)
-		return nil, err
-	}
-	// Enforce single-frame uni-stream: reject unexpected trailing bytes or read errors.
-	var extra [1]byte
-	if m, rErr := br.Read(extra[:]); m > 0 || (rErr != nil && !errors.Is(rErr, io.EOF)) {
-		st.CancelRead(0)
-		return nil, fmt.Errorf("signalv2: unexpected trailing bytes on uni-stream")
+		return nil, fmt.Errorf("signalv2: invalid uni-stream frame length %d", len(buf))
 	}
 	return buf, nil
 }

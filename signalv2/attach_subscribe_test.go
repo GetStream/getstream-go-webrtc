@@ -35,10 +35,10 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 	go func() {
 		req := readMockReq(t, s1)
 		require.Nil(t, req.GetAttach().GetSubscribe(), "unset subs must omit Attach.subscribe")
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{
@@ -50,7 +50,7 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 					}}},
 				}},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
@@ -74,9 +74,9 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 	require.Empty(t, sub1[0].SessionId)
 
 	// Cross-SFU migration to SFU-B (epoch 2, Bob moves from ID 7 -> 42).
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, s1, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
-	}})
+	})
 
 	att2 := readMockReq(t, s2).GetAttach()
 	require.NotNil(t, att2)
@@ -91,7 +91,7 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 	require.Equal(t, uint32(640), attSubs[0].Width)
 
 	// SFU-B binds Video OUT and Video IN in Flight 1 and stages epoch-2 snapshot.
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{
@@ -103,13 +103,12 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 				}}},
 			}},
 		},
-	}})
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+	})
+	sendMockEv(t, s2, &testSfuEvent{
 		Attached: &signalv2pb.Attached{
 			SessionId:    "self",
 			ResumeToken:  []byte("r2b"),
 			Epoch:        2,
-			StateVersion: 1,
 			SessionUpdate: &signalv2pb.SessionUpdate{
 				InboundTracks: &signalv2pb.InboundTracks{
 					IsSnapshot: true,
@@ -122,7 +121,7 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 				},
 			},
 		},
-	}})
+	})
 
 	require.Eventually(t, func() bool {
 		cli.mu.Lock()
@@ -157,10 +156,10 @@ func TestAttachSubscribeOldSFUIgnoresAndClientReconciles(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{
@@ -169,7 +168,7 @@ func TestAttachSubscribeOldSFUIgnoresAndClientReconciles(t *testing.T) {
 					Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 10, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 				}},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
@@ -179,12 +178,12 @@ func TestAttachSubscribeOldSFUIgnoresAndClientReconciles(t *testing.T) {
 	_ = readMockReq(t, s1)
 
 	// Migrate to old SFU-B that ignores Attach.subscribe (returns no InboundTracks).
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, s1, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
-	}})
+	})
 	att2 := readMockReq(t, s2).GetAttach()
 	require.Len(t, att2.GetSubscribe().GetSubscriptions(), 1)
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{
@@ -193,10 +192,10 @@ func TestAttachSubscribeOldSFUIgnoresAndClientReconciles(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 10, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
-	}})
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2b"), Epoch: 2, StateVersion: 1},
-	}})
+	})
+	sendMockEv(t, s2, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2b"), Epoch: 2},
+	})
 
 	// Because InboundTracks lacks (42, 10), client must fall back to a compact Subscribe request.
 	subReq := readMockReq(t, s2).GetSubscribe()
@@ -229,10 +228,10 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{
@@ -241,7 +240,7 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 					Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 10, TrackType: signalv2pb.TrackType_TRACK_TYPE_SCREEN_SHARE}}},
 				}},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
@@ -251,16 +250,16 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 	_ = readMockReq(t, s1)
 
 	// Migrate to SFU-B where bridged publisher changed participant_id (7->55) AND track_id (10->99).
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, s1, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
-	}})
+	})
 	attSub := readMockReq(t, s2).GetAttach().GetSubscribe().GetSubscriptions()[0]
 	require.Equal(t, uint32(0), attSub.ParticipantId)
 	require.Equal(t, "sess-bridged", attSub.SessionId)
 	require.Equal(t, uint32(10), attSub.TrackId)
 	require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_SCREEN_SHARE, attSub.TrackType)
 
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{
@@ -269,13 +268,12 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 99, TrackType: signalv2pb.TrackType_TRACK_TYPE_SCREEN_SHARE}}},
 			}},
 		},
-	}})
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+	})
+	sendMockEv(t, s2, &testSfuEvent{
 		Attached: &signalv2pb.Attached{
 			SessionId:    "self",
 			ResumeToken:  []byte("r2b"),
 			Epoch:        2,
-			StateVersion: 1,
 			SessionUpdate: &signalv2pb.SessionUpdate{
 				InboundTracks: &signalv2pb.InboundTracks{
 					IsSnapshot: true,
@@ -288,7 +286,7 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 				},
 			},
 		},
-	}})
+	})
 
 	require.Eventually(t, func() bool {
 		cli.mu.Lock()
@@ -323,10 +321,10 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{
@@ -334,7 +332,7 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 					{ParticipantId: 8, SessionId: "sess-carol", Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 20, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}}},
 				},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
@@ -344,9 +342,9 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 	_ = readMockReq(t, s1)
 
 	// Start migration to SFU-B; Attach carries only Bob.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, s1, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
-	}})
+	})
 	att2 := readMockReq(t, s2).GetAttach()
 	require.Len(t, att2.GetSubscribe().GetSubscriptions(), 1)
 	require.Equal(t, "sess-bob", att2.GetSubscribe().GetSubscriptions()[0].SessionId)
@@ -358,7 +356,7 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 	_ = readMockReq(t, s1)
 
 	// SFU-B replies with Bob bound (matching stale Attach) and epoch-2 snapshot.
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{
@@ -366,13 +364,12 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 				{ParticipantId: 43, SessionId: "sess-carol", Tracks: &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 20, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}}},
 			},
 		},
-	}})
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+	})
+	sendMockEv(t, s2, &testSfuEvent{
 		Attached: &signalv2pb.Attached{
 			SessionId:    "self",
 			ResumeToken:  []byte("r2b"),
 			Epoch:        2,
-			StateVersion: 1,
 			SessionUpdate: &signalv2pb.SessionUpdate{
 				InboundTracks: &signalv2pb.InboundTracks{
 					IsSnapshot: true,
@@ -385,7 +382,7 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 				},
 			},
 		},
-	}})
+	})
 
 	// Because userSubsRev advanced while Attach was in flight, client MUST reconcile Carol (43, 20).
 	subReq := readMockReq(t, s2).GetSubscribe()
@@ -424,11 +421,11 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 	var layers []*signalv2pb.Layer
 	for i := uint32(1); i <= 7000; i++ {
 		layers = append(layers, &signalv2pb.Layer{Ssrc: i, RtxSsrc: i + 10000})
-		if (&signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Attach{Attach: &signalv2pb.Attach{
+		if TypedFrameSize(&signalv2pb.Attach{
 			Mode:         &signalv2pb.Attach_Join{Join: &signalv2pb.Join{Token: []byte("jwt")}},
 			Generation:   1,
 			ActiveTracks: []*signalv2pb.Track{{TrackId: 1, Layers: layers}},
-		}}}).SizeVT() >= MaxMessageBytes-300 {
+		}) >= MaxMessageBytes-300 {
 			break
 		}
 	}
@@ -451,14 +448,14 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 	go func() {
 		att := readMockReq(t, s1).GetAttach()
 		require.Nil(t, att.GetSubscribe(), "oversized Attach must omit Attach.subscribe")
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli2.Join(context.Background()))
 	// Because Attach.subscribe was omitted and bigSubs are session_id-only,
 	// once the snapshot arrives the client resolves them and sends compact Subscribe.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{
@@ -467,7 +464,7 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 5, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
-	}})
+	})
 	gotSub := readMockReq(t, s1).GetSubscribe()
 	require.NotNil(t, gotSub)
 	require.Len(t, gotSub.GetSubscriptions(), len(bigSubs))

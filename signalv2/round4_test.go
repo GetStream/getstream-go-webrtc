@@ -61,20 +61,20 @@ func TestRound4CrossHostJWTProtectedAfterMigrationAndEmptyMigrate(t *testing.T) 
 
 		go func() {
 			_ = readMockReq(t, sA)
-			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-			}})
+			sendMockEv(t, sA, &testSfuEvent{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+			})
 		}()
 		require.NoError(t, cli.Join(context.Background()))
 
-		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+		sendMockEv(t, sA, &testSfuEvent{
 			Migrate: &signalv2pb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
-		}})
+		})
 		reqB := readMockReq(t, sB)
 		require.NotNil(t, reqB.GetAttach().GetResume())
-		sendMockEv(t, sB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("rb2"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, sB, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("rb2"), Epoch: 1},
+		})
 		require.Eventually(t, func() bool {
 			cli.mu.Lock()
 			defer cli.mu.Unlock()
@@ -83,14 +83,14 @@ func TestRound4CrossHostJWTProtectedAfterMigrationAndEmptyMigrate(t *testing.T) 
 
 		// Now evil-b sends UNAUTHORIZED; client must NOT send a fresh JWT to evil-b,
 		// and must fall back directly to entry.example.
-		sendMockEv(t, sB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+		sendMockEv(t, sB, &testSfuEvent{
 			Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
-		}})
+		})
 		reqEntry := readMockReq(t, sEntry)
 		require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken())
-		sendMockEv(t, sEntry, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, sEntry, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1},
+		})
 		require.Eventually(t, func() bool {
 			cli.mu.Lock()
 			defer cli.mu.Unlock()
@@ -125,16 +125,16 @@ func TestRound4CrossHostJWTProtectedAfterMigrationAndEmptyMigrate(t *testing.T) 
 		go func() {
 			_ = readMockReq(t, sA)
 			// Attach with EMPTY resume token.
-			sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: nil, Epoch: 1, StateVersion: 1},
-			}})
+			sendMockEv(t, sA, &testSfuEvent{
+				Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: nil, Epoch: 1},
+			})
 		}()
 		require.NoError(t, cli.Join(context.Background()))
 
 		// Migrate with EMPTY resume token to an unapproved cross-host target.
-		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+		sendMockEv(t, sA, &testSfuEvent{
 			Migrate: &signalv2pb.Migrate{Url: "wss://evil-b.example/signal/v2", DeadlineMs: 500},
-		}})
+		})
 		require.Eventually(t, func() bool { return cli.State() == StateHandover || cli.State() == StateAttached }, time.Second, 5*time.Millisecond)
 		// Wait briefly for runMigrate goroutine to finish and roll back to StateAttached.
 		require.Eventually(t, func() bool {
@@ -199,17 +199,17 @@ func TestRound4Epoch2DisconnectBeforeSnapshotRemapsStagedSnapshot(t *testing.T) 
 	// Attach #1: epoch 1 with Bob = ID 7.
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{
 					{ParticipantId: 7, UserId: "bob", SessionId: "sess-bob"},
 				},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
@@ -224,9 +224,9 @@ func TestRound4Epoch2DisconnectBeforeSnapshotRemapsStagedSnapshot(t *testing.T) 
 	_ = c1.Close()
 	_ = s1.Close()
 	_ = readMockReq(t, s2)
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2"), Epoch: 2, StateVersion: 0},
-	}})
+	sendMockEv(t, s2, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2"), Epoch: 2},
+	})
 	require.Eventually(t, func() bool { return cli.store.Epoch() == 2 && dials.Load() == 2 }, 2*time.Second, 5*time.Millisecond)
 	curEpoch, curVer := cli.store.Cursor()
 	require.Equal(t, uint32(0), curEpoch, "Cursor must be unset before first snapshot")
@@ -238,17 +238,17 @@ func TestRound4Epoch2DisconnectBeforeSnapshotRemapsStagedSnapshot(t *testing.T) 
 	// Attach #3: epoch 2 stages snapshot with Bob = ID 42 before Attached.
 	att3 := readMockReq(t, s3)
 	require.Equal(t, uint32(0), att3.GetAttach().GetResume().GetEpoch(), "Resume must advertise unset cursor before first snapshot")
-	sendMockEv(t, s3, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s3, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{
 				{ParticipantId: 42, UserId: "bob", SessionId: "sess-bob"},
 			},
 		},
-	}})
-	sendMockEv(t, s3, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 2, StateVersion: 1},
-	}})
+	})
+	sendMockEv(t, s3, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 2},
+	})
 
 	subReq := readMockReq(t, s3)
 	subs := subReq.GetSubscribe().GetSubscriptions()
@@ -295,15 +295,15 @@ func TestRound4RetiringSourceSnapshotDoesNotClearCandidateRemap(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{ParticipantId: 7, SessionId: "sess-bob"}},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
@@ -313,12 +313,12 @@ func TestRound4RetiringSourceSnapshotDoesNotClearCandidateRemap(t *testing.T) {
 	_ = readMockReq(t, s1)
 
 	// Source sends a snapshot that blocks inside OnStateChanged.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 2, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{ParticipantId: 7, SessionId: "sess-bob"}},
 		},
-	}})
+	})
 	<-lis.entered
 
 	// Ensure blocked callback is always released on test exit so Leave never waits.
@@ -332,9 +332,9 @@ func TestRound4RetiringSourceSnapshotDoesNotClearCandidateRemap(t *testing.T) {
 	cli.mu.Unlock()
 	cli.handleMigrate(srcLnk, &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 2000})
 	_ = readMockReq(t, s2)
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2"), Epoch: 2, StateVersion: 0},
-	}})
+	sendMockEv(t, s2, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2"), Epoch: 2},
+	})
 
 	// Wait until installLink finishes installing c2 and waits in beginDispatch(c2) for c1's callback.
 	require.Eventually(t, func() bool {
@@ -353,12 +353,12 @@ func TestRound4RetiringSourceSnapshotDoesNotClearCandidateRemap(t *testing.T) {
 	require.True(t, stillNeedsRemap, "retiring source snapshot callback must not clear candidate subsNeedRemap")
 
 	// When c2 delivers epoch-2 snapshot, Bob is remapped to ID 42.
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{ParticipantId: 42, SessionId: "sess-bob"}},
 		},
-	}})
+	})
 	subReq := readMockReq(t, s2)
 	subs := subReq.GetSubscribe().GetSubscriptions()
 	require.Len(t, subs, 1)
@@ -422,9 +422,9 @@ func TestRound4LeaveFinalStatsDeepCopiesTracks(t *testing.T) {
 	})
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
@@ -473,9 +473,9 @@ func TestRound4LeaveFinalStatsTooManyTracks(t *testing.T) {
 	})
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
@@ -604,15 +604,15 @@ func TestRound4DeniedRefreshRoutesToEntryWithoutWastingRetry(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, sA)
-		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, sA, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
-	sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, sA, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
-	}})
+	})
 	_ = readMockReq(t, sB)
 	_ = cA.Close()
 	_ = sA.Close()
@@ -624,14 +624,14 @@ func TestRound4DeniedRefreshRoutesToEntryWithoutWastingRetry(t *testing.T) {
 
 	// Deny evil-b with UNAUTHORIZED; even with MaxRetries: 1, client must route straight
 	// to entry.example without consuming the retry on the skipped evil-b dial.
-	sendMockEv(t, sB, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+	sendMockEv(t, sB, &testSfuEvent{
 		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
-	}})
+	})
 	reqEntry := readMockReq(t, sEntry)
 	require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken())
-	sendMockEv(t, sEntry, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1, StateVersion: 1},
-	}})
+	sendMockEv(t, sEntry, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1},
+	})
 	require.Eventually(t, func() bool {
 		return cli.State() == StateAttached && entryDials.Load() == 2
 	}, 2*time.Second, 5*time.Millisecond)
@@ -675,15 +675,15 @@ func TestRound4ResumeExpiredAfterSourceLossStillColdJoins(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, sA)
-		sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, sA, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
-	sendMockEv(t, sA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, sA, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 120},
-	}})
+	})
 	_ = readMockReq(t, sB1)
 	_ = cA.Close()
 	_ = sA.Close()
@@ -695,14 +695,14 @@ func TestRound4ResumeExpiredAfterSourceLossStillColdJoins(t *testing.T) {
 
 	// Return RESUME_EXPIRED from sfu-b AND immediately fail the first cold Join dial with
 	// a transient error so runMigrate exits to attachWithRetry with refreshCode=RESUME_EXPIRED.
-	sendMockEv(t, sB1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+	sendMockEv(t, sB1, &testSfuEvent{
 		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
-	}})
+	})
 	reqB2 := readMockReq(t, sB2)
 	require.NotEmpty(t, reqB2.GetAttach().GetJoin().GetToken(), "RESUME_EXPIRED must still cold-join even when AllowMigrate is nil")
-	sendMockEv(t, sB2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("rb2"), Epoch: 1, StateVersion: 1},
-	}})
+	sendMockEv(t, sB2, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("rb2"), Epoch: 1},
+	})
 	require.Eventually(t, func() bool {
 		cli.mu.Lock()
 		defer cli.mu.Unlock()
@@ -723,9 +723,9 @@ func TestRound4AtomicReplacedClosesWhenNoActiveHandover(t *testing.T) {
 	})
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
@@ -778,9 +778,9 @@ func TestRound4SubscribeInOnAttachedNotWipedByEpochSnapshot(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
@@ -788,20 +788,20 @@ func TestRound4SubscribeInOnAttachedNotWipedByEpochSnapshot(t *testing.T) {
 	_ = s1.Close()
 	_ = readMockReq(t, s2)
 	// Epoch 2 attaches without snapshot; OnAttached calls Subscribe(42).
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 2, StateVersion: 0},
-	}})
+	sendMockEv(t, s2, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 2},
+	})
 	subReq := readMockReq(t, s2)
 	require.Len(t, subReq.GetSubscribe().GetSubscriptions(), 1)
 	require.Equal(t, uint32(42), subReq.GetSubscribe().GetSubscriptions()[0].ParticipantId)
 
 	// Snapshot arrives in epoch 2; Subscribe(42) must NOT be wiped.
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{ParticipantId: 42, SessionId: "sess-bob"}},
 		},
-	}})
+	})
 	time.Sleep(50 * time.Millisecond)
 	cli.mu.Lock()
 	require.Len(t, cli.subs, 1)
@@ -839,20 +839,14 @@ func TestRound4OversizedRemappedSubscribeNotPersistedAndNoReconnect(t *testing.T
 		subs[i] = &signalv2pb.TrackSubscription{ParticipantId: uint32(i + 1), TrackId: 1, Width: 128}
 		remappedSubs[i] = &signalv2pb.TrackSubscription{ParticipantId: bigID, TrackId: 1, Width: 128}
 	}
-	subReq := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
-		Subscribe: &signalv2pb.Subscribe{Subscriptions: subs},
-	}}
-	require.LessOrEqual(t, subReq.SizeVT(), MaxMessageBytes)
-	remappedReq := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
-		Subscribe: &signalv2pb.Subscribe{Subscriptions: remappedSubs},
-	}}
-	require.Greater(t, remappedReq.SizeVT(), MaxMessageBytes)
+	require.LessOrEqual(t, TypedFrameSize(&signalv2pb.Subscribe{Subscriptions: subs}), MaxMessageBytes)
+	require.Greater(t, TypedFrameSize(&signalv2pb.Subscribe{Subscriptions: remappedSubs}), MaxMessageBytes)
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 

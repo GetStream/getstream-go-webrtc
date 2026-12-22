@@ -48,13 +48,13 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 		require.Equal(t, "sess-bob", sub.SessionId)
 		require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_VIDEO, sub.TrackType)
 
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
 		// Snapshot without Bob preserves intent and sends 0 empty Subscribe frames.
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, time.Second, 5*time.Millisecond)
@@ -65,7 +65,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded, "empty snapshot must not emit empty Subscribe, got %x", raw)
 
 	// Delta introducing Bob resolves (10, 2) and transmits compact wire Subscribe.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 2,
 			Participants: []*signalv2pb.Participant{{
@@ -75,7 +75,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 2, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
-	}})
+	})
 	subReq := readMockReq(t, s1).GetSubscribe()
 	require.Len(t, subReq.GetSubscriptions(), 1)
 	require.Equal(t, uint32(10), subReq.GetSubscriptions()[0].ParticipantId)
@@ -84,7 +84,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 	require.Equal(t, signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED, subReq.GetSubscriptions()[0].TrackType)
 
 	// Metadata-only delta must NOT emit a duplicate Subscribe.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 3,
 			Participants: []*signalv2pb.Participant{{
@@ -92,7 +92,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 				Metadata:      &signalv2pb.ParticipantMetadata{Name: "Bob Updated"},
 			}},
 		},
-	}})
+	})
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 3 }, time.Second, 5*time.Millisecond)
 	dupCtx, dupCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer dupCancel()
@@ -100,7 +100,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded, "unchanged metadata delta must not resend Subscribe, got %x", raw)
 
 	// Same-epoch track replacement (track 2 -> track 5) auto-rebinds and sends (10, 5).
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 4,
 			Participants: []*signalv2pb.Participant{{
@@ -108,14 +108,14 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 5, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
-	}})
+	})
 	subReq2 := readMockReq(t, s1).GetSubscribe()
 	require.Len(t, subReq2.GetSubscriptions(), 1)
 	require.Equal(t, uint32(10), subReq2.GetSubscriptions()[0].ParticipantId)
 	require.Equal(t, uint32(5), subReq2.GetSubscriptions()[0].TrackId)
 
 	// Bind (10, 5) in InboundTracks so clearing Bob's TrackList emits an empty Subscribe.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_SessionUpdate{
+	sendMockEv(t, s1, &testSfuEvent{
 		SessionUpdate: &signalv2pb.SessionUpdate{
 			InboundTracks: &signalv2pb.InboundTracks{
 				IsSnapshot: true,
@@ -127,11 +127,11 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 				}},
 			},
 		},
-	}})
+	})
 	require.Eventually(t, func() bool { return cli.store.HasInboundTrack(10, 5) }, time.Second, 5*time.Millisecond)
 
 	// Explicit empty TrackList parks track_id=0 while preserving session_id intent.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 5,
 			Participants: []*signalv2pb.Participant{{
@@ -139,13 +139,13 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{},
 			}},
 		},
-	}})
+	})
 	subReqEmpty := readMockReq(t, s1).GetSubscribe()
 	require.NotNil(t, subReqEmpty)
 	require.Empty(t, subReqEmpty.GetSubscriptions())
 
 	// Republishing track 8 rebinds and sends (10, 8).
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s1, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 1, Version: 6,
 			Participants: []*signalv2pb.Participant{{
@@ -153,7 +153,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 8, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
-	}})
+	})
 	subReq3 := readMockReq(t, s1).GetSubscribe()
 	require.Len(t, subReq3.GetSubscriptions(), 1)
 	require.Equal(t, uint32(10), subReq3.GetSubscriptions()[0].ParticipantId)
@@ -186,10 +186,10 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 	go func() {
 		att := readMockReq(t, s1).GetAttach()
 		require.Nil(t, att.GetSubscribe(), "pre-join numeric-only intent must omit Attach.subscribe on cold Join")
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{
@@ -202,7 +202,7 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 					{ParticipantId: 9, UserId: "other", SessionId: "sess-other"},
 				},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	// Wait for epoch-1 snapshot and consume the replayed pre-join Subscribe(9, 2).
@@ -230,11 +230,11 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 	require.NotNil(t, attEp1, "numeric-only intent is valid on matching resume epoch")
 
 	// Migrate to epoch 2: numeric-only intent from originEpoch=1 must NOT resurrect even if pid 7 exists.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, s1, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 1000},
-	}})
+	})
 	_ = readMockReq(t, s2)
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+	sendMockEv(t, s2, &testSfuEvent{
 		CallState: &signalv2pb.CallState{
 			Epoch: 2, Version: 1, IsSnapshot: true,
 			Participants: []*signalv2pb.Participant{{
@@ -244,10 +244,10 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 14, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 			}},
 		},
-	}})
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2b"), Epoch: 2, StateVersion: 1},
-	}})
+	})
+	sendMockEv(t, s2, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r2b"), Epoch: 2},
+	})
 	require.Eventually(t, func() bool {
 		cli.mu.Lock()
 		defer cli.mu.Unlock()
@@ -270,10 +270,10 @@ func TestPerfectionDuplicateSubscribeSuppressed(t *testing.T) {
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
 			CallState: &signalv2pb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,
 				Participants: []*signalv2pb.Participant{{
@@ -282,7 +282,7 @@ func TestPerfectionDuplicateSubscribeSuppressed(t *testing.T) {
 					Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 2, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
 				}},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, time.Second, 5*time.Millisecond)
@@ -334,15 +334,14 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 
 	go func() {
 		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+		sendMockEv(t, s1, &testSfuEvent{
 			Attached: &signalv2pb.Attached{
 				SessionId:     "self",
 				ResumeToken:   []byte("att-tok"),
 				Epoch:         1,
-				StateVersion:  1,
 				SessionUpdate: &signalv2pb.SessionUpdate{ResumeToken: []byte("dir-tok")},
 			},
-		}})
+		})
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 	info := <-lis.ch
@@ -354,13 +353,13 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 	require.Equal(t, 0, cli.MaxDatagramSize())
 
 	// Failed handover attempt must NOT bump committed Generation().
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{
+	sendMockEv(t, s1, &testSfuEvent{
 		Migrate: &signalv2pb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("m-tok"), DeadlineMs: 400},
-	}})
+	})
 	_ = readMockReq(t, s2)
-	sendMockEv(t, s2, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Close{
+	sendMockEv(t, s2, &testSfuEvent{
 		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_UNAVAILABLE},
-	}})
+	})
 	_ = s2.Close()
 	require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
 	require.Equal(t, uint32(1), cli.Generation(), "failed handover must not bump committed Generation()")
@@ -376,9 +375,9 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 	att3 := readMockReq(t, s3).GetAttach()
 	require.Less(t, time.Since(start), time.Second, "NetworkChanged must wake reconnect backoff immediately")
 	require.Equal(t, []byte("dir-tok"), att3.GetResume().GetToken(), "embedded SessionUpdate.ResumeToken must rotate resume token")
-	sendMockEv(t, s3, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 1, StateVersion: 1},
-	}})
+	sendMockEv(t, s3, &testSfuEvent{
+		Attached: &signalv2pb.Attached{SessionId: "self", ResumeToken: []byte("r3"), Epoch: 1},
+	})
 	info3 := <-lis.ch
 	require.Equal(t, info3.Generation, cli.Generation())
 }
