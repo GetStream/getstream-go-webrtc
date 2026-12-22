@@ -1,6 +1,7 @@
 package signalv2
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -131,7 +132,7 @@ func EncodeCustomEventInto(dst []byte, frameType byte, name string, data []byte)
 }
 
 // DecodeCustomEvent decodes [u8 name_len][utf8 name][data] (without the leading frame type byte).
-// Returned Data aliases payload when non-empty.
+// Returned Data is an owned copy so callers may safely retain it across reusable read buffers.
 func DecodeCustomEvent(payload []byte, reliable bool) (CustomEvent, error) {
 	if len(payload) < 2 {
 		return CustomEvent{}, fmt.Errorf("%w: truncated custom event", ErrInvalid)
@@ -145,7 +146,7 @@ func DecodeCustomEvent(payload []byte, reliable bool) (CustomEvent, error) {
 	if err := ValidateCustomEvent(name, data, reliable); err != nil {
 		return CustomEvent{}, err
 	}
-	return CustomEvent{Name: name, Data: data}, nil
+	return CustomEvent{Name: name, Data: bytes.Clone(data)}, nil
 }
 
 // SplitWireFragments splits raw ([inner_type][inner_payload]) into contiguous

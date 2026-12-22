@@ -611,7 +611,7 @@ func (c *Client) emitClose() {
 		c.mu.Unlock()
 		// Wait briefly for an external concurrent callback to finish and invoke OnClosed.
 		// Bounded so a callback that calls Leave() on its own goroutine never deadlocks.
-		timer := time.NewTimer(200 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-done:
 			timer.Stop()
@@ -1878,7 +1878,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		c.mu.Unlock()
 		// Wait briefly for the winning Leave/finishClose to deliver OnClosed
 		// (bounded so re-entrant Leave inside a callback never deadlocks).
-		timer := time.NewTimer(1 * time.Second)
+		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-done:
 			timer.Stop()
@@ -1932,36 +1932,58 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 				}
 			}
 		}
+		shutdownDeadline := time.Now().Add(200 * time.Millisecond)
 		if ctx.Err() == nil {
-			closeCtx, closeCancel := context.WithTimeout(ctx, 200*time.Millisecond)
-			_ = c.sendTyped(closeCtx, lnk, FrameClientClose, &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE})
-			closeCancel()
+			if rem := time.Until(shutdownDeadline); rem > 0 {
+				closeCtx, closeCancel := context.WithTimeout(ctx, rem)
+				_ = c.sendTyped(closeCtx, lnk, FrameClientClose, &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_LEAVE})
+				closeCancel()
+			}
 		}
 		if lnk.readStarted.Load() && ctx.Err() == nil {
-			timer := time.NewTimer(200 * time.Millisecond)
+			if rem := time.Until(shutdownDeadline); rem > 0 {
+				timer := time.NewTimer(rem)
+				select {
+				case <-lnk.readDone:
+					timer.Stop()
+				case <-ctx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		}
+		lnk.closeNonBlocking()
+		c.cancel()
+		if rem := time.Until(shutdownDeadline); rem > 0 && ctx.Err() == nil {
+			done := make(chan struct{})
+			go func() {
+				c.wg.Wait()
+				close(done)
+			}()
+			timer := time.NewTimer(rem)
 			select {
-			case <-lnk.readDone:
+			case <-done:
 				timer.Stop()
 			case <-ctx.Done():
 				timer.Stop()
 			case <-timer.C:
 			}
 		}
-		lnk.closeNonBlocking()
-	}
-	c.cancel()
-	done := make(chan struct{})
-	go func() {
-		c.wg.Wait()
-		close(done)
-	}()
-	timer := time.NewTimer(200 * time.Millisecond)
-	select {
-	case <-done:
-		timer.Stop()
-	case <-ctx.Done():
-		timer.Stop()
-	case <-timer.C:
+	} else {
+		c.cancel()
+		done := make(chan struct{})
+		go func() {
+			c.wg.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 	c.emitClose()
 	return finalErr
