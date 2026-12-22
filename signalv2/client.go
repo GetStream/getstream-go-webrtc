@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
 	"github.com/pion/rtcp"
@@ -168,7 +169,44 @@ type ClientConfig struct {
 
 type desiredSub struct {
 	sessionID string
+	trackType signalv2pb.TrackType
 	sub       *signalv2pb.TrackSubscription
+}
+
+const (
+	maxSubscriptions     = 256
+	maxSubSessionIDBytes = 256
+	maxSubRidBytes       = 16
+)
+
+func findTrackType(tracks []*signalv2pb.Track, trackID uint32) signalv2pb.TrackType {
+	if trackID == 0 {
+		return signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+	}
+	for _, tr := range tracks {
+		if tr != nil && tr.TrackId == trackID {
+			return tr.TrackType
+		}
+	}
+	return signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+}
+
+func resolveTrackID(tracks []*signalv2pb.Track, trackID uint32, trackType signalv2pb.TrackType) uint32 {
+	if trackID != 0 {
+		for _, tr := range tracks {
+			if tr != nil && tr.TrackId == trackID {
+				return tr.TrackId
+			}
+		}
+	}
+	if trackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+		for _, tr := range tracks {
+			if tr != nil && tr.TrackType == trackType && tr.TrackId != 0 {
+				return tr.TrackId
+			}
+		}
+	}
+	return 0
 }
 
 type clientLink struct {
@@ -176,6 +214,8 @@ type clientLink struct {
 	media            *quicmedia.Conn
 	gen              uint32 // generation actually transmitted on this link's Attach frame
 	allowUnauthFresh bool   // credential policy granted for this link's target
+	attachedSubsRev  uint64 // userSubsRev included in Attach.subscribe
+	attachSentSubs   bool   // true when Attach.subscribe was actually transmitted
 	pubSubMu         sync.Mutex
 	readDone         chan struct{}
 	readStarted      atomic.Bool
@@ -314,6 +354,7 @@ type Client struct {
 	tracksRev      uint64
 	subs           []desiredSub
 	subsRev        uint64
+	userSubsRev    uint64
 	subsEpoch      uint32
 	subsSet        bool
 	subsNeedRemap  bool
@@ -843,9 +884,23 @@ func (c *Client) backfillSubSessions(epoch uint32) {
 
 	changed := false
 	for i := range subs {
-		if subs[i].sessionID == "" && subs[i].sub != nil && subs[i].sub.ParticipantId != 0 {
-			if p, ok := c.store.Participant(subs[i].sub.ParticipantId); ok && p.SessionID != "" {
+		if subs[i].sub == nil {
+			continue
+		}
+		var p ParticipantView
+		var ok bool
+		if subs[i].sessionID == "" && subs[i].sub.ParticipantId != 0 {
+			p, ok = c.store.Participant(subs[i].sub.ParticipantId)
+			if ok && p.SessionID != "" {
 				subs[i].sessionID = p.SessionID
+				changed = true
+			}
+		} else if subs[i].trackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && subs[i].sessionID != "" {
+			p, ok = c.store.ParticipantBySession(subs[i].sessionID)
+		}
+		if ok && subs[i].trackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && subs[i].sub.TrackId != 0 {
+			if tt := findTrackType(p.Tracks, subs[i].sub.TrackId); tt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+				subs[i].trackType = tt
 				changed = true
 			}
 		}
@@ -874,6 +929,30 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 			continue
 		}
 		if !remapBySession {
+			if d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
+				sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+				sc.SessionId = ""
+				sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+				wire = append(wire, sc)
+				continue
+			}
+			if d.sessionID != "" {
+				if p, ok := c.store.ParticipantBySession(d.sessionID); ok {
+					resolvedTrackID := resolveTrackID(p.Tracks, d.sub.TrackId, d.trackType)
+					if resolvedTrackID == 0 {
+						resolvedTrackID = d.sub.TrackId
+					}
+					if resolvedTrackID != 0 {
+						sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+						sc.ParticipantId = p.ParticipantID
+						sc.TrackId = resolvedTrackID
+						sc.SessionId = ""
+						sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+						wire = append(wire, sc)
+						continue
+					}
+				}
+			}
 			wire = append(wire, proto.Clone(d.sub).(*signalv2pb.TrackSubscription))
 			continue
 		}
@@ -884,12 +963,73 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 		if !ok {
 			continue
 		}
+		resolvedTrackID := resolveTrackID(p.Tracks, d.sub.TrackId, d.trackType)
+		if resolvedTrackID == 0 {
+			if d.sub.TrackId != 0 {
+				resolvedTrackID = d.sub.TrackId
+			} else {
+				continue
+			}
+		}
+		tt := d.trackType
+		if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+			tt = findTrackType(p.Tracks, resolvedTrackID)
+		}
 		sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
 		sc.ParticipantId = p.ParticipantID
+		sc.TrackId = resolvedTrackID
+		sc.SessionId = ""
+		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
 		wire = append(wire, sc)
-		remapped = append(remapped, desiredSub{sessionID: d.sessionID, sub: proto.Clone(sc).(*signalv2pb.TrackSubscription)})
+		remapped = append(remapped, desiredSub{
+			sessionID: d.sessionID,
+			trackType: tt,
+			sub:       proto.Clone(sc).(*signalv2pb.TrackSubscription),
+		})
 	}
 	return wire, remapped
+}
+
+func (c *Client) allInboundBound(subs []*signalv2pb.TrackSubscription) bool {
+	for _, s := range subs {
+		if s == nil || s.ParticipantId == 0 || s.TrackId == 0 {
+			return false
+		}
+		if !c.store.HasInboundTrack(s.ParticipantId, s.TrackId) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Client) buildAttachSubscribeLocked(resumeEpoch uint32) (*signalv2pb.Subscribe, uint64) {
+	if !c.subsSet {
+		return nil, c.userSubsRev
+	}
+	out := make([]*signalv2pb.TrackSubscription, 0, len(c.subs))
+	for _, d := range c.subs {
+		if d.sub == nil {
+			continue
+		}
+		if d.sessionID != "" {
+			sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+			// Never send an old numeric participant_id alongside session_id on Attach.
+			sc.ParticipantId = 0
+			sc.SessionId = d.sessionID
+			sc.TrackType = d.trackType
+			out = append(out, sc)
+			continue
+		}
+		if resumeEpoch != 0 && c.subsEpoch == resumeEpoch && d.sub.ParticipantId != 0 {
+			sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+			sc.SessionId = ""
+			if sc.TrackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+				sc.TrackType = d.trackType
+			}
+			out = append(out, sc)
+		}
+	}
+	return &signalv2pb.Subscribe{Subscriptions: out}, c.userSubsRev
 }
 
 func (c *Client) retireAndReconnect(lnk *clientLink) {
@@ -925,9 +1065,11 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 	}
 	var desired []desiredSub
 	var subsRev uint64
+	var userSubsRev uint64
 	if needSub {
 		desired = append([]desiredSub(nil), c.subs...)
 		subsRev = c.subsRev
+		userSubsRev = c.userSubsRev
 	}
 	c.mu.Unlock()
 
@@ -963,6 +1105,9 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 				c.subsRev++
 			}
 			c.mu.Unlock()
+		}
+		if lnk.attachSentSubs && userSubsRev == lnk.attachedSubsRev && c.allInboundBound(subs) {
+			return
 		}
 		if err := ctx.Err(); err != nil {
 			return
@@ -1043,6 +1188,26 @@ func (c *Client) Publish(ctx context.Context, tracks []*signalv2pb.Track) error 
 // Subscribe declaratively replaces the desired video/screenshare subscription set.
 func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscription) error {
 	cp := cloneSubs(subs)
+	if len(cp) > maxSubscriptions {
+		return fmt.Errorf("%w: subscribe count %d exceeds %d", ErrInvalid, len(cp), maxSubscriptions)
+	}
+	for i, s := range cp {
+		if s == nil {
+			return fmt.Errorf("%w: subscription[%d] is nil", ErrInvalid, i)
+		}
+		if s.ParticipantId == 0 && s.SessionId == "" {
+			return fmt.Errorf("%w: subscription[%d] requires participant_id or session_id", ErrInvalid, i)
+		}
+		if s.TrackId == 0 && s.TrackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+			return fmt.Errorf("%w: subscription[%d] requires track_id or track_type", ErrInvalid, i)
+		}
+		if len(s.SessionId) > maxSubSessionIDBytes || !utf8.ValidString(s.SessionId) {
+			return fmt.Errorf("%w: subscription[%d] invalid session_id", ErrInvalid, i)
+		}
+		if len(s.Rid) > maxSubRidBytes || !utf8.ValidString(s.Rid) {
+			return fmt.Errorf("%w: subscription[%d] invalid rid", ErrInvalid, i)
+		}
+	}
 	subReq := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
 		Subscribe: &signalv2pb.Subscribe{Subscriptions: cp},
 	}}
@@ -1051,13 +1216,22 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 	}
 	desired := make([]desiredSub, len(cp))
 	for i, s := range cp {
-		var sessID string
-		if s != nil && s.ParticipantId != 0 {
-			if p, ok := c.store.Participant(s.ParticipantId); ok {
+		sessID := s.SessionId
+		tt := s.TrackType
+		var p ParticipantView
+		var hasP bool
+		if s.ParticipantId != 0 {
+			p, hasP = c.store.Participant(s.ParticipantId)
+			if sessID == "" && hasP {
 				sessID = p.SessionID
 			}
+		} else if sessID != "" {
+			p, hasP = c.store.ParticipantBySession(sessID)
 		}
-		desired[i] = desiredSub{sessionID: sessID, sub: s}
+		if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && hasP && s.TrackId != 0 {
+			tt = findTrackType(p.Tracks, s.TrackId)
+		}
+		desired[i] = desiredSub{sessionID: sessID, trackType: tt, sub: s}
 	}
 	curEpoch := c.store.Epoch()
 
@@ -1068,6 +1242,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 	}
 	c.subs = desired
 	c.subsRev++
+	c.userSubsRev++
 	c.subsEpoch = curEpoch
 	c.subsSet = true
 	c.subsNeedRemap = false

@@ -204,6 +204,23 @@ func (s *CallStateStore) InboundTrack(receiverID uint32) (InboundTrackView, bool
 	return tr, ok
 }
 
+// HasInboundTrack reports whether a downlink receiver binding currently exists
+// for the given (participantID, trackID).
+func (s *CallStateStore) HasInboundTrack(participantID, trackID uint32) bool {
+	if participantID == 0 || trackID == 0 {
+		return false
+	}
+	s.mu.RLock()
+	for _, tr := range s.inbound {
+		if tr.ParticipantID == participantID && tr.TrackID == trackID {
+			s.mu.RUnlock()
+			return true
+		}
+	}
+	s.mu.RUnlock()
+	return false
+}
+
 // InboundTracks returns all active downlink receiver bindings sorted by receiver_id.
 func (s *CallStateStore) InboundTracks() []InboundTrackView {
 	s.mu.RLock()

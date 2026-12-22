@@ -508,16 +508,23 @@ func (c *Client) dialAndAttach(
 		return nil, nil, nil, false, 0, ctxErr
 	}
 	lnk := &clientLink{fc: fc, media: mc, allowUnauthFresh: allowUnauthFresh, readDone: make(chan struct{})}
+	isJoin := len(joinTok) > 0 || len(resumeTok) == 0
+	var resumeEpoch, curVer uint32
+	if !isJoin {
+		resumeEpoch, curVer = c.store.Cursor()
+	}
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
 	lnk.gen = gen
 	tracks := c.tracks
 	tracksRev := c.tracksRev
+	attSub, subsRev := c.buildAttachSubscribeLocked(resumeEpoch)
+	lnk.attachedSubsRev = subsRev
 	c.mu.Unlock()
 
 	var att *signalv2pb.Attach
-	if len(joinTok) > 0 || len(resumeTok) == 0 {
+	if isJoin {
 		att = &signalv2pb.Attach{
 			Mode: &signalv2pb.Attach_Join{Join: &signalv2pb.Join{
 				Token:            joinTok,
@@ -530,13 +537,13 @@ func (c *Client) dialAndAttach(
 			E2Ee:            c.cfg.E2EE,
 			Codecs:          c.cfg.Codecs,
 			ActiveTracks:    tracks,
+			Subscribe:       attSub,
 		}
 	} else {
-		curEpoch, curVer := c.store.Cursor()
 		att = &signalv2pb.Attach{
 			Mode: &signalv2pb.Attach_Resume{Resume: &signalv2pb.Resume{
 				Token:        resumeTok,
-				Epoch:        curEpoch,
+				Epoch:        resumeEpoch,
 				StateVersion: curVer,
 			}},
 			Generation:      gen,
@@ -544,9 +551,20 @@ func (c *Client) dialAndAttach(
 			E2Ee:            c.cfg.E2EE,
 			Codecs:          c.cfg.Codecs,
 			ActiveTracks:    tracks,
+			Subscribe:       attSub,
 		}
 	}
 	req := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Attach{Attach: att}}
+	if att.Subscribe != nil {
+		if req.SizeVT() > MaxMessageBytes {
+			// Omit Attach.subscribe if it pushes Attach over MaxMessageBytes;
+			// post-snapshot reconcileDesired will send Subscribe separately.
+			att.Subscribe = nil
+			lnk.attachSentSubs = false
+		} else {
+			lnk.attachSentSubs = true
+		}
+	}
 	attached, staged, stagedOverflow, err := c.sendAttachAndWait(ctx, lnk, req)
 	if err != nil {
 		lnk.closeNonBlocking()

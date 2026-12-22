@@ -856,11 +856,21 @@ func TestRound4OversizedRemappedSubscribeNotPersistedAndNoReconnect(t *testing.T
 	}()
 	require.NoError(t, cli.Join(context.Background()))
 
-	// Populate epoch 1 directly in store (bypasses chunk cap for concise test) and subscribe.
+	// Populate epoch 1 directly in store (bypasses chunk cap for concise test) and seed
+	// desired subs directly to exercise the remap MaxMessageBytes guard independently of
+	// Subscribe()'s 256-entry API cap.
 	committed, _ := cli.store.Apply(&signalv2pb.CallState{Epoch: 1, Version: 1, IsSnapshot: true, Participants: p1})
 	require.True(t, committed)
-	require.NoError(t, cli.Subscribe(context.Background(), subs))
-	_ = readMockReq(t, s1)
+	desired := make([]desiredSub, n)
+	for i := range n {
+		desired[i] = desiredSub{sessionID: fmt.Sprintf("s%d", i), sub: subs[i]}
+	}
+	cli.mu.Lock()
+	cli.subs = desired
+	cli.subsEpoch = 1
+	cli.subsSet = true
+	cli.subsRev = 1
+	cli.mu.Unlock()
 
 	// Move to epoch 2 where remapped IDs push Subscribe over MaxMessageBytes.
 	committed, epochChanged := cli.store.Apply(&signalv2pb.CallState{Epoch: 2, Version: 1, IsSnapshot: true, Participants: p2})
