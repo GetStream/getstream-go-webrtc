@@ -155,9 +155,13 @@ func NewCallStateStore() *CallStateStore {
 }
 
 // Cursor returns the committed (state_epoch, state_version) atomically.
+// Returns (0, 0) when no complete snapshot has been committed for the current
+// epoch or when resynchronization is required.
 func (s *CallStateStore) Cursor() (epoch, version uint32) {
 	s.mu.RLock()
-	epoch, version = s.epoch, s.ver
+	if s.hasSnapshot && !s.needsResync {
+		epoch, version = s.epoch, s.ver
+	}
 	s.mu.RUnlock()
 	return epoch, version
 }

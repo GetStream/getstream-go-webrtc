@@ -18,6 +18,7 @@ func TestRound3CrossHostJWTBypassBlockedAfterSourceDrop(t *testing.T) {
 	cA, sA := newPipePair()
 	cB, sB := newPipePair()
 	cEntry, sEntry := newPipePair()
+	var entryDials atomic.Int32
 	var bDials atomic.Int32
 	var tokCalls atomic.Int32
 	cli := NewClient(ClientConfig{
@@ -31,7 +32,7 @@ func TestRound3CrossHostJWTBypassBlockedAfterSourceDrop(t *testing.T) {
 		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 			switch target {
 			case "wss://entry.example/signal/v2":
-				if tokCalls.Load() == 1 {
+				if entryDials.Add(1) == 1 {
 					return cA, nil, nil
 				}
 				return cEntry, nil, nil
@@ -72,13 +73,18 @@ func TestRound3CrossHostJWTBypassBlockedAfterSourceDrop(t *testing.T) {
 		Close: &signalv2pb.Close{Code: signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
 	}})
 
-	// evil-b MUST NEVER receive a fresh JWT; only token call #1 (for entry) should have occurred,
-	// or entry receives a fallback Join after refusing evil-b.
+	// evil-b MUST NOT receive a fresh JWT; client routes the denied refresh directly
+	// to entry.example, where fallback Join obtains jwt-2 and reattaches.
+	reqEntry := readMockReq(t, sEntry)
+	require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken(), "fallback Join must go to entry.example")
+	sendMockEv(t, sEntry, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
+		Attached: &signalv2pb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1, StateVersion: 1},
+	}})
 	require.Eventually(t, func() bool {
-		return cli.State() == StateClosed || cli.State() == StateAttached
+		return cli.State() == StateAttached
 	}, 2*time.Second, 5*time.Millisecond)
-	require.Equal(t, int32(1), tokCalls.Load(), "cross-host evil-b must not obtain a fresh JWT")
-	_ = sEntry
+	require.Equal(t, int32(1), bDials.Load(), "cross-host evil-b must not be redialed after UNAUTHORIZED")
+	require.Equal(t, int32(2), tokCalls.Load(), "only entry (initial + fallback) should obtain JWTs")
 }
 
 func TestRound3SameSessionSourceReplacedPreservesHandover(t *testing.T) {

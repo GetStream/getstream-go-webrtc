@@ -498,7 +498,11 @@ func (c *Conn) handleStats(pkt []byte, scratch []TrackRxStats) {
 
 	rtt := c.Stats().SmoothedRTT
 	if len(report.Tracks) > 0 {
-		report.Tracks = append([]TrackRxStats(nil), report.Tracks...)
+		tracks := make([]TrackRxStats, len(report.Tracks))
+		copy(tracks, report.Tracks)
+		report.Tracks = tracks
+	} else {
+		report.Tracks = nil
 	}
 	sink.OnStats(StatsSnapshot{Report: report, RTT: rtt, AttachmentGen: gen})
 }

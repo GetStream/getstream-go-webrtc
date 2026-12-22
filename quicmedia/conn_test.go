@@ -361,3 +361,45 @@ func TestInvalidFlowAndEnqueueAfterRemoteClose(t *testing.T) {
 	pkt[1] = DefaultPayloadType
 	require.False(t, cliConn.SendRTP(pkt))
 }
+
+func TestZeroTrackStatsDoesNotExposeScratchSlice(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	got := make(chan StatsSnapshot, 2)
+	srvConn.SetSink(statsChanSink{ch: got}, 1)
+
+	require.NoError(t, cliConn.SendStats(StatsReport{Seq: 1}))
+	var first StatsSnapshot
+	select {
+	case first = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first zero-track stats report")
+	}
+	require.Nil(t, first.Report.Tracks)
+	require.Equal(t, 0, cap(first.Report.Tracks))
+
+	// Appending to the retained snapshot slice must not race with subsequent reports.
+	first.Report.Tracks = append(first.Report.Tracks, TrackRxStats{TrackID: 77, PlayedMs: 999})
+	require.NoError(t, cliConn.SendStats(StatsReport{
+		Seq:    2,
+		Tracks: []TrackRxStats{{TrackID: 42, PlayedMs: 123}},
+	}))
+	select {
+	case second := <-got:
+		require.Len(t, second.Report.Tracks, 1)
+		require.Equal(t, uint32(42), second.Report.Tracks[0].TrackID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second stats report")
+	}
+	require.Equal(t, uint32(77), first.Report.Tracks[0].TrackID)
+}
+
+type statsChanSink struct{ ch chan StatsSnapshot }
+
+func (s statsChanSink) OnRTP([]byte)               {}
+func (s statsChanSink) OnRTCP([]rtcp.Packet)       {}
+func (s statsChanSink) OnStats(snap StatsSnapshot) { s.ch <- snap }

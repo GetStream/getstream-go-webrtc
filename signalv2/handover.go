@@ -351,6 +351,7 @@ func (c *Client) runMigrate(
 
 	backoff := initialMigrateBackoff
 	needFresh := len(tok) == 0
+	var refreshCode signalv2pb.CloseCode
 	var terminalCode signalv2pb.CloseCode
 	isTerminal := false
 
@@ -369,8 +370,10 @@ func (c *Client) runMigrate(
 		var joinTok []byte
 		var resumeTok []byte
 		if needFresh {
-			if c.cfg.Tokens == nil {
-				break
+			// Gate initial cold Join separately from the intentional RESUME_EXPIRED exception.
+			allowFresh := refreshCode == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
+			if !allowFresh || c.cfg.Tokens == nil {
+				goto failed
 			}
 			var tokErr error
 			joinTok, tokErr = c.cfg.Tokens.Token(mCtx)
@@ -381,7 +384,7 @@ func (c *Client) runMigrate(
 			resumeTok = tok
 		}
 
-		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(mCtx, target, resumeTok, joinTok)
+		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(mCtx, target, resumeTok, joinTok, allowUnauthFresh)
 		if err == nil {
 			retired, oldSessionID, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, oldLnk, hid, ownerAttempt)
 			if !ok {
@@ -410,8 +413,10 @@ func (c *Client) runMigrate(
 			// UNAUTHORIZED only sends a fresh JWT if allowUnauthFresh was granted upfront.
 			allowFresh := code == signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
 			if !allowFresh || c.cfg.Tokens == nil || needFresh {
+				refreshCode = code
 				goto failed
 			}
+			refreshCode = code
 			needFresh = true
 			attempt = -1 // retry immediately with fresh JWT (next iteration increments to 0)
 			continue
@@ -455,7 +460,8 @@ failed:
 	c.mu.Unlock()
 	c.flushTransitions()
 
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || len(resumeTok) == 0, false, allowUnauthFresh, recAttempt)
+	deniedRefresh := refreshCode == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !allowUnauthFresh
+	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || deniedRefresh || len(resumeTok) == 0, refreshCode, false, allowUnauthFresh, recAttempt)
 	if err == nil || c.isClosedOrLostOwnership(recAttempt) || c.ctx.Err() != nil {
 		return
 	}
@@ -486,6 +492,7 @@ func (c *Client) dialAndAttach(
 	target string,
 	resumeTok []byte,
 	joinTok []byte,
+	allowUnauthFresh bool,
 ) (*clientLink, *signalv2pb.Attached, []*signalv2pb.CallState, bool, uint64, error) {
 	fc, mc, err := c.cfg.Connector.Connect(ctx, target)
 	if err != nil {
@@ -500,7 +507,7 @@ func (c *Client) dialAndAttach(
 		}
 		return nil, nil, nil, false, 0, ctxErr
 	}
-	lnk := &clientLink{fc: fc, media: mc, readDone: make(chan struct{})}
+	lnk := &clientLink{fc: fc, media: mc, allowUnauthFresh: allowUnauthFresh, readDone: make(chan struct{})}
 	c.mu.Lock()
 	c.gen++
 	gen := c.gen
@@ -598,6 +605,7 @@ func (c *Client) attachWithRetry(
 	primaryTarget string,
 	resumeTok []byte,
 	needFresh bool,
+	refreshCode signalv2pb.CloseCode,
 	immediateFirst bool,
 	allowUnauthFresh bool,
 	ownerAttempt uint64,
@@ -613,13 +621,17 @@ func (c *Client) attachWithRetry(
 	hasAlt := entryURL != "" && entryURL != primaryTarget
 	primaryFailures := 0
 	useEntry := false
+	primaryUnauthDenied := false
+	skipBackoff := false
 
 	recordFailure := func() {
 		if !hasAlt {
 			return
 		}
 		if useEntry {
-			useEntry = false
+			if !primaryUnauthDenied {
+				useEntry = false
+			}
 			return
 		}
 		primaryFailures++
@@ -630,7 +642,7 @@ func (c *Client) attachWithRetry(
 
 	var lastErr error
 	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
-		if attempt > 0 || !immediateFirst {
+		if !skipBackoff && (attempt > 0 || !immediateFirst) {
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
@@ -643,6 +655,7 @@ func (c *Client) attachWithRetry(
 			c.backoff = backoff
 			c.mu.Unlock()
 		}
+		skipBackoff = false
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -654,7 +667,7 @@ func (c *Client) attachWithRetry(
 		}
 		aCtx, aCancel := context.WithTimeout(ctx, attachAttemptTimeout)
 		if !needFresh {
-			newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(aCtx, target, resumeTok, nil)
+			newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(aCtx, target, resumeTok, nil, targetAllowsUnauth)
 			if err == nil {
 				aCancel()
 				if _, _, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, nil, 0, ownerAttempt); !ok {
@@ -671,8 +684,19 @@ func (c *Client) attachWithRetry(
 			case CloseRefreshToken:
 				if code == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !targetAllowsUnauth {
 					aCancel()
-					return closeErr{code: code}
+					lastErr = closeErr{code: code}
+					if hasAlt && !useEntry {
+						primaryUnauthDenied = true
+						useEntry = true
+						needFresh = true
+						refreshCode = code
+						skipBackoff = true
+						attempt-- // skipped fallback redirect does not consume a retry attempt
+						continue
+					}
+					return lastErr
 				}
+				refreshCode = code
 				needFresh = true
 			default:
 				aCancel()
@@ -680,16 +704,23 @@ func (c *Client) attachWithRetry(
 				continue
 			}
 		}
-		if !targetAllowsUnauth && needFresh {
+		if needFresh && !targetAllowsUnauth && refreshCode != signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED {
 			// Skip sending a fresh JWT to an unauthorized cross-host migration target;
-			// allow fallback to the configured entry URL if available.
+			// route directly to the configured entry URL without consuming a retry attempt.
 			aCancel()
-			lastErr = ErrUnauthorized
+			if refreshCode == signalv2pb.CloseCode_CLOSE_CODE_UNAUTHORIZED {
+				lastErr = closeErr{code: refreshCode}
+			} else {
+				lastErr = ErrUnauthorized
+			}
 			if hasAlt && !useEntry {
+				primaryUnauthDenied = true
 				useEntry = true
+				skipBackoff = true
+				attempt--
 				continue
 			}
-			return ErrUnauthorized
+			return lastErr
 		}
 		c.mu.Lock()
 		if c.state == StateReconnecting {
@@ -697,6 +728,10 @@ func (c *Client) attachWithRetry(
 		}
 		c.mu.Unlock()
 		c.flushTransitions()
+		if c.isClosedOrLostOwnership(ownerAttempt) {
+			aCancel()
+			return ErrClosed
+		}
 		if c.cfg.Tokens == nil {
 			aCancel()
 			return ErrUnauthorized
@@ -708,7 +743,7 @@ func (c *Client) attachWithRetry(
 			recordFailure()
 			continue
 		}
-		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(aCtx, target, nil, tok)
+		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(aCtx, target, nil, tok, targetAllowsUnauth)
 		aCancel()
 		if err == nil {
 			if _, _, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, nil, 0, ownerAttempt); !ok {
@@ -719,6 +754,8 @@ func (c *Client) attachWithRetry(
 		lastErr = err
 		if code, action := closeCodeAndAction(err); action == CloseTerminal {
 			return closeErr{code: code}
+		} else if action == CloseRefreshToken {
+			refreshCode = code
 		}
 		recordFailure()
 	}
@@ -750,6 +787,30 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCo
 		}
 		return
 	}
+	// If no active handover preserved source death, REPLACED is terminal.
+	if initialCode == signalv2pb.CloseCode_CLOSE_CODE_REPLACED {
+		if !c.closeStateLocked(initialCode) {
+			c.mu.Unlock()
+			return
+		}
+		old := c.lnk
+		c.lnk = nil
+		c.mediaSink = nil
+		migCancel := c.migCancel
+		c.migCancel = nil
+		c.handoverTarget = ""
+		c.sourceDead = false
+		c.mu.Unlock()
+		if migCancel != nil {
+			migCancel()
+		}
+		c.cancel()
+		if old != nil {
+			old.closeNonBlocking()
+		}
+		c.emitClose()
+		return
+	}
 	old := c.lnk
 	c.lnk = nil
 	migCancel := c.migCancel
@@ -761,6 +822,10 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCo
 	ownerAttempt := c.attempt
 	resumeTok := append([]byte(nil), c.resume...)
 	target := c.activeURL
+	allowUnauthFresh := target == c.cfg.URL || c.cfg.AllowMigrate != nil
+	if old != nil {
+		allowUnauthFresh = old.allowUnauthFresh
+	}
 	stable := !c.attachedAt.IsZero() && time.Since(c.attachedAt) >= stableAttachDuration
 	if stable {
 		c.backoff = c.cfg.ReconnectBackoff
@@ -775,8 +840,12 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode signalv2pb.CloseCo
 		old.closeNonBlocking()
 	}
 
-	needFresh := ActionForCloseCode(initialCode) == CloseRefreshToken || len(resumeTok) == 0
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh, stable, true, ownerAttempt)
+	var refreshCode signalv2pb.CloseCode
+	if ActionForCloseCode(initialCode) == CloseRefreshToken {
+		refreshCode = initialCode
+	}
+	needFresh := refreshCode != 0 || len(resumeTok) == 0
+	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh, refreshCode, stable, allowUnauthFresh, ownerAttempt)
 	if err == nil || c.isClosedOrLostOwnership(ownerAttempt) || c.ctx.Err() != nil {
 		return
 	}

@@ -12,6 +12,7 @@ package signalv2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -171,12 +172,13 @@ type desiredSub struct {
 }
 
 type clientLink struct {
-	fc          ReliableConn
-	media       *quicmedia.Conn
-	gen         uint32 // generation actually transmitted on this link's Attach frame
-	pubSubMu    sync.Mutex
-	readDone    chan struct{}
-	readStarted atomic.Bool
+	fc               ReliableConn
+	media            *quicmedia.Conn
+	gen              uint32 // generation actually transmitted on this link's Attach frame
+	allowUnauthFresh bool   // credential policy granted for this link's target
+	pubSubMu         sync.Mutex
+	readDone         chan struct{}
+	readStarted      atomic.Bool
 }
 
 func (l *clientLink) detachMedia() {
@@ -643,6 +645,9 @@ func (c *Client) Join(ctx context.Context) error {
 	ownerAttempt := c.attempt
 	c.mu.Unlock()
 	c.flushTransitions()
+	if c.isClosedOrLostOwnership(ownerAttempt) {
+		return ErrClosed
+	}
 
 	joinCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
@@ -651,7 +656,7 @@ func (c *Client) Join(ctx context.Context) error {
 		cancel()
 	}()
 
-	err := c.attachWithRetry(joinCtx, c.cfg.URL, nil, true, true, true, ownerAttempt)
+	err := c.attachWithRetry(joinCtx, c.cfg.URL, nil, true, 0, true, true, ownerAttempt)
 	if err != nil {
 		if c.State() == StateClosed {
 			return ErrClosed
@@ -741,6 +746,9 @@ func (c *Client) installLink(
 	c.transitionLocked(StateAttached)
 	prevEpoch := c.store.Epoch()
 	epochChanged := prevEpoch != 0 && att.Epoch != 0 && att.Epoch != prevEpoch
+	if c.subsSet && c.subsEpoch != 0 && att.Epoch != 0 && c.subsEpoch != att.Epoch {
+		epochChanged = true
+	}
 	if epochChanged && c.subsSet {
 		c.subsNeedRemap = true
 	}
@@ -785,11 +793,17 @@ func (c *Client) installLink(
 		c.endDispatch()
 	}
 
+	var stagedRemap bool
 	for _, cs := range staged {
-		committed, _ := c.dispatchCallState(lnk, cs)
-		if committed && cs.GetIsSnapshot() {
+		committed, csEpochChanged := c.dispatchCallState(lnk, cs)
+		if committed && (csEpochChanged || cs.GetIsSnapshot()) {
 			c.mu.Lock()
-			c.subsNeedRemap = false
+			if c.lnk == lnk && c.state != StateClosed {
+				if c.subsNeedRemap || csEpochChanged {
+					stagedRemap = true
+				}
+				c.subsNeedRemap = false
+			}
 			c.mu.Unlock()
 		}
 	}
@@ -809,7 +823,7 @@ func (c *Client) installLink(
 	c.mu.Unlock()
 
 	go c.readLoop(lnk)
-	c.reconcileDesired(c.ctx, lnk, attachedTracksRev, epochChanged)
+	c.reconcileDesired(c.ctx, lnk, attachedTracksRev, stagedRemap)
 	return old, oldSessionID, true
 }
 
@@ -893,9 +907,10 @@ func (c *Client) retireAndReconnect(lnk *clientLink) {
 	}
 }
 
-func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attachedTracksRev uint64, epochChanged bool) {
+func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attachedTracksRev uint64, remapHint bool) {
 	lnk.pubSubMu.Lock()
 	defer lnk.pubSubMu.Unlock()
+	curEpoch := c.store.Epoch()
 	c.mu.Lock()
 	if c.lnk != lnk || c.state == StateClosed {
 		c.mu.Unlock()
@@ -904,7 +919,10 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 	needPub := c.tracksRev > attachedTracksRev
 	tracks := c.tracks
 	needSub := c.subsSet && !c.subsNeedRemap
-	remap := epochChanged
+	remap := remapHint && c.subsEpoch != 0 && curEpoch != 0 && c.subsEpoch != curEpoch
+	if attachedTracksRev == ^uint64(0) && !remap {
+		needSub = false
+	}
 	var desired []desiredSub
 	var subsRev uint64
 	if needSub {
@@ -920,12 +938,22 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 		if err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
 			Publish: &signalv2pb.Publish{Tracks: tracks},
 		}}); err != nil {
-			c.retireAndReconnect(lnk)
+			if !errors.Is(err, ErrInvalid) {
+				c.retireAndReconnect(lnk)
+			}
 			return
 		}
 	}
 	if needSub {
 		subs, remapped := c.resolveDesiredSubs(desired, remap)
+		subReq := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
+			Subscribe: &signalv2pb.Subscribe{Subscriptions: subs},
+		}}
+		if sz := subReq.SizeVT(); sz > MaxMessageBytes {
+			// Remapped varint widths can exceed MaxMessageBytes; do not persist
+			// the unsendable slice or retire a healthy link.
+			return
+		}
 		if remap {
 			newEpoch := c.store.Epoch()
 			c.mu.Lock()
@@ -939,10 +967,10 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
-			Subscribe: &signalv2pb.Subscribe{Subscriptions: subs},
-		}}); err != nil {
-			c.retireAndReconnect(lnk)
+		if err := c.sendReq(ctx, lnk, subReq); err != nil {
+			if !errors.Is(err, ErrInvalid) {
+				c.retireAndReconnect(lnk)
+			}
 		}
 	}
 }
@@ -1006,7 +1034,7 @@ func (c *Client) Publish(ctx context.Context, tracks []*signalv2pb.Track) error 
 	err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Publish{
 		Publish: &signalv2pb.Publish{Tracks: latest},
 	}})
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrInvalid) {
 		c.retireAndReconnect(lnk)
 	}
 	return err
@@ -1064,7 +1092,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 	err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
 		Subscribe: &signalv2pb.Subscribe{Subscriptions: wire},
 	}})
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrInvalid) {
 		c.retireAndReconnect(lnk)
 	}
 	return err
@@ -1074,7 +1102,7 @@ func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *signalv2pb.S
 	var stackBuf [512]byte
 	raw, err := MarshalFrameInto(stackBuf[:0], req)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	return lnk.fc.WriteFrame(ctx, raw)
 }
@@ -1109,15 +1137,13 @@ func (c *Client) readLoop(lnk *clientLink) {
 		switch p := ev.Payload.(type) {
 		case *signalv2pb.SfuEvent_CallState:
 			committed, epochChanged := c.dispatchCallState(lnk, p.CallState)
-			if committed && epochChanged {
+			if committed && (epochChanged || p.CallState.GetIsSnapshot()) {
 				c.mu.Lock()
-				c.subsNeedRemap = false
-				c.mu.Unlock()
-				c.reconcileDesired(c.ctx, lnk, ^uint64(0), true)
-			} else if committed && p.CallState.GetIsSnapshot() {
-				c.mu.Lock()
-				needRemap := c.subsNeedRemap
-				c.subsNeedRemap = false
+				var needRemap bool
+				if c.lnk == lnk && c.state != StateClosed {
+					needRemap = epochChanged || c.subsNeedRemap
+					c.subsNeedRemap = false
+				}
 				c.mu.Unlock()
 				if needRemap {
 					c.reconcileDesired(c.ctx, lnk, ^uint64(0), true)
@@ -1154,14 +1180,9 @@ func (c *Client) readLoop(lnk *clientLink) {
 			switch ActionForCloseCode(code) {
 			case CloseTerminal:
 				if code == signalv2pb.CloseCode_CLOSE_CODE_REPLACED {
-					c.mu.Lock()
-					handoverInFlight := c.lnk == lnk && c.state == StateHandover && c.migCancel != nil
-					c.mu.Unlock()
-					if handoverInFlight {
-						// Same-session takeover legitimately replaces the retiring source link.
-						c.reconnect(lnk, code)
-						return
-					}
+					// Atomically decide handover source retirement vs terminal REPLACED under c.mu.
+					c.reconnect(lnk, code)
+					return
 				}
 				c.finishCloseIfCurrent(lnk, code)
 				return
@@ -1210,21 +1231,32 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	if lnk != nil {
 		lnk.detachMedia()
 		if finalStats != nil && lnk.media != nil {
-			fs := *finalStats
-			fs.Final = true
-			finalDone := make(chan error, 1)
-			go func() {
-				finalDone <- lnk.media.SendStats(fs)
-			}()
-			finalTimer := time.NewTimer(200 * time.Millisecond)
-			select {
-			case finalErr = <-finalDone:
-				finalTimer.Stop()
-			case <-ctx.Done():
-				finalTimer.Stop()
-				finalErr = ctx.Err()
-			case <-finalTimer.C:
-				finalErr = context.DeadlineExceeded
+			if len(finalStats.Tracks) > quicmedia.MaxStatsTracks {
+				finalErr = quicmedia.ErrInvalidStats
+			} else {
+				fs := *finalStats
+				fs.Final = true
+				if len(finalStats.Tracks) > 0 {
+					tracks := make([]quicmedia.TrackRxStats, len(finalStats.Tracks))
+					copy(tracks, finalStats.Tracks)
+					fs.Tracks = tracks
+				} else {
+					fs.Tracks = nil
+				}
+				finalDone := make(chan error, 1)
+				go func() {
+					finalDone <- lnk.media.SendStats(fs)
+				}()
+				finalTimer := time.NewTimer(200 * time.Millisecond)
+				select {
+				case finalErr = <-finalDone:
+					finalTimer.Stop()
+				case <-ctx.Done():
+					finalTimer.Stop()
+					finalErr = ctx.Err()
+				case <-finalTimer.C:
+					finalErr = context.DeadlineExceeded
+				}
 			}
 		}
 		if ctx.Err() == nil {

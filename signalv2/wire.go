@@ -39,6 +39,8 @@ const (
 
 	maxParticipantID            = (1 << 24) - 1 // LiveState entries pack participant_id in 24 bits.
 	maxConsecutiveControlFrames = 16
+	maxControlFramesPerWindow   = 64
+	controlFrameWindow          = time.Second
 	maxWSControlPayloadBytes    = 125 // RFC 6455 §5.5 control frame payload limit.
 	maxWSHandshakeBytes         = 16 * 1024
 	writeTimeout                = 2 * time.Second
@@ -302,6 +304,7 @@ type quicStreamConn struct {
 	r          *bufio.Reader
 	writeMu    sync.Mutex
 	closed     bool
+	writeErr   error
 	remoteAddr net.Addr
 	onClose    func() error
 	closeOnce  sync.Once
@@ -355,12 +358,19 @@ func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
 	if c.closed {
 		return ErrClosed
 	}
+	if c.writeErr != nil {
+		return c.writeErr
+	}
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
 	}
 	_ = c.stream.SetWriteDeadline(dl)
-	return WriteVarintFrame(c.stream, frame)
+	if err := WriteVarintFrame(c.stream, frame); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
 }
 
 func (c *quicStreamConn) Close() error {
@@ -380,9 +390,10 @@ func (c *quicStreamConn) Close() error {
 }
 
 type tcpFrameConn struct {
-	conn    *tls.Conn
-	r       *bufio.Reader
-	writeMu sync.Mutex
+	conn     *tls.Conn
+	r        *bufio.Reader
+	writeMu  sync.Mutex
+	writeErr error
 }
 
 // NewTCPConn wraps a TLS/TCP connection carrying varint length-prefixed Signal v2 frames.
@@ -408,20 +419,30 @@ func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.writeErr != nil {
+		return c.writeErr
+	}
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
 	}
 	_ = c.conn.SetWriteDeadline(dl)
-	return WriteVarintFrame(c.conn, frame)
+	if err := WriteVarintFrame(c.conn, frame); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
 }
 
 func (c *tcpFrameConn) Close() error { return c.conn.Close() }
 
 type gobwasWSConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
+	conn         net.Conn
+	br           *bufio.Reader
+	writeMu      sync.Mutex
+	writeErr     error
+	ctrlWinStart time.Time
+	ctrlWinCount int
 }
 
 // NewGobwasWSConn wraps a client-side WebSocket net.Conn (dialed with gobwas/ws)
@@ -449,6 +470,15 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				if ctrlCount > maxConsecutiveControlFrames {
 					return fmt.Errorf("signalv2: too many consecutive ws control frames")
 				}
+				now := time.Now()
+				if c.ctrlWinStart.IsZero() || now.Sub(c.ctrlWinStart) >= controlFrameWindow {
+					c.ctrlWinStart = now
+					c.ctrlWinCount = 0
+				}
+				c.ctrlWinCount++
+				if c.ctrlWinCount > maxControlFramesPerWindow {
+					return fmt.Errorf("signalv2: ws control frame rate exceeded")
+				}
 				if h.Length < 0 || h.Length > maxWSControlPayloadBytes {
 					return fmt.Errorf("signalv2: invalid ws control frame length %d", h.Length)
 				}
@@ -463,8 +493,15 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				}
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
+				if c.writeErr != nil {
+					return c.writeErr
+				}
 				_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-				return ctrlHandler(h, bytes.NewReader(payload))
+				if err := ctrlHandler(h, bytes.NewReader(payload)); err != nil {
+					c.writeErr = err
+					return err
+				}
+				return nil
 			}
 			rd := &wsutil.Reader{
 				Source:          c.br,
@@ -503,12 +540,19 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.writeErr != nil {
+		return c.writeErr
+	}
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
 	}
 	_ = c.conn.SetWriteDeadline(dl)
-	return wsutil.WriteClientBinary(c.conn, frame)
+	if err := wsutil.WriteClientBinary(c.conn, frame); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
 }
 
 func (c *gobwasWSConn) Close() error { return c.conn.Close() }
