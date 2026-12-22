@@ -379,12 +379,21 @@ func TestInvalidFlowAndEnqueueAfterRemoteClose(t *testing.T) {
 	cliConn := NewConn(cliQC)
 	t.Cleanup(cliConn.Close)
 
-	// Flow > quicvarint.Max must not panic in AppendFlowDatagram or FlowDatagramSender.
+	// Flow > maxFlowID (including unregistered flow 4 and varint max) must be rejected.
 	const badFlow = ^uint64(0)
 	dst := []byte{0xaa}
 	require.Equal(t, dst, AppendFlowDatagram(dst, badFlow, []byte{0x01}))
+	require.Equal(t, dst, AppendFlowDatagram(dst, FlowEphemeral+1, []byte{0x01}))
 	badSender := NewFlowDatagramSender(cliQC, badFlow)
 	require.ErrorIs(t, badSender.SendDatagram([]byte{0x01}), ErrInvalidFlow)
+	unregSender := NewFlowDatagramSender(cliQC, FlowEphemeral+1)
+	require.ErrorIs(t, unregSender.SendDatagram([]byte{0x01}), ErrInvalidFlow)
+	_, _, err := ParseFlowDatagram([]byte{0x40, 0x00, 0x01})
+	require.ErrorIs(t, err, ErrInvalidFlow)
+	_, _, err = ParseFlowDatagram([]byte{0x04, 0x01})
+	require.ErrorIs(t, err, ErrInvalidFlow)
+	_, _, err = ParseFlowDatagram([]byte{0x00})
+	require.ErrorIs(t, err, ErrTruncated)
 
 	// Empty and oversize frames are rejected before they can pin ring-slot capacity.
 	require.ErrorIs(t, cliConn.EphemeralSender().SendDatagram(nil), ErrTruncated)

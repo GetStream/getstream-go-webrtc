@@ -439,6 +439,7 @@ type Client struct {
 	backoff          time.Duration
 	mediaSink        quicmedia.Sink
 	tracks           []*piccolopb.Track
+	tracksSet        bool
 	tracksRev        uint64
 	subs             []desiredSub
 	subsRev          uint64
@@ -1527,6 +1528,10 @@ func (c *Client) validatePublishSize(tracks []*piccolopb.Track) error {
 	if sz := TypedFrameSize(&piccolopb.Publish{Tracks: tracks}); sz > MaxMessageBytes {
 		return fmt.Errorf("%w: publish size %d exceeds %d", ErrInvalid, sz, MaxMessageBytes)
 	}
+	var activeTracks *piccolopb.TrackList
+	if len(tracks) > 0 {
+		activeTracks = &piccolopb.TrackList{Tracks: tracks}
+	}
 	attMsg := &piccolopb.Attach{
 		Mode: &piccolopb.Attach_Join{Join: &piccolopb.Join{
 			Token:            dummyAttachToken[:],
@@ -1538,7 +1543,7 @@ func (c *Client) validatePublishSize(tracks []*piccolopb.Track) error {
 		IncludeMetadata: c.cfg.IncludeMetadata,
 		E2Ee:            c.cfg.E2EE,
 		Codecs:          c.cfg.Codecs,
-		ActiveTracks:    tracks,
+		ActiveTracks:    activeTracks,
 	}
 	if sz := TypedFrameSize(attMsg); sz > MaxMessageBytes {
 		return fmt.Errorf("%w: publish tracks with attach frame (%d bytes) exceed %d", ErrInvalid, sz, MaxMessageBytes)
@@ -1558,6 +1563,7 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 		return ErrClosed
 	}
 	c.tracks = cp
+	c.tracksSet = true
 	c.tracksRev++
 	lnk := c.lnk
 	c.mu.Unlock()

@@ -18,6 +18,7 @@ const (
 	FlowRTCP      = 1
 	FlowStats     = 2
 	FlowEphemeral = 3 // Unreliable, drop-oldest ephemeral frames (e.g., unreliable CustomEvent).
+	maxFlowID     = FlowEphemeral
 
 	MinRTP             = 12
 	MaxRTPDatagram     = 1400
@@ -36,7 +37,7 @@ var (
 	ErrTooLong      = errors.New("quicmedia: frame exceeds limit")
 	ErrTruncated    = errors.New("quicmedia: truncated")
 	ErrInvalidStats = errors.New("quicmedia: invalid stats frame")
-	ErrInvalidFlow  = errors.New("quicmedia: flow ID exceeds varint max")
+	ErrInvalidFlow  = errors.New("quicmedia: invalid flow id")
 )
 
 // IsRTCP implements RFC 5761 RTP/RTCP demultiplexing.
@@ -156,22 +157,26 @@ func REDPrimaryPayload(b []byte) []byte {
 	return b[off+skip:]
 }
 
-// AppendFlowDatagram builds `varint flow_id | packet`.
-// Returns dst unchanged if flow exceeds quicvarint.Max.
+// AppendFlowDatagram builds `flow_id (1 byte 0x00..0x03) | packet`.
+// Returns dst unchanged if flow is not a registered flow ID.
 func AppendFlowDatagram(dst []byte, flow uint64, pkt []byte) []byte {
-	if flow > quicvarint.Max {
+	if flow > maxFlowID {
 		return dst
 	}
-	return append(quicvarint.Append(dst, flow), pkt...)
+	return append(append(dst, byte(flow)), pkt...)
 }
 
-// ParseFlowDatagram splits a QUIC DATAGRAM into flow ID and payload.
+// ParseFlowDatagram splits a QUIC DATAGRAM into its canonical 1-byte flow ID
+// (0x00..0x03) and non-empty payload. Multi-byte varint encodings and unknown
+// flow IDs are rejected with ErrInvalidFlow.
 func ParseFlowDatagram(d []byte) (uint64, []byte, error) {
-	v, n, err := quicvarint.Parse(d)
-	if err != nil || n == len(d) {
+	if len(d) < 2 {
 		return 0, nil, ErrTruncated
 	}
-	return v, d[n:], nil
+	if d[0] > maxFlowID {
+		return 0, nil, ErrInvalidFlow
+	}
+	return uint64(d[0]), d[1:], nil
 }
 
 // RTPPayload validates an RTP v2 header (CSRC, extension, padding, non-empty payload)

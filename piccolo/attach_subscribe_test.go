@@ -80,8 +80,9 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 
 	att2 := readMockReq(t, s2).GetAttach()
 	require.NotNil(t, att2)
-	require.Len(t, att2.GetActiveTracks(), 1)
-	require.Equal(t, uint32(1), att2.GetActiveTracks()[0].TrackId)
+	require.NotNil(t, att2.GetActiveTracks())
+	require.Len(t, att2.GetActiveTracks().GetTracks(), 1)
+	require.Equal(t, uint32(1), att2.GetActiveTracks().GetTracks()[0].TrackId)
 	attSubs := att2.GetSubscribe().GetSubscriptions()
 	require.Len(t, attSubs, 1)
 	require.Equal(t, uint32(0), attSubs[0].ParticipantId, "never send old numeric participant_id with session_id on Attach")
@@ -424,7 +425,7 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 		if TypedFrameSize(&piccolopb.Attach{
 			Mode:         &piccolopb.Attach_Join{Join: &piccolopb.Join{Token: []byte("jwt")}},
 			Generation:   1,
-			ActiveTracks: []*piccolopb.Track{{TrackId: 1, Layers: layers}},
+			ActiveTracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 1, Layers: layers}}},
 		}) >= MaxMessageBytes-300 {
 			break
 		}
@@ -439,6 +440,7 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 	})
 	defer func() { _ = cli2.Leave(context.Background(), nil) }()
 	cli2.tracks = []*piccolopb.Track{{TrackId: 1, Layers: layers}}
+	cli2.tracksSet = true
 	bigSubs := make([]*piccolopb.TrackSubscription, 20)
 	for i := range bigSubs {
 		bigSubs[i] = &piccolopb.TrackSubscription{SessionId: strings.Repeat("s", 100), TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}
@@ -471,4 +473,64 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 	require.Equal(t, uint32(12), gotSub.GetSubscriptions()[0].ParticipantId)
 	require.Equal(t, uint32(5), gotSub.GetSubscriptions()[0].TrackId)
 	require.Empty(t, gotSub.GetSubscriptions()[0].SessionId)
+}
+
+func TestResumeSendsEmptyTrackListAfterUnpublishWhileDisconnected(t *testing.T) {
+	c1, s1 := newPipePair()
+	c2, s2 := newPipePair()
+	allowDial2 := make(chan struct{})
+	dial2Started := make(chan struct{})
+	dials := 0
+	cli := NewClient(ClientConfig{
+		URL:      "wss://entry.example/signal/v2",
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+		Connector: funcConnector(func(ctx context.Context, _ string) (ReliableConn, *quicmedia.Conn, error) {
+			dials++
+			if dials == 1 {
+				return c1, nil, nil
+			}
+			close(dial2Started)
+			select {
+			case <-allowDial2:
+				return c2, nil, nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	go func() {
+		att := readMockReq(t, s1).GetAttach()
+		require.Nil(t, att.GetActiveTracks(), "initial Join before Publish leaves active_tracks unset")
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+
+	require.NoError(t, cli.Publish(context.Background(), []*piccolopb.Track{{
+		TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Layers: []*piccolopb.Layer{{Ssrc: 100}},
+	}}))
+	require.NotNil(t, readMockReq(t, s1).GetPublish())
+
+	// Simulate disconnect, unpublish all tracks while disconnected, then verify Resume sends non-nil empty TrackList.
+	_ = s1.Close()
+	_ = c1.Close()
+	select {
+	case <-dial2Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reconnect dial")
+	}
+	require.NoError(t, cli.Publish(context.Background(), nil))
+	close(allowDial2)
+
+	att2 := readMockReq(t, s2).GetAttach()
+	require.NotNil(t, att2)
+	require.NotNil(t, att2.GetActiveTracks(), "Resume after unpublishing all tracks must send explicit empty TrackList")
+	require.Empty(t, att2.GetActiveTracks().GetTracks())
+	sendMockEv(t, s2, &testSfuEvent{
+		Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r2"), Epoch: 1},
+	})
 }

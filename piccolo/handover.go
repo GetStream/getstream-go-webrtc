@@ -533,10 +533,16 @@ func (c *Client) dialAndAttach(
 	gen := c.gen
 	lnk.gen = gen
 	tracks := c.tracks
+	tracksSet := c.tracksSet
 	tracksRev := c.tracksRev
 	attSub, subsRev := c.buildAttachSubscribeLocked(resumeEpoch)
 	lnk.attachedSubsRev = subsRev
 	c.mu.Unlock()
+
+	var activeTracks *piccolopb.TrackList
+	if tracksSet || len(tracks) > 0 {
+		activeTracks = &piccolopb.TrackList{Tracks: tracks}
+	}
 
 	var att *piccolopb.Attach
 	if isJoin {
@@ -551,7 +557,7 @@ func (c *Client) dialAndAttach(
 			IncludeMetadata: c.cfg.IncludeMetadata,
 			E2Ee:            c.cfg.E2EE,
 			Codecs:          c.cfg.Codecs,
-			ActiveTracks:    tracks,
+			ActiveTracks:    activeTracks,
 			Subscribe:       attSub,
 		}
 	} else {
@@ -565,7 +571,7 @@ func (c *Client) dialAndAttach(
 			IncludeMetadata: c.cfg.IncludeMetadata,
 			E2Ee:            c.cfg.E2EE,
 			Codecs:          c.cfg.Codecs,
-			ActiveTracks:    tracks,
+			ActiveTracks:    activeTracks,
 			Subscribe:       attSub,
 		}
 	}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/quicvarint"
 )
 
 const (
@@ -162,7 +161,7 @@ func (s *FlowDatagramSender) pump() {
 // dropping the oldest queued frame when the bounded ring is full. Frames must be
 // 1..=MaxRTPDatagram bytes so ring slots stay bounded and reusable.
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
-	if s.flow > quicvarint.Max {
+	if s.flow > maxFlowID {
 		return ErrInvalidFlow
 	}
 	if len(frame) == 0 {
@@ -464,7 +463,7 @@ func (c *Conn) SendStats(r StatsReport) error {
 }
 
 func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
-	if flow > quicvarint.Max {
+	if flow > maxFlowID {
 		return false
 	}
 	select {
