@@ -279,6 +279,14 @@ func (c *Conn) EphemeralSender() *FlowDatagramSender {
 	return c.ephemTx
 }
 
+// RemoteAddr returns the peer address of the underlying QUIC connection, or nil in tunnel mode.
+func (c *Conn) RemoteAddr() net.Addr {
+	if c == nil || c.qc == nil {
+		return nil
+	}
+	return c.qc.RemoteAddr()
+}
+
 // Stats returns the underlying QUIC connection stats, or a zero value in tunnel mode.
 func (c *Conn) Stats() quic.ConnectionStats {
 	if c == nil || c.qc == nil {
@@ -341,6 +349,44 @@ func (c *Conn) SendRTCP(pkt []byte) bool {
 		return false
 	}
 	return c.enqueue(FlowRTCP, pkt)
+}
+
+// SendEphemeral queues one outbound FlowEphemeral (flow 3) frame without blocking,
+// dropping when the bounded queue is full. Works in both QUIC and tunnel mode.
+func (c *Conn) SendEphemeral(frame []byte) bool {
+	if len(frame) == 0 || len(frame) > MaxRTPDatagram {
+		return false
+	}
+	return c.enqueue(FlowEphemeral, frame)
+}
+
+// SendDatagram sends one unreliable FlowEphemeral (flow 3) frame without blocking,
+// returning ErrQueueFull when the outbound queue is full. Works in both QUIC and tunnel mode.
+func (c *Conn) SendDatagram(frame []byte) error {
+	select {
+	case <-c.doneCh:
+		return context.Canceled
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	default:
+	}
+	if len(frame) == 0 {
+		return ErrTruncated
+	}
+	if len(frame) > MaxRTPDatagram {
+		return ErrTooLong
+	}
+	if !c.SendEphemeral(frame) {
+		select {
+		case <-c.doneCh:
+			return context.Canceled
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		default:
+			return ErrQueueFull
+		}
+	}
+	return nil
 }
 
 // ErrQueueFull is returned by SendStats in tunnel mode when the outbound media queue is full.

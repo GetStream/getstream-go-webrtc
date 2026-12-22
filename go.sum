@@ -10,6 +10,8 @@ github.com/GetStream/protocol v1.50.1-0.20261222093415-9dde5a573687 h1:NGg736QXW
 github.com/GetStream/protocol v1.50.1-0.20261222093415-9dde5a573687/go.mod h1:jZALur2IoWnpcLnFzLtnFomgItt4SBHj+U1TjPYC114=
 github.com/GetStream/protocol v1.50.1-0.20261222121531-e4f0af1a960a h1:KqaxShFQg1M/mbSsqTv1qLqhTHqEI4QU8d7M+J7Tn7k=
 github.com/GetStream/protocol v1.50.1-0.20261222121531-e4f0af1a960a/go.mod h1:jZALur2IoWnpcLnFzLtnFomgItt4SBHj+U1TjPYC114=
+github.com/GetStream/protocol v1.50.1-0.20261222124830-ee72a488b582 h1:sGOiRSdqel0lWgSupBQN2DYakEA7zM/YkXEux5aK4Uk=
+github.com/GetStream/protocol v1.50.1-0.20261222124830-ee72a488b582/go.mod h1:jZALur2IoWnpcLnFzLtnFomgItt4SBHj+U1TjPYC114=
 github.com/RaveNoX/go-jsoncommentstrip v1.0.0/go.mod h1:78ihd09MekBnJnxpICcwzCMzGrKSKYe4AqU6PDYYpjk=
 github.com/apapsch/go-jsonmerge/v2 v2.0.0 h1:axGnT1gRIfimI7gJifB699GoE/oq+F2MU7Dml6nw9rQ=
 github.com/apapsch/go-jsonmerge/v2 v2.0.0/go.mod h1:lvDnEdqiQrp0O42VQGgmlKpxL1AP2+08jFMw88y4klk=

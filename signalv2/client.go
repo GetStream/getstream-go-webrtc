@@ -132,6 +132,38 @@ type ConnectionStateListener interface {
 	OnConnectionStateChanged(from, to ClientState)
 }
 
+// CustomEventListener is an optional Listener capability receiving app-defined
+// CustomEvent messages. Reliable events are serialized with other reliable
+// callbacks; unreliable events arrive over FlowEphemeral without blocking them.
+type CustomEventListener interface {
+	OnCustomEvent(ev *signalv2pb.CustomEvent)
+}
+
+const (
+	// MaxCustomEventName bounds CustomEvent.name in bytes (non-empty UTF-8).
+	MaxCustomEventName = 64
+	// MaxCustomEventData bounds reliable CustomEvent.data in bytes.
+	MaxCustomEventData = 4096
+	// MaxUnreliableCustomEventData bounds unreliable (FlowEphemeral) CustomEvent.data in bytes.
+	MaxUnreliableCustomEventData = 1100
+)
+
+// ValidateCustomEvent validates CustomEvent name and data bounds for reliable
+// or unreliable (FlowEphemeral) delivery.
+func ValidateCustomEvent(name string, data []byte, reliable bool) error {
+	if len(name) == 0 || len(name) > MaxCustomEventName || !utf8.ValidString(name) {
+		return fmt.Errorf("%w: invalid custom event name", ErrInvalid)
+	}
+	maxData := MaxUnreliableCustomEventData
+	if reliable {
+		maxData = MaxCustomEventData
+	}
+	if len(data) > maxData {
+		return fmt.Errorf("%w: custom event data size %d exceeds %d", ErrInvalid, len(data), maxData)
+	}
+	return nil
+}
+
 // NopListener is an embeddable no-op Listener implementation.
 type NopListener struct{}
 
@@ -343,8 +375,20 @@ func (b clientMediaBridge) OnEphemeral(frame []byte) {
 	if err != nil {
 		return
 	}
-	if act := ev.GetLiveState(); act != nil {
-		b.c.deliverLiveState(b.lnk, act)
+	switch p := ev.Payload.(type) {
+	case *signalv2pb.SfuEvent_LiveState:
+		if p.LiveState != nil {
+			b.c.deliverLiveState(b.lnk, p.LiveState)
+		}
+	case *signalv2pb.SfuEvent_CustomEvent:
+		if p.CustomEvent != nil && b.c.customLis != nil && ValidateCustomEvent(p.CustomEvent.Name, p.CustomEvent.Data, false) == nil {
+			b.c.mu.Lock()
+			stillActive := b.c.lnk == b.lnk && b.c.state != StateClosed
+			b.c.mu.Unlock()
+			if stillActive {
+				b.c.customLis.OnCustomEvent(p.CustomEvent)
+			}
+		}
 	}
 }
 
@@ -353,12 +397,13 @@ func (b clientMediaBridge) OnEphemeral(frame []byte) {
 // QUIC Flow 0–3 media forwarding, automatic reconnect/token refresh, and
 // make-before-break Migrate handover with rollback on target failure.
 type Client struct {
-	cfg      ClientConfig
-	store    *CallStateStore
-	listener Listener
-	deltaLis DeltaListener
-	connLis  ConnectionStateListener
-	wantSnap bool
+	cfg       ClientConfig
+	store     *CallStateStore
+	listener  Listener
+	deltaLis  DeltaListener
+	connLis   ConnectionStateListener
+	customLis CustomEventListener
+	wantSnap  bool
 
 	liveMu sync.Mutex // serializes LiveState seq comparison and OnLiveState delivery
 
@@ -424,12 +469,14 @@ func NewClient(cfg ClientConfig) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	deltaLis, hasDelta := l.(DeltaListener)
 	connLis, _ := l.(ConnectionStateListener)
+	customLis, _ := l.(CustomEventListener)
 	c := &Client{
 		cfg:           cfg,
 		store:         NewCallStateStore(),
 		listener:      l,
 		deltaLis:      deltaLis,
 		connLis:       connLis,
+		customLis:     customLis,
 		wantSnap:      hasStateSnapshotConsumer(l, hasDelta),
 		closedDone:    make(chan struct{}),
 		reconnectWake: make(chan struct{}, 1),
@@ -712,6 +759,59 @@ func (c *Client) SendStats(r quicmedia.StatsReport) error {
 		return ErrUnavailable
 	}
 	return lnk.media.SendStats(r)
+}
+
+// SendEvent sends a reliable CustomEvent over ReliableConn.
+func (c *Client) SendEvent(ctx context.Context, name string, data []byte) error {
+	if err := ValidateCustomEvent(name, data, true); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.state == StateClosed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	lnk := c.lnk
+	c.mu.Unlock()
+	if lnk == nil {
+		return ErrUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_CustomEvent{
+		CustomEvent: &signalv2pb.CustomEvent{Name: name, Data: data},
+	}})
+	if err != nil && !errors.Is(err, ErrInvalid) && ctx.Err() == nil {
+		c.retireAndReconnect(lnk)
+	}
+	return err
+}
+
+// SendUnreliableEvent sends a best-effort CustomEvent over FlowEphemeral
+// (QUIC datagram, or bounded lower-priority tunnel queue on TLS/TCP and WSS).
+func (c *Client) SendUnreliableEvent(name string, data []byte) bool {
+	if ValidateCustomEvent(name, data, false) != nil {
+		return false
+	}
+	c.mu.Lock()
+	if c.state == StateClosed {
+		c.mu.Unlock()
+		return false
+	}
+	lnk := c.lnk
+	c.mu.Unlock()
+	if lnk == nil || lnk.media == nil {
+		return false
+	}
+	var stackBuf [MaxUnreliableCustomEventData + MaxCustomEventName + 32]byte
+	raw, err := MarshalFrameInto(stackBuf[:0], &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_CustomEvent{
+		CustomEvent: &signalv2pb.CustomEvent{Name: name, Data: data},
+	}})
+	if err != nil {
+		return false
+	}
+	return lnk.media.SendEphemeral(raw)
 }
 
 func (c *Client) transitionLocked(to ClientState) bool {
@@ -1719,6 +1819,14 @@ func (c *Client) readLoop(lnk *clientLink) {
 		case *signalv2pb.SfuEvent_LiveState:
 			if p.LiveState != nil {
 				c.deliverLiveState(lnk, p.LiveState)
+			}
+		case *signalv2pb.SfuEvent_CustomEvent:
+			if p.CustomEvent != nil && c.customLis != nil && ValidateCustomEvent(p.CustomEvent.Name, p.CustomEvent.Data, true) == nil {
+				if !c.beginDispatch(lnk) {
+					continue
+				}
+				c.customLis.OnCustomEvent(p.CustomEvent)
+				c.endDispatch()
 			}
 		case *signalv2pb.SfuEvent_Migrate:
 			if p.Migrate != nil {

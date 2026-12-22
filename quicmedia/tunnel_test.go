@@ -48,15 +48,25 @@ func TestTunnelConnLifecycleAndFlows(t *testing.T) {
 	require.False(t, c.SendRTCP(nil))
 
 	require.NoError(t, c.SendStats(StatsReport{Seq: 1, Tracks: []TrackRxStats{{TrackID: 5, PlayedMs: 100}}}))
+	require.True(t, c.SendEphemeral([]byte("ephem-1")))
+	require.NoError(t, c.SendDatagram([]byte("ephem-2")))
+	require.ErrorIs(t, c.SendDatagram(nil), ErrTruncated)
+	require.ErrorIs(t, c.SendDatagram(make([]byte, MaxRTPDatagram+1)), ErrTooLong)
+	require.False(t, c.SendEphemeral(nil))
+	require.False(t, c.SendEphemeral(make([]byte, MaxRTPDatagram+1)))
 
 	mu.Lock()
-	require.Len(t, sent, 3)
+	require.Len(t, sent, 5)
 	require.Equal(t, byte(FlowRTP), sent[0][0])
 	require.Equal(t, rtp, sent[0][1:])
 	require.Equal(t, byte(FlowRTCP), sent[1][0])
 	require.Equal(t, rr, sent[1][1:])
 	require.Equal(t, byte(FlowStats), sent[2][0])
-	sentCopy := append([][]byte(nil), sent...)
+	require.Equal(t, byte(FlowEphemeral), sent[3][0])
+	require.Equal(t, []byte("ephem-1"), sent[3][1:])
+	require.Equal(t, byte(FlowEphemeral), sent[4][0])
+	require.Equal(t, []byte("ephem-2"), sent[4][1:])
+	sentCopy := append([][]byte(nil), sent[:3]...)
 	mu.Unlock()
 
 	// Non-blocking drop semantics when tunnelSend returns false.
@@ -65,6 +75,8 @@ func TestTunnelConnLifecycleAndFlows(t *testing.T) {
 	mu.Unlock()
 	require.False(t, c.SendRTP(rtp))
 	require.False(t, c.SendRTCP(rr))
+	require.False(t, c.SendEphemeral([]byte("drop")))
+	require.ErrorIs(t, c.SendDatagram([]byte("drop")), ErrQueueFull)
 	require.ErrorIs(t, c.SendStats(StatsReport{Seq: 2}), ErrQueueFull)
 
 	// Inbound HandleDatagram dispatches RTP, RTCP, QST1 (with RTT=0 & gen=42), and FlowEphemeral.
@@ -106,6 +118,8 @@ func TestTunnelConnLifecycleAndFlows(t *testing.T) {
 	mu.Unlock()
 	require.False(t, c.SendRTP(rtp))
 	require.False(t, c.SendRTCP(rr))
+	require.False(t, c.SendEphemeral([]byte("after")))
+	require.ErrorIs(t, c.SendDatagram([]byte("after")), context.Canceled)
 	require.ErrorIs(t, c.SendStats(StatsReport{Seq: 3}), context.Canceled)
 }
 

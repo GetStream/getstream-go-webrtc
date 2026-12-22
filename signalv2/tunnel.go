@@ -88,6 +88,13 @@ func (t *tunnelConn) Unwrap() ReliableConn {
 	return t.inner
 }
 
+// SendDatagram sends one unreliable FlowEphemeral (flow 3) frame over the
+// bounded lower-priority media tunnel queue, returning quicmedia.ErrQueueFull
+// when full.
+func (t *tunnelConn) SendDatagram(frame []byte) error {
+	return t.mc.SendDatagram(frame)
+}
+
 func (t *tunnelConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	buf := dst[:0]
 	for {
