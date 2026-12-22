@@ -15,11 +15,45 @@ import (
 
 const (
 	outQueueCap         = 64
+	ephemQueueCap       = 32
 	statsRefillInterval = time.Second
 	statsBurst          = 4
 	// RFC 9000 MinInitialPacketSize (1200) minus 1B header, 20B max CID, 16B AEAD tag.
 	defaultMinDatagramSize = 1163
 )
+
+type ephemRing struct {
+	slots [ephemQueueCap][]byte
+	head  int
+	count int
+}
+
+func (r *ephemRing) push(frame []byte) {
+	var idx int
+	if r.count == ephemQueueCap {
+		idx = r.head
+		r.head = (r.head + 1) % ephemQueueCap
+	} else {
+		idx = (r.head + r.count) % ephemQueueCap
+		r.count++
+	}
+	r.slots[idx] = append(r.slots[idx][:0], frame...)
+}
+
+func (r *ephemRing) pop(dst []byte) ([]byte, bool) {
+	if r.count == 0 {
+		return dst[:0], false
+	}
+	idx := r.head
+	r.head = (r.head + 1) % ephemQueueCap
+	r.count--
+	return append(dst[:0], r.slots[idx]...), true
+}
+
+func (r *ephemRing) reset() {
+	r.head = 0
+	r.count = 0
+}
 
 var dgramPool = sync.Pool{
 	New: func() any {
@@ -64,8 +98,9 @@ type EphemeralSink interface {
 }
 
 // FlowDatagramSender sends raw payloads prefixed with a fixed flow ID on a QUIC
-// connection using a non-blocking, drop-oldest (latest-value-wins) mailbox so
-// callers never stall when quic-go's send queue fills.
+// connection using a bounded, non-blocking, drop-oldest ring buffer so callers
+// never stall when quic-go's send queue fills while bursts of distinct events
+// are preserved in FIFO order.
 type FlowDatagramSender struct {
 	conn *quic.Conn
 	flow uint64
@@ -74,8 +109,7 @@ type FlowDatagramSender struct {
 	once   sync.Once
 	notify chan struct{}
 	mu     sync.Mutex
-	buf    []byte
-	has    bool
+	queue  ephemRing
 }
 
 // NewFlowDatagramSender creates a FlowDatagramSender bound to conn and flow.
@@ -108,28 +142,34 @@ func (s *FlowDatagramSender) pump() {
 			return
 		case <-s.notify:
 		}
-		s.mu.Lock()
-		if !s.has {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			s.mu.Lock()
+			var ok bool
+			local, ok = s.queue.pop(local)
 			s.mu.Unlock()
-			continue
-		}
-		local = append(local[:0], s.buf...)
-		s.has = false
-		s.mu.Unlock()
-		if s.flow < 64 && len(local) <= MaxRTPDatagram {
-			bp := dgramPool.Get().(*[]byte)
-			d := AppendFlowDatagram((*bp)[:0], s.flow, local)
-			_ = s.conn.SendDatagram(d)
-			*bp = d[:0]
-			dgramPool.Put(bp)
-		} else {
-			_ = s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, quicvarint.Len(s.flow)+len(local)), s.flow, local))
+			if !ok {
+				break
+			}
+			if s.flow < 64 && len(local) <= MaxRTPDatagram {
+				bp := dgramPool.Get().(*[]byte)
+				d := AppendFlowDatagram((*bp)[:0], s.flow, local)
+				_ = s.conn.SendDatagram(d)
+				*bp = d[:0]
+				dgramPool.Put(bp)
+			} else {
+				_ = s.conn.SendDatagram(AppendFlowDatagram(make([]byte, 0, quicvarint.Len(s.flow)+len(local)), s.flow, local))
+			}
 		}
 	}
 }
 
 // SendDatagram queues one unreliable flow-prefixed datagram without blocking,
-// overwriting any unsent older frame (drop-oldest).
+// dropping the oldest queued frame when the bounded ring is full.
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
 	if s.flow > quicvarint.Max {
 		return ErrInvalidFlow
@@ -143,8 +183,7 @@ func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
 	}
 	s.start()
 	s.mu.Lock()
-	s.buf = append(s.buf[:0], frame...)
-	s.has = true
+	s.queue.push(frame)
 	s.mu.Unlock()
 	select {
 	case s.notify <- struct{}{}:
@@ -224,8 +263,7 @@ type Conn struct {
 	gen         uint32
 	stats       statsGate
 	ephemNotify chan struct{}
-	ephemBuf    []byte
-	ephemHas    bool
+	ephemQueue  ephemRing
 	ephemTx     *FlowDatagramSender
 }
 
@@ -330,7 +368,7 @@ func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.mu.Lock()
 	c.sink = s
 	c.gen = gen
-	c.ephemHas = false
+	c.ephemQueue.reset()
 	c.stats.resetSeq()
 	c.mu.Unlock()
 }
@@ -471,7 +509,7 @@ func (c *Conn) Stop() {
 	c.once.Do(func() {
 		c.mu.Lock()
 		c.sink = nil
-		c.ephemHas = false
+		c.ephemQueue.reset()
 		c.mu.Unlock()
 		close(c.doneCh)
 		c.cancel()
@@ -597,8 +635,7 @@ func (c *Conn) handleEphemeral(pkt []byte) {
 		es.OnEphemeral(pkt)
 		return
 	}
-	c.ephemBuf = append(c.ephemBuf[:0], pkt...)
-	c.ephemHas = true
+	c.ephemQueue.push(pkt)
 	c.mu.Unlock()
 	select {
 	case c.ephemNotify <- struct{}{}:
@@ -617,26 +654,29 @@ func (c *Conn) ephemLoop() {
 			return
 		case <-c.ephemNotify:
 		}
-		c.mu.Lock()
-		if !c.ephemHas {
+		for {
+			select {
+			case <-c.doneCh:
+				return
+			case <-c.ctx.Done():
+				return
+			default:
+			}
+			c.mu.Lock()
+			es, ok := c.sink.(EphemeralSink)
+			if !ok {
+				c.ephemQueue.reset()
+				c.mu.Unlock()
+				break
+			}
+			var has bool
+			local, has = c.ephemQueue.pop(local)
 			c.mu.Unlock()
-			continue
+			if !has {
+				break
+			}
+			es.OnEphemeral(local)
 		}
-		es, ok := c.sink.(EphemeralSink)
-		if !ok {
-			c.ephemHas = false
-			c.mu.Unlock()
-			continue
-		}
-		local = append(local[:0], c.ephemBuf...)
-		c.ephemHas = false
-		c.mu.Unlock()
-		select {
-		case <-c.doneCh:
-			return
-		default:
-		}
-		es.OnEphemeral(local)
 	}
 }
 

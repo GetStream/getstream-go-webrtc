@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"math/big"
 	"sync"
 	"testing"
@@ -281,9 +282,15 @@ func TestEphemeralMailboxDoesNotBlockRTPAndDropsOldest(t *testing.T) {
 	require.NoError(t, cliConn.EphemeralSender().SendDatagram([]byte("first")))
 	<-sink.entered
 
-	// While OnEphemeral is blocked, send newer ephemeral frames and an RTP packet.
-	require.NoError(t, cliQC.SendDatagram(AppendFlowDatagram(nil, FlowEphemeral, []byte("stale"))))
-	require.NoError(t, cliQC.SendDatagram(AppendFlowDatagram(nil, FlowEphemeral, []byte("latest"))))
+	// Overflow the bounded ephemeral ring while OnEphemeral is blocked, and send an RTP packet.
+	total := ephemQueueCap + 2
+	for i := range total {
+		payload := []byte(fmt.Sprintf("ev-%02d", i))
+		if i == total-1 {
+			payload = []byte("latest")
+		}
+		require.NoError(t, cliQC.SendDatagram(AppendFlowDatagram(nil, FlowEphemeral, payload)))
+	}
 	rtp := []byte{0x80, DefaultPayloadType, 0x00, 0x01, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}
 	require.True(t, cliConn.SendRTP(rtp))
 
@@ -293,16 +300,44 @@ func TestEphemeralMailboxDoesNotBlockRTPAndDropsOldest(t *testing.T) {
 		return sink.rtps == 1
 	}, 2*time.Second, 10*time.Millisecond)
 
+	// Wait briefly for the reader loop to enqueue the burst into the ring before unblocking.
+	require.Eventually(t, func() bool {
+		srvConn.mu.Lock()
+		defer srvConn.mu.Unlock()
+		return srvConn.ephemQueue.count == ephemQueueCap
+	}, 2*time.Second, 5*time.Millisecond)
+
 	close(sink.release)
 	require.Eventually(t, func() bool {
 		sink.mu.Lock()
 		defer sink.mu.Unlock()
-		return len(sink.frames) == 2
+		return len(sink.frames) >= 2 && string(sink.frames[len(sink.frames)-1]) == "latest"
 	}, 2*time.Second, 10*time.Millisecond)
 	sink.mu.Lock()
 	require.Equal(t, []byte("first"), sink.frames[0])
-	require.Equal(t, []byte("latest"), sink.frames[1])
+	require.Equal(t, []byte("latest"), sink.frames[len(sink.frames)-1])
+	require.Equal(t, 1+ephemQueueCap, len(sink.frames))
+	// Oldest two frames (ev-00, ev-01) must have been evicted.
+	for _, f := range sink.frames[1:] {
+		require.NotEqual(t, []byte("ev-00"), f)
+		require.NotEqual(t, []byte("ev-01"), f)
+	}
 	sink.mu.Unlock()
+
+	// Verify a small burst of 4 distinct frames is preserved in FIFO order without clobbering.
+	burstSink := &recordingSink{}
+	srvConn.SetSink(burstSink, 2)
+	for _, name := range []string{"b0", "b1", "b2", "b3"} {
+		require.NoError(t, cliConn.EphemeralSender().SendDatagram([]byte(name)))
+	}
+	require.Eventually(t, func() bool {
+		burstSink.mu.Lock()
+		defer burstSink.mu.Unlock()
+		return len(burstSink.activities) == 4
+	}, 2*time.Second, 10*time.Millisecond)
+	burstSink.mu.Lock()
+	require.Equal(t, [][]byte{[]byte("b0"), []byte("b1"), []byte("b2"), []byte("b3")}, burstSink.activities)
+	burstSink.mu.Unlock()
 }
 
 type nopSink struct{}
