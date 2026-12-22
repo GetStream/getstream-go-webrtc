@@ -38,7 +38,7 @@ type recListener struct {
 	attached       []AttachedInfo
 	states         []CallSnapshot
 	sessionUpdates []*signalv2pb.SessionUpdate
-	activities     []*signalv2pb.LiveState
+	customEvents   []*signalv2pb.CustomEvent
 	closedCode     signalv2pb.CloseCode
 	closed         bool
 }
@@ -61,9 +61,9 @@ func (l *recListener) OnSessionUpdate(u *signalv2pb.SessionUpdate) {
 	l.mu.Unlock()
 }
 
-func (l *recListener) OnLiveState(a *signalv2pb.LiveState) {
+func (l *recListener) OnCustomEvent(ev *signalv2pb.CustomEvent) {
 	l.mu.Lock()
-	l.activities = append(l.activities, a)
+	l.customEvents = append(l.customEvents, ev)
 	l.mu.Unlock()
 }
 
@@ -211,14 +211,14 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Migrate{Migrate: &signalv2pb.Migrate{
 		Url: "sfu-bad", ResumeToken: []byte("res-mig"), DeadlineMs: 1000,
 	}}})
-	// LiveState still arrives on sfu-a after rollback, proving old link stayed alive!
-	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{
-		Seq: 1, DominantSpeakerId: 2,
+	// CustomEvent still arrives on sfu-a after rollback, proving old link stayed alive!
+	sendEv(t, srvA, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{CustomEvent: &signalv2pb.CustomEvent{
+		Name: "after.rollback", Data: []byte("2"),
 	}}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
 		defer lis.mu.Unlock()
-		return len(lis.activities) == 1 && cli.State() == StateAttached
+		return len(lis.customEvents) == 1 && cli.State() == StateAttached
 	}, 2*time.Second, 5*time.Millisecond)
 
 	// Migrate to healthy target completes make-before-break handover and closes old link.
@@ -1319,13 +1319,13 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 		return cli.State() == StateAttached
 	}, 2*time.Second, 10*time.Millisecond)
 	// Confirm the source link remains active after rollback.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{
-		Seq: 1, DominantSpeakerId: 7,
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{CustomEvent: &signalv2pb.CustomEvent{
+		Name: "after.rollback", Data: []byte("7"),
 	}}})
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
 		defer lis.mu.Unlock()
-		return len(lis.activities) == 1
+		return len(lis.customEvents) == 1
 	}, 2*time.Second, 10*time.Millisecond)
 	snap := cli.Snapshot()
 	require.Equal(t, uint32(1), snap.Epoch)
@@ -1759,42 +1759,6 @@ func TestCrossEpochSubscriptionRemapAndValidation(t *testing.T) {
 	require.Equal(t, uint32(42), gotSubs[0].ParticipantId)
 	require.Equal(t, uint32(1), gotSubs[0].TrackId)
 	require.Equal(t, uint32(640), gotSubs[0].Width)
-}
-
-func TestLiveStateZeroRejectedAndWraparoundOrdering(t *testing.T) {
-	lis := &recListener{}
-	c1, s1 := newPipePair()
-	cli := NewClient(ClientConfig{
-		URL:      "sfu-a:443",
-		Tokens:   staticToken("jwt"),
-		Listener: lis,
-		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
-			return c1, nil, nil
-		}),
-	})
-	defer func() { _ = cli.Leave(context.Background(), nil) }()
-	go func() {
-		_ = readMockReq(t, s1)
-		sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1, StateVersion: 1},
-		}})
-	}()
-	require.NoError(t, cli.Join(context.Background()))
-
-	// Seq 0 is rejected; 0xffffffff -> 1 wraps cleanly forward.
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: 0, DominantSpeakerId: 9}}})
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: ^uint32(0), DominantSpeakerId: 1}}})
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: ^uint32(0) - 1, DominantSpeakerId: 2}}})
-	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{LiveState: &signalv2pb.LiveState{Seq: 1, DominantSpeakerId: 3}}})
-	require.Eventually(t, func() bool {
-		lis.mu.Lock()
-		defer lis.mu.Unlock()
-		return len(lis.activities) == 2
-	}, 2*time.Second, 5*time.Millisecond)
-	lis.mu.Lock()
-	require.Equal(t, uint32(1), lis.activities[0].DominantSpeakerId)
-	require.Equal(t, uint32(3), lis.activities[1].DominantSpeakerId)
-	lis.mu.Unlock()
 }
 
 func TestDialQUICRejectsPeerWithoutDatagrams(t *testing.T) {

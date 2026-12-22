@@ -58,7 +58,7 @@ type Sink interface {
 }
 
 // EphemeralSink is an optional Sink capability for receiving unreliable,
-// drop-oldest FlowEphemeral (flow 3) datagrams (e.g., LiveState).
+// drop-oldest FlowEphemeral (flow 3) datagrams (e.g., unreliable CustomEvent).
 type EphemeralSink interface {
 	OnEphemeral(frame []byte)
 }

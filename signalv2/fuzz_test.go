@@ -13,26 +13,14 @@ import (
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 )
 
-func FuzzWireAndActivity(f *testing.F) {
-	f.Add([]byte{0x02, 0x08, 0x01}, uint32(1), uint8(3), true, uint8(31))
-	f.Add([]byte{}, uint32(0), uint8(0), false, uint8(0))
-	f.Add([]byte{0xff, 0xff, 0xff}, uint32((1<<24)-1), uint8(2), true, uint8(15))
-	f.Fuzz(func(t *testing.T, data []byte, pid uint32, q uint8, speaking bool, level uint8) {
+func FuzzWire(f *testing.F) {
+	f.Add([]byte{0x02, 0x08, 0x01})
+	f.Add([]byte{})
+	f.Add([]byte{0xff, 0xff, 0xff})
+	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = ReadVarintFrame(bufio.NewReader(bytes.NewReader(data)), nil)
 		_, _ = UnmarshalRequest(data)
 		_, _ = UnmarshalEvent(data)
-
-		packed := PackParticipantState(pid, q, speaking, level)
-		if pid > maxParticipantID {
-			if packed != 0 {
-				t.Fatalf("expected out-of-range pid %d rejected with 0, got %#x", pid, packed)
-			}
-			return
-		}
-		gotPID, gotQ, gotSpk, gotLvl := UnpackParticipantState(packed)
-		if gotPID != pid || gotQ != (q&0x03) || gotSpk != speaking || gotLvl != (level&0x1f) {
-			t.Fatalf("activity round-trip mismatch: got (%d,%d,%v,%d)", gotPID, gotQ, gotSpk, gotLvl)
-		}
 	})
 }
 

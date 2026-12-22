@@ -426,8 +426,8 @@ func TestMediaTunnelReservedFlowsIgnored(t *testing.T) {
 		for flow := byte(0x03); flow <= 0x07; flow++ {
 			_ = c2.WriteFrame(ctx, []byte{flow, 0xaa, 0xbb})
 		}
-		ev := &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{
-			LiveState: &signalv2pb.LiveState{Seq: 1, DominantSpeakerId: 9},
+		ev := &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
+			CustomEvent: &signalv2pb.CustomEvent{Name: "tunnel.ok", Data: []byte("9")},
 		}}
 		b, _ := MarshalFrame(ev)
 		_ = c2.WriteFrame(ctx, b)
@@ -437,7 +437,7 @@ func TestMediaTunnelReservedFlowsIgnored(t *testing.T) {
 	require.NoError(t, err)
 	ev, err := UnmarshalEvent(got)
 	require.NoError(t, err)
-	require.Equal(t, uint32(9), ev.GetLiveState().GetDominantSpeakerId())
+	require.Equal(t, "tunnel.ok", ev.GetCustomEvent().GetName())
 }
 
 func TestMediaTunnelCloseNeverDeadlocksWithBlockedWriter(t *testing.T) {

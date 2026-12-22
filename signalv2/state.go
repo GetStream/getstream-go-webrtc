@@ -513,9 +513,6 @@ func (s *CallStateStore) applyInboundLocked(upd *signalv2pb.InboundTracks) bool 
 			}
 			continue
 		}
-		if tr.ParticipantId > maxParticipantID {
-			continue
-		}
 		prev, exists := s.inbound[tr.ReceiverId]
 		if !exists && len(s.inbound) >= maxTrackedReceivers {
 			continue
@@ -824,7 +821,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			}
 		}
 		for _, id := range ch.RemovedParticipantIds {
-			if id == 0 || id > maxParticipantID {
+			if id == 0 {
 				continue
 			}
 			if prev, ok := s.byID[id]; ok {
@@ -843,7 +840,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			}
 		}
 		for _, p := range ch.Participants {
-			if p == nil || p.ParticipantId == 0 || p.ParticipantId > maxParticipantID {
+			if p == nil || p.ParticipantId == 0 {
 				continue
 			}
 			cur, exists := s.byID[p.ParticipantId]

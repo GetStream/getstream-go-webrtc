@@ -20,16 +20,13 @@ import (
 
 type stressListener struct {
 	NopListener
-	leaveAt    int // 0=none, 1=OnAttached, 2=OnSessionUpdate, 3=OnStateChanged, 4=OnLiveState
+	leaveAt    int // 0=none, 1=OnAttached, 2=OnSessionUpdate, 3=OnStateChanged, 4=OnCustomEvent
 	cli        atomic.Pointer[Client]
 	leaveOnce  sync.Once
 	mu         sync.Mutex
 	closed     bool
 	closedCnt  int
 	afterClose bool
-	lastLive   uint32
-	hasLive    bool
-	liveBad    bool
 }
 
 func (l *stressListener) maybeLeave(point int) {
@@ -69,14 +66,7 @@ func (l *stressListener) OnStateChanged(CallSnapshot) {
 	l.maybeLeave(3)
 }
 
-func (l *stressListener) OnLiveState(ls *signalv2pb.LiveState) {
-	l.mu.Lock()
-	if ls.Seq == 0 || (l.hasLive && int32(ls.Seq-l.lastLive) <= 0) {
-		l.liveBad = true
-	}
-	l.hasLive = true
-	l.lastLive = ls.Seq
-	l.mu.Unlock()
+func (l *stressListener) OnCustomEvent(*signalv2pb.CustomEvent) {
 	l.maybeLeave(4)
 }
 
@@ -193,8 +183,8 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 				}
 			}
 			for seq := uint32(1); seq <= 3; seq++ {
-				raw, mErr := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{
-					LiveState: &signalv2pb.LiveState{Seq: seq, DominantSpeakerId: 1},
+				raw, mErr := MarshalFrame(&signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
+					CustomEvent: &signalv2pb.CustomEvent{Name: "call.telemetry", Data: []byte{byte(seq)}},
 				}})
 				if mErr == nil {
 					_ = s1.WriteFrame(ctx, raw)
@@ -273,7 +263,6 @@ func TestStressLifecycleAndReentrancyStorm(t *testing.T) {
 		lis.mu.Lock()
 		require.False(t, lis.afterClose, "iter %d: callback fired after OnClosed", i)
 		require.Equal(t, 1, lis.closedCnt, "iter %d: expected OnClosed once", i)
-		require.False(t, lis.liveBad, "iter %d: invalid or out-of-order LiveState", i)
 		lis.mu.Unlock()
 	}
 
@@ -493,14 +482,9 @@ type slowLiveCountingListener struct {
 	bad     bool
 }
 
-func (l *slowLiveCountingListener) OnLiveState(ls *signalv2pb.LiveState) {
+func (l *slowLiveCountingListener) OnCustomEvent(*signalv2pb.CustomEvent) {
 	time.Sleep(5 * time.Millisecond)
 	l.mu.Lock()
-	if ls.Seq == 0 || (l.hasSeq && int32(ls.Seq-l.lastSeq) <= 0) {
-		l.bad = true
-	}
-	l.hasSeq = true
-	l.lastSeq = ls.Seq
 	l.count++
 	l.mu.Unlock()
 }
@@ -514,8 +498,8 @@ func (s *countingRTPSink) OnRTCP([]rtcp.Packet)            {}
 func (s *countingRTPSink) OnStats(quicmedia.StatsSnapshot) {}
 
 // TestStressMediaVsSlowEphemeralBackpressure floods 2,000+ RTP and 2,000+ Flow 3
-// LiveState datagrams while OnLiveState sleeps 5ms per call, verifying RTP keeps
-// flowing promptly and LiveState coalesces monotonically with zero seq == 0.
+// unreliable CustomEvent datagrams while OnCustomEvent sleeps 5ms per call,
+// verifying RTP keeps flowing promptly and Flow 3 coalesces heavily.
 func TestStressMediaVsSlowEphemeralBackpressure(t *testing.T) {
 	srvTLS, cliTLS := testQUICCert(t)
 	qln, err := quic.ListenAddr("127.0.0.1:0", srvTLS, &quic.Config{EnableDatagrams: true})
@@ -548,14 +532,10 @@ func TestStressMediaVsSlowEphemeralBackpressure(t *testing.T) {
 
 		rtp := []byte{0x80, quicmedia.DefaultPayloadType, 0x00, 0x01, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}
 		var dgram [256]byte
-		// Interleave 2,000 RTP packets with 2,000 Flow 3 LiveState frames (including invalid seq=0).
+		// Interleave 2,000 RTP packets with 2,000 Flow 3 unreliable CustomEvent frames.
 		for i := range 2000 {
-			seq := uint32(i + 1)
-			if i%100 == 0 {
-				seq = 0
-			}
-			raw, _ := MarshalFrameInto(dgram[:0], &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_LiveState{
-				LiveState: &signalv2pb.LiveState{Seq: seq, DominantSpeakerId: uint32(i)},
+			raw, _ := MarshalFrameInto(dgram[:0], &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CustomEvent{
+				CustomEvent: &signalv2pb.CustomEvent{Name: "call.telemetry", Data: []byte{byte(i)}},
 			}})
 			_ = qc.SendDatagram(quicmedia.AppendFlowDatagram(nil, quicmedia.FlowEphemeral, raw))
 			_ = qc.SendDatagram(quicmedia.AppendFlowDatagram(nil, quicmedia.FlowRTP, rtp))
@@ -587,15 +567,14 @@ func TestStressMediaVsSlowEphemeralBackpressure(t *testing.T) {
 		return ms.rtps.Load() >= 200
 	}, 2*time.Second, 5*time.Millisecond)
 	elapsed := time.Since(start)
-	require.Less(t, elapsed, time.Second, "RTP stalled behind slow OnLiveState: %v", elapsed)
+	require.Less(t, elapsed, time.Second, "RTP stalled behind slow OnCustomEvent: %v", elapsed)
 
 	require.Eventually(t, func() bool {
 		lis.mu.Lock()
 		defer lis.mu.Unlock()
 		return lis.count >= 1
-	}, 2*time.Second, 5*time.Millisecond, "expected at least one LiveState delivery")
+	}, 2*time.Second, 5*time.Millisecond, "expected at least one CustomEvent delivery")
 	lis.mu.Lock()
-	require.False(t, lis.bad, "received seq==0 or out-of-order LiveState")
 	// 2,000 frames sent in milliseconds while handler sleeps 5ms each: must have coalesced heavily.
 	require.GreaterOrEqual(t, lis.count, 1)
 	require.Less(t, lis.count, 400, "expected drop-oldest coalescing, got %d callbacks", lis.count)

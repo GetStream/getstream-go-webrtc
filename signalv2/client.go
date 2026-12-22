@@ -108,14 +108,12 @@ type TokenProvider interface {
 }
 
 // Listener receives Signal v2 events. OnAttached, OnStateChanged, OnSessionUpdate,
-// and OnClosed are delivered reliably in order; OnLiveState is ephemeral and may
-// drop stale ticks under loss (never out of order). Embed NopListener to
+// and OnClosed are delivered reliably in order. Embed NopListener to
 // implement only the callbacks you need.
 type Listener interface {
 	OnAttached(info AttachedInfo)
 	OnStateChanged(snap CallSnapshot)
 	OnSessionUpdate(update *signalv2pb.SessionUpdate)
-	OnLiveState(act *signalv2pb.LiveState)
 	OnClosed(code signalv2pb.CloseCode)
 }
 
@@ -170,7 +168,6 @@ type NopListener struct{}
 func (NopListener) OnAttached(AttachedInfo)                   {}
 func (NopListener) OnStateChanged(CallSnapshot)               {}
 func (NopListener) OnSessionUpdate(*signalv2pb.SessionUpdate) {}
-func (NopListener) OnLiveState(*signalv2pb.LiveState)         {}
 func (NopListener) OnClosed(signalv2pb.CloseCode)             {}
 
 type stateTransition struct {
@@ -376,10 +373,6 @@ func (b clientMediaBridge) OnEphemeral(frame []byte) {
 		return
 	}
 	switch p := ev.Payload.(type) {
-	case *signalv2pb.SfuEvent_LiveState:
-		if p.LiveState != nil {
-			b.c.deliverLiveState(b.lnk, p.LiveState)
-		}
 	case *signalv2pb.SfuEvent_CustomEvent:
 		if p.CustomEvent != nil && b.c.customLis != nil && ValidateCustomEvent(p.CustomEvent.Name, p.CustomEvent.Data, false) == nil {
 			b.c.mu.Lock()
@@ -404,8 +397,6 @@ type Client struct {
 	connLis   ConnectionStateListener
 	customLis CustomEventListener
 	wantSnap  bool
-
-	liveMu sync.Mutex // serializes LiveState seq comparison and OnLiveState delivery
 
 	mu                 sync.Mutex
 	dispatchCond       *sync.Cond
@@ -444,8 +435,6 @@ type Client struct {
 	lastSentWireSubs []*signalv2pb.TrackSubscription
 	lastSentValid    bool
 	reconnectWake    chan struct{}
-	hasLiveSeq       bool
-	lastLiveSeq      uint32
 	ctx              context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
@@ -826,27 +815,6 @@ func (c *Client) transitionLocked(to ClientState) bool {
 	return true
 }
 
-func (c *Client) deliverLiveState(lnk *clientLink, act *signalv2pb.LiveState) {
-	if act == nil || act.Seq == 0 {
-		return
-	}
-	c.liveMu.Lock()
-	defer c.liveMu.Unlock()
-	c.mu.Lock()
-	if c.lnk != lnk || c.state == StateClosed {
-		c.mu.Unlock()
-		return
-	}
-	if c.hasLiveSeq && int32(act.Seq-c.lastLiveSeq) <= 0 {
-		c.mu.Unlock()
-		return
-	}
-	c.hasLiveSeq = true
-	c.lastLiveSeq = act.Seq
-	c.mu.Unlock()
-	c.listener.OnLiveState(act)
-}
-
 // Join performs the initial cold Attach(Join) and starts the event loop.
 // Only valid from StateIdle.
 func (c *Client) Join(ctx context.Context) error {
@@ -960,8 +928,6 @@ func (c *Client) installLink(
 	}
 	c.lastSentValid = false
 	c.lastSentWireSubs = nil
-	c.hasLiveSeq = false
-	c.lastLiveSeq = 0
 	gen := lnk.gen
 	c.attachGen = gen
 	c.attachedAt = time.Now()
@@ -1816,10 +1782,6 @@ func (c *Client) readLoop(lnk *clientLink) {
 				c.listener.OnSessionUpdate(p.SessionUpdate)
 				c.endDispatch()
 			}
-		case *signalv2pb.SfuEvent_LiveState:
-			if p.LiveState != nil {
-				c.deliverLiveState(lnk, p.LiveState)
-			}
 		case *signalv2pb.SfuEvent_CustomEvent:
 			if p.CustomEvent != nil && c.customLis != nil && ValidateCustomEvent(p.CustomEvent.Name, p.CustomEvent.Data, true) == nil {
 				if !c.beginDispatch(lnk) {
@@ -1862,7 +1824,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 		c.mu.Unlock()
 		// Wait briefly for the winning Leave/finishClose to deliver OnClosed
 		// (bounded so re-entrant Leave inside a callback never deadlocks).
-		timer := time.NewTimer(500 * time.Millisecond)
+		timer := time.NewTimer(1 * time.Second)
 		select {
 		case <-done:
 			timer.Stop()

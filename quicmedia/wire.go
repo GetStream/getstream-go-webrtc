@@ -17,7 +17,7 @@ const (
 	FlowRTP       = 0
 	FlowRTCP      = 1
 	FlowStats     = 2
-	FlowEphemeral = 3 // Unreliable, drop-oldest ephemeral frames (e.g., LiveState).
+	FlowEphemeral = 3 // Unreliable, drop-oldest ephemeral frames (e.g., unreliable CustomEvent).
 
 	MinRTP             = 12
 	MaxRTPDatagram     = 1400

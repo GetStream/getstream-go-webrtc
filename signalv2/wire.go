@@ -37,7 +37,6 @@ const (
 	// MaxChunkBytes is the default CallState snapshot/delta chunk cap.
 	MaxChunkBytes = 4 * 1024
 
-	maxParticipantID            = (1 << 24) - 1 // LiveState entries pack participant_id in 24 bits.
 	maxConsecutiveControlFrames = 16
 	maxControlFramesPerWindow   = 64
 	controlFrameWindow          = time.Second
@@ -82,14 +81,14 @@ type ReliableConn interface {
 }
 
 // EphemeralSender is an optional unreliable, drop-oldest channel (QUIC Flow 3:
-// FlowEphemeral) for best-effort messages where newer ticks supersede older ones
-// (e.g., LiveState). Falls back to ReliableConn when unavailable (TCP/WSS).
+// FlowEphemeral) for best-effort messages where newer frames supersede older ones
+// (unreliable CustomEvent). Falls back to ReliableConn when unavailable (TCP/WSS).
 type EphemeralSender interface {
 	SendDatagram(frame []byte) error
 }
 
 // EphemeralReceiver is an optional unreliable, drop-oldest channel for receiving
-// best-effort messages (e.g., LiveState) on QUIC FlowEphemeral / WebTransport.
+// best-effort messages (unreliable CustomEvent) on QUIC FlowEphemeral / WebTransport.
 // ReceiveDatagram reuses dst[:0] when large enough for zero-alloc steady-state reads.
 type EphemeralReceiver interface {
 	ReceiveDatagram(ctx context.Context, dst []byte) ([]byte, error)
@@ -117,26 +116,6 @@ func ActionForCloseCode(code signalv2pb.CloseCode) CloseAction {
 	default:
 		return CloseTerminal
 	}
-}
-
-// PackParticipantState packs one active participant into the compact uint32 format
-// defined by signalv2.proto LiveState.participant_states.
-// Returns 0 if participantID exceeds the 24-bit protocol limit (0xFFFFFF).
-func PackParticipantState(participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) uint32 {
-	if participantID > maxParticipantID {
-		return 0
-	}
-	q := uint32(connQuality & 0x03)
-	s := uint32(0)
-	if isSpeaking {
-		s = 1
-	}
-	return (participantID << 8) | (q << 6) | (s << 5) | uint32(audioLevel&0x1f)
-}
-
-// UnpackParticipantState decodes one packed LiveState.participant_states value.
-func UnpackParticipantState(entry uint32) (participantID uint32, connQuality uint8, isSpeaking bool, audioLevel uint8) {
-	return entry >> 8, uint8((entry >> 6) & 0x03), (entry>>5)&1 != 0, uint8(entry & 0x1f)
 }
 
 // CloneTLS clones cfg (or creates a default TLS 1.3 config) with the given ALPNs.
@@ -593,24 +572,6 @@ func (c *ClientConn) ReadEvent(ctx context.Context) (*signalv2pb.SfuEvent, error
 	}
 	c.rxBuf = b[:0]
 	return UnmarshalEvent(b)
-}
-
-// ReceiveLiveState reads one unreliable LiveState event when supported, reusing c.ephemRxBuf.
-func (c *ClientConn) ReceiveLiveState(ctx context.Context) (*signalv2pb.LiveState, error) {
-	dr, ok := c.fc.(EphemeralReceiver)
-	if !ok {
-		return nil, ErrUnavailable
-	}
-	b, err := dr.ReceiveDatagram(ctx, c.ephemRxBuf[:0])
-	if err != nil {
-		return nil, err
-	}
-	c.ephemRxBuf = b[:0]
-	ev, err := UnmarshalEvent(b)
-	if err != nil {
-		return nil, err
-	}
-	return ev.GetLiveState(), nil
 }
 
 // Close closes the underlying ReliableConn.

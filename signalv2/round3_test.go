@@ -297,14 +297,14 @@ func TestRound3StagedEpochSnapshotAndPersistRemapAndStateInvariants(t *testing.T
 	require.True(t, d.PinsChanged)
 	require.Empty(t, d.Pins)
 
-	// 5. Participant IDs > 0xFFFFFF rejected in state store and PackParticipantState.
-	require.Equal(t, uint32(0), PackParticipantState(maxParticipantID+1, 3, true, 31))
+	// 5. Full uint32 participant IDs are accepted.
 	res, _, _ = s2.ApplyWithDelta(&signalv2pb.CallState{
 		Epoch: 7, Version: 3, IsSnapshot: true,
-		Participants: []*signalv2pb.Participant{{ParticipantId: maxParticipantID + 1, UserId: "bad"}},
+		Participants: []*signalv2pb.Participant{{ParticipantId: (1 << 24), UserId: "u-wide", SessionId: "s-wide"}},
 	})
 	require.Equal(t, ApplyCommitted, res)
-	require.Empty(t, s2.Snapshot().Participants)
+	require.Len(t, s2.Snapshot().Participants, 1)
+	require.Equal(t, uint32(1<<24), s2.Snapshot().Participants[0].ParticipantID)
 
 	// 6. Staged new-epoch snapshot sends remapped Subscribe immediately AND persists remapped ID.
 	c1, s1 := newPipePair()
