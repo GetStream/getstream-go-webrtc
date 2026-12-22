@@ -403,3 +403,20 @@ type statsChanSink struct{ ch chan StatsSnapshot }
 func (s statsChanSink) OnRTP([]byte)               {}
 func (s statsChanSink) OnRTCP([]rtcp.Packet)       {}
 func (s statsChanSink) OnStats(snap StatsSnapshot) { s.ch <- snap }
+
+func TestMaxDatagramSize(t *testing.T) {
+	var nilConn *Conn
+	require.Equal(t, 0, nilConn.MaxDatagramSize())
+	require.Equal(t, 0, (&Conn{}).MaxDatagramSize())
+
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	require.Greater(t, cliConn.MaxDatagramSize(), 0)
+	require.LessOrEqual(t, cliConn.MaxDatagramSize(), MaxRTPDatagram)
+	cliConn.recordDatagramErr(&quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1024})
+	require.Equal(t, 1024, cliConn.MaxDatagramSize())
+}

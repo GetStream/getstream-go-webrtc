@@ -58,6 +58,21 @@ type TrackRoute struct {
 	IsRTX         bool
 }
 
+// ResolvedMediaRoute is the zero-allocation resolved inbound media route
+// including negotiated track type, codec, and RTP payload classification
+// (primary / RTX / RED).
+type ResolvedMediaRoute struct {
+	ParticipantID uint32
+	TrackID       uint32
+	ReceiverID    uint32
+	LayerIndex    uint32
+	IsRTX         bool
+	IsRED         bool
+	TrackType     signalv2pb.TrackType
+	Codec         signalv2pb.CodecId
+	PayloadType   uint8
+}
+
 // InboundTrackView is a materialized subscriber downlink receiver binding.
 type InboundTrackView struct {
 	ReceiverID    uint32
@@ -76,6 +91,7 @@ type ParticipantView struct {
 	SessionID     string
 	Tracks        []*signalv2pb.Track
 	Metadata      *signalv2pb.ParticipantMetadata
+	hasTrackList  bool
 }
 
 // CallSnapshot is an immutable point-in-time materialized view of the call state.
@@ -121,6 +137,7 @@ type CallStateStore struct {
 	anonymous    uint32
 	pins         []uint32
 	byID         map[uint32]ParticipantView
+	bySession    map[string]uint32
 	inboundEpoch uint32
 	inbound      map[uint32]InboundTrackView
 	bySSRC       map[uint32]TrackRoute
@@ -147,6 +164,7 @@ type CallStateStore struct {
 func NewCallStateStore() *CallStateStore {
 	return &CallStateStore{
 		byID:        make(map[uint32]ParticipantView),
+		bySession:   make(map[string]uint32),
 		inbound:     make(map[uint32]InboundTrackView),
 		bySSRC:      make(map[uint32]TrackRoute),
 		snapDirty:   true,
@@ -180,6 +198,20 @@ func (s *CallStateStore) Version() uint32 {
 	return s.ver
 }
 
+func (s *CallStateStore) stateMeta() (epoch uint32, hasSnapshot, needsResync bool) {
+	s.mu.RLock()
+	epoch, hasSnapshot, needsResync = s.epoch, s.hasSnapshot, s.needsResync
+	s.mu.RUnlock()
+	return epoch, hasSnapshot, needsResync
+}
+
+func (s *CallStateStore) inboundEmpty() bool {
+	s.mu.RLock()
+	empty := len(s.inbound) == 0
+	s.mu.RUnlock()
+	return empty
+}
+
 // ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
 // Per-subscriber InboundTracks bindings take precedence over CallState
 // publisher SSRCs.
@@ -191,6 +223,122 @@ func (s *CallStateStore) ResolveSSRC(ssrc uint32) (TrackRoute, bool) {
 	r, ok := s.bySSRC[ssrc]
 	s.mu.RUnlock()
 	return r, ok
+}
+
+// ResolveSSRCMedia maps an inbound (ssrc, payloadType) pair to its full media
+// route classification (participant, track, receiver slot, codec, RTX/RED) with
+// zero heap allocations.
+//
+// When the track advertises explicit encodings, payloadType must match one of
+// payload_type (with PT 0 permitted only for PCMU), rtx_payload_type, or
+// red_payload_type. For Audio tracks with no explicit encodings, canonical SFU
+// Opus payload types (96 and 111) are accepted. If InboundTracks arrived before
+// the CallState snapshot, canonical audio PTs (96 and 111) are permitted with
+// TrackType Unspecified so 1-RTT audio is not dropped during migration.
+func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (ResolvedMediaRoute, bool) {
+	if ssrc == 0 {
+		return ResolvedMediaRoute{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	route, ok := s.bySSRC[ssrc]
+	if !ok {
+		return ResolvedMediaRoute{}, false
+	}
+	var track *signalv2pb.Track
+	if p, hasP := s.byID[route.ParticipantID]; hasP {
+		for _, tr := range p.Tracks {
+			if tr != nil && tr.TrackId == route.TrackID {
+				track = tr
+				break
+			}
+		}
+	}
+	if track == nil {
+		if route.ReceiverID != 0 && (payloadType == 96 || payloadType == 111) {
+			return ResolvedMediaRoute{
+				ParticipantID: route.ParticipantID,
+				TrackID:       route.TrackID,
+				ReceiverID:    route.ReceiverID,
+				LayerIndex:    route.LayerIndex,
+				IsRTX:         route.IsRTX,
+				TrackType:     signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED,
+				Codec:         signalv2pb.CodecId_CODEC_ID_OPUS,
+				PayloadType:   payloadType,
+			}, true
+		}
+		return ResolvedMediaRoute{}, false
+	}
+	if len(track.Encodings) > 0 {
+		pt32 := uint32(payloadType)
+		for _, enc := range track.Encodings {
+			if enc == nil {
+				continue
+			}
+			if (enc.PayloadType != 0 || enc.Codec == signalv2pb.CodecId_CODEC_ID_PCMU) && pt32 == enc.PayloadType {
+				return ResolvedMediaRoute{
+					ParticipantID: route.ParticipantID,
+					TrackID:       route.TrackID,
+					ReceiverID:    route.ReceiverID,
+					LayerIndex:    route.LayerIndex,
+					TrackType:     track.TrackType,
+					Codec:         enc.Codec,
+					PayloadType:   payloadType,
+				}, true
+			}
+			if enc.RtxPayloadType != 0 && pt32 == enc.RtxPayloadType {
+				return ResolvedMediaRoute{
+					ParticipantID: route.ParticipantID,
+					TrackID:       route.TrackID,
+					ReceiverID:    route.ReceiverID,
+					LayerIndex:    route.LayerIndex,
+					IsRTX:         true,
+					TrackType:     track.TrackType,
+					Codec:         enc.Codec,
+					PayloadType:   payloadType,
+				}, true
+			}
+			if enc.RedPayloadType != 0 && pt32 == enc.RedPayloadType {
+				return ResolvedMediaRoute{
+					ParticipantID: route.ParticipantID,
+					TrackID:       route.TrackID,
+					ReceiverID:    route.ReceiverID,
+					LayerIndex:    route.LayerIndex,
+					IsRTX:         route.IsRTX,
+					IsRED:         true,
+					TrackType:     track.TrackType,
+					Codec:         enc.Codec,
+					PayloadType:   payloadType,
+				}, true
+			}
+		}
+		return ResolvedMediaRoute{}, false
+	}
+	if track.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO {
+		if payloadType == 96 || payloadType == 111 {
+			return ResolvedMediaRoute{
+				ParticipantID: route.ParticipantID,
+				TrackID:       route.TrackID,
+				ReceiverID:    route.ReceiverID,
+				LayerIndex:    route.LayerIndex,
+				IsRTX:         route.IsRTX,
+				TrackType:     signalv2pb.TrackType_TRACK_TYPE_AUDIO,
+				Codec:         signalv2pb.CodecId_CODEC_ID_OPUS,
+				PayloadType:   payloadType,
+			}, true
+		}
+		return ResolvedMediaRoute{}, false
+	}
+	return ResolvedMediaRoute{
+		ParticipantID: route.ParticipantID,
+		TrackID:       route.TrackID,
+		ReceiverID:    route.ReceiverID,
+		LayerIndex:    route.LayerIndex,
+		IsRTX:         route.IsRTX,
+		TrackType:     track.TrackType,
+		Codec:         signalv2pb.CodecId_CODEC_ID_UNSPECIFIED,
+		PayloadType:   payloadType,
+	}, true
 }
 
 // InboundTrack looks up a downlink receiver slot binding by receiver_id.
@@ -265,6 +413,7 @@ func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, up
 	sessionChanged := sessionID != "" && s.sessionID != "" && sessionID != s.sessionID
 	if epochChanged {
 		s.byID = make(map[uint32]ParticipantView)
+		s.bySession = make(map[string]uint32)
 		s.pins = nil
 		s.total = 0
 		s.anonymous = 0
@@ -403,16 +552,22 @@ func (s *CallStateStore) Participant(id uint32) (ParticipantView, bool) {
 	return cloneParticipantView(p), true
 }
 
-// ParticipantBySession looks up a participant by SFU sessionID.
+// ParticipantBySession looks up a participant by SFU sessionID in O(1).
 func (s *CallStateStore) ParticipantBySession(sessionID string) (ParticipantView, bool) {
+	if sessionID == "" {
+		return ParticipantView{}, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, p := range s.byID {
-		if p.SessionID == sessionID {
-			return cloneParticipantView(p), true
-		}
+	id, ok := s.bySession[sessionID]
+	if !ok {
+		return ParticipantView{}, false
 	}
-	return ParticipantView{}, false
+	p, ok := s.byID[id]
+	if !ok || p.SessionID != sessionID {
+		return ParticipantView{}, false
+	}
+	return cloneParticipantView(p), true
 }
 
 // ForEachParticipant iterates over an immutable snapshot of committed
@@ -594,6 +749,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 			return ApplyRejected, false, CallStateDelta{}
 		}
 		s.byID = make(map[uint32]ParticipantView)
+		s.bySession = make(map[string]uint32)
 		s.pins = nil
 		s.total = 0
 		s.anonymous = 0
@@ -675,6 +831,9 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 				if len(prev.Tracks) > 0 {
 					routesDirty = true
 				}
+				if prev.SessionID != "" && s.bySession[prev.SessionID] == id {
+					delete(s.bySession, prev.SessionID)
+				}
 				delete(s.byID, id)
 				s.snapRebuild = true
 				s.snapDirtyIDs = s.snapDirtyIDs[:0]
@@ -692,6 +851,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 				s.truncated = true
 				continue
 			}
+			oldSessionID := cur.SessionID
 			if p.UserId != "" || !exists {
 				if exists && len(cur.Tracks) > 0 {
 					routesDirty = true
@@ -706,6 +866,7 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 				cur.Backstage = p.Backstage
 			}
 			if p.Tracks != nil {
+				cur.hasTrackList = true
 				routesDirty = true
 				if len(p.Tracks.Tracks) == 0 {
 					cur.Tracks = nil
@@ -790,6 +951,12 @@ func (s *CallStateStore) apply(cs *signalv2pb.CallState, wantDelta bool) (ApplyR
 				}
 			}
 			s.byID[p.ParticipantId] = cur
+			if oldSessionID != "" && oldSessionID != cur.SessionID && s.bySession[oldSessionID] == p.ParticipantId {
+				delete(s.bySession, oldSessionID)
+			}
+			if cur.SessionID != "" {
+				s.bySession[cur.SessionID] = p.ParticipantId
+			}
 			if !s.snapRebuild {
 				if len(s.snapDirtyIDs) >= maxSmallDirtyIDs {
 					s.snapRebuild = true

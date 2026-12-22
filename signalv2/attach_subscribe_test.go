@@ -456,6 +456,22 @@ func TestSubscribeValidationRulesAndAttachSizeGuard(t *testing.T) {
 		}})
 	}()
 	require.NoError(t, cli2.Join(context.Background()))
-	// Because Attach.subscribe was omitted, client sends Subscribe right after Attached.
-	require.NotNil(t, readMockReq(t, s1).GetSubscribe())
+	// Because Attach.subscribe was omitted and bigSubs are session_id-only,
+	// once the snapshot arrives the client resolves them and sends compact Subscribe.
+	sendMockEv(t, s1, &signalv2pb.SfuEvent{Payload: &signalv2pb.SfuEvent_CallState{
+		CallState: &signalv2pb.CallState{
+			Epoch: 1, Version: 1, IsSnapshot: true,
+			Participants: []*signalv2pb.Participant{{
+				ParticipantId: 12,
+				SessionId:     strings.Repeat("s", 100),
+				Tracks:        &signalv2pb.TrackList{Tracks: []*signalv2pb.Track{{TrackId: 5, TrackType: signalv2pb.TrackType_TRACK_TYPE_VIDEO}}},
+			}},
+		},
+	}})
+	gotSub := readMockReq(t, s1).GetSubscribe()
+	require.NotNil(t, gotSub)
+	require.Len(t, gotSub.GetSubscriptions(), len(bigSubs))
+	require.Equal(t, uint32(12), gotSub.GetSubscriptions()[0].ParticipantId)
+	require.Equal(t, uint32(5), gotSub.GetSubscriptions()[0].TrackId)
+	require.Empty(t, gotSub.GetSubscriptions()[0].SessionId)
 }

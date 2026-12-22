@@ -208,8 +208,16 @@ func trimRxBuf(b []byte) []byte {
 	return b[:0]
 }
 
+func (c *Client) wakeReconnect() {
+	select {
+	case c.reconnectWake <- struct{}{}:
+	default:
+	}
+}
+
 // NetworkChanged triggers an immediate make-before-break handover on the active
-// SFU URL (e.g., on Wi-Fi/5G interface roaming). It is a no-op when StateIdle or
+// SFU URL (e.g., on Wi-Fi/5G interface roaming), or wakes reconnect backoff
+// immediately when in StateReconnecting. It is a no-op when StateIdle or
 // already in StateHandover, and returns ErrClosed when StateClosed.
 func (c *Client) NetworkChanged(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -222,6 +230,10 @@ func (c *Client) NetworkChanged(ctx context.Context) error {
 	c.mu.Unlock()
 	if state == StateClosed {
 		return ErrClosed
+	}
+	if state == StateReconnecting {
+		c.wakeReconnect()
+		return nil
 	}
 	if state != StateAttached || lnk == nil || activeURL == "" {
 		return nil
@@ -658,6 +670,11 @@ func (c *Client) attachWithRetry(
 		}
 	}
 
+	// Drain any stale wake signal from an earlier StateAttached/StateIdle call.
+	select {
+	case <-c.reconnectWake:
+	default:
+	}
 	var lastErr error
 	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
 		if !skipBackoff && (attempt > 0 || !immediateFirst) {
@@ -666,12 +683,18 @@ func (c *Client) attachWithRetry(
 			case <-ctx.Done():
 				timer.Stop()
 				return ctx.Err()
+			case <-c.reconnectWake:
+				timer.Stop()
+				backoff = c.cfg.ReconnectBackoff
+				c.mu.Lock()
+				c.backoff = backoff
+				c.mu.Unlock()
 			case <-timer.C:
+				backoff = min(backoff*2, c.cfg.MaxBackoff)
+				c.mu.Lock()
+				c.backoff = backoff
+				c.mu.Unlock()
 			}
-			backoff = min(backoff*2, c.cfg.MaxBackoff)
-			c.mu.Lock()
-			c.backoff = backoff
-			c.mu.Unlock()
 		}
 		skipBackoff = false
 		if ctx.Err() != nil {

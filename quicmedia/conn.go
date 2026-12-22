@@ -2,8 +2,10 @@ package quicmedia
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -15,6 +17,8 @@ const (
 	outQueueCap         = 64
 	statsRefillInterval = time.Second
 	statsBurst          = 4
+	// RFC 9000 MinInitialPacketSize (1200) minus 1B header, 20B max CID, 16B AEAD tag.
+	defaultMinDatagramSize = 1163
 )
 
 var dgramPool = sync.Pool{
@@ -201,16 +205,17 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
 // FlowEphemeral (3) over one shared *quic.Conn without touching signaling stream 0.
 type Conn struct {
-	qc     *quic.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	slots  [outQueueCap][1 + MaxRTPDatagram]byte
-	lens   [outQueueCap]int
-	free   chan uint8
-	out    chan uint8
-	doneCh chan struct{}
-	once   sync.Once
-	wg     sync.WaitGroup
+	qc          *quic.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	slots       [outQueueCap][1 + MaxRTPDatagram]byte
+	lens        [outQueueCap]int
+	free        chan uint8
+	out         chan uint8
+	doneCh      chan struct{}
+	once        sync.Once
+	wg          sync.WaitGroup
+	maxDatagram atomic.Int64
 
 	mu          sync.Mutex
 	sink        Sink
@@ -259,6 +264,28 @@ func (c *Conn) Stats() quic.ConnectionStats {
 	return c.qc.ConnectionStats()
 }
 
+// MaxDatagramSize returns the maximum QUIC datagram payload size currently
+// permitted by the underlying connection, or 0 when datagrams are unavailable.
+func (c *Conn) MaxDatagramSize() int {
+	if c == nil || c.qc == nil || !c.qc.ConnectionState().SupportsDatagrams.Remote {
+		return 0
+	}
+	if v := c.maxDatagram.Load(); v > 0 {
+		return int(v)
+	}
+	return defaultMinDatagramSize
+}
+
+func (c *Conn) recordDatagramErr(err error) {
+	if err == nil {
+		return
+	}
+	var tooLarge *quic.DatagramTooLargeError
+	if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
+		c.maxDatagram.Store(tooLarge.MaxDatagramPayloadSize)
+	}
+}
+
 // SetSink binds or replaces the inbound consumer and resets per-attachment stats seq
 // while preserving the per-connection token bucket and single FINAL bypass budget.
 func (c *Conn) SetSink(s Sink, gen uint32) {
@@ -301,7 +328,9 @@ func (c *Conn) SendStats(r StatsReport) error {
 	if err != nil {
 		return err
 	}
-	return c.qc.SendDatagram(frame)
+	err = c.qc.SendDatagram(frame)
+	c.recordDatagramErr(err)
+	return err
 }
 
 func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
@@ -361,7 +390,7 @@ func (c *Conn) writeLoop() {
 		case <-c.ctx.Done():
 			return
 		case idx := <-c.out:
-			_ = c.qc.SendDatagram(c.slots[idx][:c.lens[idx]])
+			c.recordDatagramErr(c.qc.SendDatagram(c.slots[idx][:c.lens[idx]]))
 			c.free <- idx
 		}
 	}

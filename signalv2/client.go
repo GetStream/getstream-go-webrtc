@@ -90,6 +90,8 @@ type AttachedInfo struct {
 	StartedAtUnix     uint32
 	E2EEEnabled       bool
 	Generation        uint32
+	URL               string
+	MediaCapable      bool
 	Directives        *signalv2pb.Directives
 }
 
@@ -168,9 +170,63 @@ type ClientConfig struct {
 }
 
 type desiredSub struct {
-	sessionID string
-	trackType signalv2pb.TrackType
-	sub       *signalv2pb.TrackSubscription
+	sessionID   string
+	trackType   signalv2pb.TrackType
+	originEpoch uint32 // originating epoch for numeric-only intents (0 when session_id-backed or pre-epoch)
+	sub         *signalv2pb.TrackSubscription
+}
+
+func (d desiredSub) unresolved() desiredSub {
+	var sc *signalv2pb.TrackSubscription
+	if d.sub != nil {
+		sc = proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+		sc.ParticipantId = 0
+		sc.SessionId = ""
+		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+	}
+	return desiredSub{
+		sessionID:   d.sessionID,
+		trackType:   d.trackType,
+		originEpoch: 0,
+		sub:         sc,
+	}
+}
+
+func wireSubsEqual(a, b []*signalv2pb.TrackSubscription) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !proto.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveTrackOnParticipant(p ParticipantView, desiredTrackID uint32, desiredTrackType signalv2pb.TrackType) (uint32, signalv2pb.TrackType) {
+	if p.hasTrackList || len(p.Tracks) > 0 {
+		if desiredTrackID != 0 {
+			for _, tr := range p.Tracks {
+				if tr != nil && tr.TrackId == desiredTrackID {
+					tt := desiredTrackType
+					if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+						tt = tr.TrackType
+					}
+					return tr.TrackId, tt
+				}
+			}
+		}
+		if desiredTrackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+			for _, tr := range p.Tracks {
+				if tr != nil && tr.TrackType == desiredTrackType && tr.TrackId != 0 {
+					return tr.TrackId, desiredTrackType
+				}
+			}
+		}
+		return 0, desiredTrackType
+	}
+	return desiredTrackID, desiredTrackType
 }
 
 const (
@@ -189,24 +245,6 @@ func findTrackType(tracks []*signalv2pb.Track, trackID uint32) signalv2pb.TrackT
 		}
 	}
 	return signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
-}
-
-func resolveTrackID(tracks []*signalv2pb.Track, trackID uint32, trackType signalv2pb.TrackType) uint32 {
-	if trackID != 0 {
-		for _, tr := range tracks {
-			if tr != nil && tr.TrackId == trackID {
-				return tr.TrackId
-			}
-		}
-	}
-	if trackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
-		for _, tr := range tracks {
-			if tr != nil && tr.TrackType == trackType && tr.TrackId != 0 {
-				return tr.TrackId
-			}
-		}
-	}
-	return 0
 }
 
 type clientLink struct {
@@ -335,34 +373,37 @@ type Client struct {
 	transitionHead     int
 	pendingTransitions []stateTransition
 
-	state          ClientState
-	gen            uint32
-	attachGen      uint32
-	attempt        uint64
-	activeURL      string
-	sessionID      string
-	resume         []byte
-	lnk            *clientLink
-	migCancel      context.CancelFunc
-	handoverID     uint64
-	handoverTarget string
-	sourceDead     bool
-	attachedAt     time.Time
-	backoff        time.Duration
-	mediaSink      quicmedia.Sink
-	tracks         []*signalv2pb.Track
-	tracksRev      uint64
-	subs           []desiredSub
-	subsRev        uint64
-	userSubsRev    uint64
-	subsEpoch      uint32
-	subsSet        bool
-	subsNeedRemap  bool
-	hasLiveSeq     bool
-	lastLiveSeq    uint32
-	ctx            context.Context
-	cancel         context.CancelFunc
-	wg             sync.WaitGroup
+	state            ClientState
+	gen              uint32
+	attachGen        uint32
+	attempt          uint64
+	activeURL        string
+	sessionID        string
+	resume           []byte
+	lnk              *clientLink
+	migCancel        context.CancelFunc
+	handoverID       uint64
+	handoverTarget   string
+	sourceDead       bool
+	attachedAt       time.Time
+	backoff          time.Duration
+	mediaSink        quicmedia.Sink
+	tracks           []*signalv2pb.Track
+	tracksRev        uint64
+	subs             []desiredSub
+	subsRev          uint64
+	userSubsRev      uint64
+	subsEpoch        uint32
+	subsSet          bool
+	subsNeedRemap    bool
+	lastSentWireSubs []*signalv2pb.TrackSubscription
+	lastSentValid    bool
+	reconnectWake    chan struct{}
+	hasLiveSeq       bool
+	lastLiveSeq      uint32
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
 }
 
 // NewClient constructs a Client in StateIdle. Call Join to connect.
@@ -384,18 +425,19 @@ func NewClient(cfg ClientConfig) *Client {
 	deltaLis, hasDelta := l.(DeltaListener)
 	connLis, _ := l.(ConnectionStateListener)
 	c := &Client{
-		cfg:        cfg,
-		store:      NewCallStateStore(),
-		listener:   l,
-		deltaLis:   deltaLis,
-		connLis:    connLis,
-		wantSnap:   hasStateSnapshotConsumer(l, hasDelta),
-		closedDone: make(chan struct{}),
-		state:      StateIdle,
-		activeURL:  cfg.URL,
-		backoff:    cfg.ReconnectBackoff,
-		ctx:        ctx,
-		cancel:     cancel,
+		cfg:           cfg,
+		store:         NewCallStateStore(),
+		listener:      l,
+		deltaLis:      deltaLis,
+		connLis:       connLis,
+		wantSnap:      hasStateSnapshotConsumer(l, hasDelta),
+		closedDone:    make(chan struct{}),
+		reconnectWake: make(chan struct{}, 1),
+		state:         StateIdle,
+		activeURL:     cfg.URL,
+		backoff:       cfg.ReconnectBackoff,
+		ctx:           ctx,
+		cancel:        cancel,
 	}
 	c.dispatchCond = sync.NewCond(&c.mu)
 	return c
@@ -477,13 +519,11 @@ func (c *Client) dispatchCallState(lnk *clientLink, cs *signalv2pb.CallState) (c
 		res, epochChanged, delta = c.store.ApplyWithDelta(cs)
 		committed = res == ApplyCommitted
 		if committed {
-			c.backfillSubSessions(c.store.Epoch())
 			c.deltaLis.OnStateDelta(delta)
 		}
 	} else {
 		committed, epochChanged = c.store.Apply(cs)
 		if committed {
-			c.backfillSubSessions(c.store.Epoch())
 			if c.wantSnap {
 				c.listener.OnStateChanged(c.store.Snapshot())
 			}
@@ -592,11 +632,45 @@ func (c *Client) State() ClientState {
 	return c.state
 }
 
+// MediaCapable reports whether the active link supports QUIC media datagrams.
+func (c *Client) MediaCapable() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lnk != nil && c.lnk.media != nil && c.state != StateClosed
+}
+
+// Generation returns the committed attachment generation of the active link
+// (0 before attach). Failed handover attempts never advance it.
+func (c *Client) Generation() uint32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.attachGen
+}
+
+// MaxDatagramSize returns the maximum QUIC datagram payload size currently
+// permitted by the active QUIC link, or 0 when not connected over QUIC.
+func (c *Client) MaxDatagramSize() int {
+	c.mu.Lock()
+	lnk := c.lnk
+	closed := c.state == StateClosed
+	c.mu.Unlock()
+	if closed || lnk == nil || lnk.media == nil {
+		return 0
+	}
+	return lnk.media.MaxDatagramSize()
+}
+
 // Snapshot returns the latest committed materialized CallSnapshot.
 func (c *Client) Snapshot() CallSnapshot { return c.store.Snapshot() }
 
 // ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
 func (c *Client) ResolveSSRC(ssrc uint32) (TrackRoute, bool) { return c.store.ResolveSSRC(ssrc) }
+
+// ResolveSSRCMedia maps an inbound (ssrc, payloadType) pair to its full media
+// route classification with zero heap allocations.
+func (c *Client) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (ResolvedMediaRoute, bool) {
+	return c.store.ResolveSSRCMedia(ssrc, payloadType)
+}
 
 // InboundTrack looks up a downlink receiver slot binding by receiver_id.
 func (c *Client) InboundTrack(receiverID uint32) (InboundTrackView, bool) {
@@ -777,8 +851,15 @@ func (c *Client) installLink(
 	if activeURL != "" {
 		c.activeURL = activeURL
 	}
+	effectiveURL := c.activeURL
 	c.sessionID = att.SessionId
-	c.resume = append([]byte(nil), att.ResumeToken...)
+	if tok := att.Directives.GetResumeToken(); len(tok) > 0 {
+		c.resume = append([]byte(nil), tok...)
+	} else {
+		c.resume = append([]byte(nil), att.ResumeToken...)
+	}
+	c.lastSentValid = false
+	c.lastSentWireSubs = nil
 	c.hasLiveSeq = false
 	c.lastLiveSeq = 0
 	gen := lnk.gen
@@ -787,10 +868,11 @@ func (c *Client) installLink(
 	c.transitionLocked(StateAttached)
 	prevEpoch := c.store.Epoch()
 	epochChanged := prevEpoch != 0 && att.Epoch != 0 && att.Epoch != prevEpoch
+	sessionChanged := oldSessionID != "" && att.SessionId != "" && att.SessionId != oldSessionID
 	if c.subsSet && c.subsEpoch != 0 && att.Epoch != 0 && c.subsEpoch != att.Epoch {
 		epochChanged = true
 	}
-	if epochChanged && c.subsSet {
+	if (epochChanged || sessionChanged) && c.subsSet {
 		c.subsNeedRemap = true
 	}
 	c.mu.Unlock()
@@ -821,6 +903,8 @@ func (c *Client) installLink(
 		StartedAtUnix:     att.StartedAtUnix,
 		E2EEEnabled:       att.E2EeEnabled,
 		Generation:        gen,
+		URL:               effectiveURL,
+		MediaCapable:      lnk.media != nil,
 		Directives:        att.Directives,
 	})
 	c.endDispatch()
@@ -837,15 +921,10 @@ func (c *Client) installLink(
 	var stagedRemap bool
 	for _, cs := range staged {
 		committed, csEpochChanged := c.dispatchCallState(lnk, cs)
-		if committed && (csEpochChanged || cs.GetIsSnapshot()) {
-			c.mu.Lock()
-			if c.lnk == lnk && c.state != StateClosed {
-				if c.subsNeedRemap || csEpochChanged {
-					stagedRemap = true
-				}
-				c.subsNeedRemap = false
+		if committed {
+			if c.remapSubsOnCommit(lnk, csEpochChanged, c.store.Epoch()) {
+				stagedRemap = true
 			}
-			c.mu.Unlock()
 		}
 	}
 
@@ -868,52 +947,210 @@ func (c *Client) installLink(
 	return old, oldSessionID, true
 }
 
-func (c *Client) backfillSubSessions(epoch uint32) {
-	if epoch == 0 {
-		return
+// remapSubsOnCommit reconciles declarative subscription intents against a freshly
+// committed CallState snapshot or delta. It:
+//   - preserves unresolved session_id intents across snapshots and epoch changes,
+//   - retries unresolved intents and auto-rebinds same-epoch track replacements on deltas,
+//   - preserves numeric-only intents only when their originEpoch matches newEpoch,
+//   - keeps the existing desired slice untouched if the remapped Subscribe frame
+//     would exceed MaxMessageBytes.
+//
+// Returns true when resolved wire subscriptions may need transmission.
+func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch uint32) bool {
+	if newEpoch == 0 {
+		return false
+	}
+	storeEpoch, hasSnap, resync := c.store.stateMeta()
+	if storeEpoch != newEpoch {
+		return false
 	}
 	c.mu.Lock()
-	if !c.subsSet || (c.subsEpoch != 0 && c.subsEpoch != epoch) {
+	if !c.subsSet || c.state == StateClosed || (lnk != nil && c.lnk != lnk) {
 		c.mu.Unlock()
-		return
+		return false
 	}
+	fullRemap := epochChanged || c.subsNeedRemap
 	rev := c.subsRev
-	subs := append([]desiredSub(nil), c.subs...)
-	c.subsEpoch = epoch
+	intents := append([]desiredSub(nil), c.subs...)
+	if !fullRemap {
+		needsWork := false
+		for _, d := range intents {
+			if d.sub == nil {
+				continue
+			}
+			if d.sessionID == "" ||
+				(d.trackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && d.sub.TrackId != 0) ||
+				(d.sessionID != "" && (d.sub.ParticipantId == 0 || d.sub.TrackId == 0 || d.trackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED)) {
+				needsWork = true
+				break
+			}
+		}
+		if !needsWork {
+			c.mu.Unlock()
+			return false
+		}
+	}
 	c.mu.Unlock()
 
-	changed := false
-	for i := range subs {
-		if subs[i].sub == nil {
+	if !fullRemap {
+		canResolve := hasSnap && !resync
+		changed := false
+		resolvedChanged := false
+		next := make([]desiredSub, len(intents))
+		wire := make([]*signalv2pb.TrackSubscription, 0, len(intents))
+		for i, d := range intents {
+			if d.sub == nil {
+				next[i] = d
+				continue
+			}
+			sid := d.sessionID
+			tt := d.trackType
+			origEp := d.originEpoch
+			sub := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+
+			if sid == "" && sub.ParticipantId != 0 {
+				if p, ok := c.store.Participant(sub.ParticipantId); ok && p.SessionID != "" {
+					sid = p.SessionID
+					origEp = 0
+					changed = true
+				}
+			}
+			if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && sub.TrackId != 0 && sub.ParticipantId != 0 {
+				if p, ok := c.store.Participant(sub.ParticipantId); ok {
+					if ftt := findTrackType(p.Tracks, sub.TrackId); ftt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+						tt = ftt
+						changed = true
+					}
+				}
+			}
+			if canResolve && sid != "" {
+				if sub.ParticipantId == 0 || sub.TrackId == 0 {
+					if p, ok := c.store.ParticipantBySession(sid); ok {
+						rtid, rtt := resolveTrackOnParticipant(p, sub.TrackId, tt)
+						if rtid != 0 {
+							sub.ParticipantId = p.ParticipantID
+							sub.TrackId = rtid
+							sub.SessionId = ""
+							sub.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+							tt = rtt
+							origEp = 0
+							changed = true
+							resolvedChanged = true
+						}
+					}
+				} else if tt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+					// Same-epoch track replacement: if the bound track_id disappeared from
+					// the publisher's TrackList, rebind to the replacement of the same
+					// track_type (or park track_id = 0 until republished).
+					if p, ok := c.store.ParticipantBySession(sid); ok && (p.hasTrackList || len(p.Tracks) > 0) {
+						found := false
+						for _, tr := range p.Tracks {
+							if tr != nil && tr.TrackId == sub.TrackId {
+								found = true
+								break
+							}
+						}
+						if !found {
+							newTID, newTT := resolveTrackOnParticipant(p, 0, tt)
+							if newTID != 0 {
+								sub.ParticipantId = p.ParticipantID
+								sub.TrackId = newTID
+								tt = newTT
+							} else {
+								sub.TrackId = 0
+							}
+							changed = true
+							resolvedChanged = true
+						}
+					}
+				}
+			}
+			next[i] = desiredSub{sessionID: sid, trackType: tt, originEpoch: origEp, sub: sub}
+			if sub.ParticipantId != 0 && sub.TrackId != 0 {
+				wire = append(wire, sub)
+			}
+		}
+		if !changed {
+			return false
+		}
+		if resolvedChanged {
+			subReq := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
+				Subscribe: &signalv2pb.Subscribe{Subscriptions: wire},
+			}}
+			if subReq.SizeVT() > MaxMessageBytes {
+				return false
+			}
+		}
+		c.mu.Lock()
+		if c.subsRev == rev && c.state != StateClosed && (lnk == nil || c.lnk == lnk) {
+			c.subs = next
+			c.subsRev++
+			if resolvedChanged {
+				c.subsEpoch = newEpoch
+			}
+		}
+		c.mu.Unlock()
+		return resolvedChanged
+	}
+
+	if !hasSnap || resync {
+		return false
+	}
+	kept := make([]desiredSub, 0, len(intents))
+	wire := make([]*signalv2pb.TrackSubscription, 0, len(intents))
+	for _, d := range intents {
+		if d.sub == nil {
 			continue
 		}
-		var p ParticipantView
-		var ok bool
-		if subs[i].sessionID == "" && subs[i].sub.ParticipantId != 0 {
-			p, ok = c.store.Participant(subs[i].sub.ParticipantId)
-			if ok && p.SessionID != "" {
-				subs[i].sessionID = p.SessionID
-				changed = true
+		if d.sessionID == "" {
+			if d.originEpoch == newEpoch && d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
+				kept = append(kept, d)
+				wire = append(wire, d.sub)
 			}
-		} else if subs[i].trackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && subs[i].sessionID != "" {
-			p, ok = c.store.ParticipantBySession(subs[i].sessionID)
+			continue
 		}
-		if ok && subs[i].trackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && subs[i].sub.TrackId != 0 {
-			if tt := findTrackType(p.Tracks, subs[i].sub.TrackId); tt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
-				subs[i].trackType = tt
-				changed = true
-			}
+		p, ok := c.store.ParticipantBySession(d.sessionID)
+		if !ok {
+			kept = append(kept, d.unresolved())
+			continue
 		}
+		rtid, rtt := resolveTrackOnParticipant(p, d.sub.TrackId, d.trackType)
+		if rtid == 0 {
+			kept = append(kept, d.unresolved())
+			continue
+		}
+		sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+		sc.ParticipantId = p.ParticipantID
+		sc.TrackId = rtid
+		sc.SessionId = ""
+		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+		kept = append(kept, desiredSub{
+			sessionID:   d.sessionID,
+			trackType:   rtt,
+			originEpoch: 0,
+			sub:         sc,
+		})
+		wire = append(wire, sc)
 	}
-	if !changed {
-		return
+	subReq := &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
+		Subscribe: &signalv2pb.Subscribe{Subscriptions: wire},
+	}}
+	if subReq.SizeVT() > MaxMessageBytes {
+		return false
 	}
-	// Copy-on-write replacement so readers holding an older slice never race.
 	c.mu.Lock()
-	if c.subsRev == rev && c.subsEpoch == epoch {
-		c.subs = subs
+	if c.subsRev == rev && c.state != StateClosed && (lnk == nil || c.lnk == lnk) {
+		if epochChanged {
+			c.lastSentValid = false
+			c.lastSentWireSubs = nil
+		}
+		c.subs = kept
+		c.subsEpoch = newEpoch
+		c.subsRev++
+		c.subsNeedRemap = false
 	}
 	c.mu.Unlock()
+	return true
 }
 
 func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (wire []*signalv2pb.TrackSubscription, remapped []desiredSub) {
@@ -938,10 +1175,7 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 			}
 			if d.sessionID != "" {
 				if p, ok := c.store.ParticipantBySession(d.sessionID); ok {
-					resolvedTrackID := resolveTrackID(p.Tracks, d.sub.TrackId, d.trackType)
-					if resolvedTrackID == 0 {
-						resolvedTrackID = d.sub.TrackId
-					}
+					resolvedTrackID, _ := resolveTrackOnParticipant(p, d.sub.TrackId, d.trackType)
 					if resolvedTrackID != 0 {
 						sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
 						sc.ParticipantId = p.ParticipantID
@@ -953,27 +1187,31 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 					}
 				}
 			}
-			wire = append(wire, proto.Clone(d.sub).(*signalv2pb.TrackSubscription))
 			continue
 		}
 		if d.sessionID == "" {
+			if d.originEpoch != 0 && d.originEpoch == c.store.Epoch() && d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
+				sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
+				sc.SessionId = ""
+				sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
+				wire = append(wire, sc)
+				remapped = append(remapped, desiredSub{
+					originEpoch: d.originEpoch,
+					sub:         proto.Clone(sc).(*signalv2pb.TrackSubscription),
+				})
+			}
 			continue
 		}
 		p, ok := c.store.ParticipantBySession(d.sessionID)
 		if !ok {
+			// Preserve unresolved session_id intent across epoch changes.
+			remapped = append(remapped, d.unresolved())
 			continue
 		}
-		resolvedTrackID := resolveTrackID(p.Tracks, d.sub.TrackId, d.trackType)
+		resolvedTrackID, tt := resolveTrackOnParticipant(p, d.sub.TrackId, d.trackType)
 		if resolvedTrackID == 0 {
-			if d.sub.TrackId != 0 {
-				resolvedTrackID = d.sub.TrackId
-			} else {
-				continue
-			}
-		}
-		tt := d.trackType
-		if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
-			tt = findTrackType(p.Tracks, resolvedTrackID)
+			remapped = append(remapped, d.unresolved())
+			continue
 		}
 		sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
 		sc.ParticipantId = p.ParticipantID
@@ -982,15 +1220,19 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 		sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
 		wire = append(wire, sc)
 		remapped = append(remapped, desiredSub{
-			sessionID: d.sessionID,
-			trackType: tt,
-			sub:       proto.Clone(sc).(*signalv2pb.TrackSubscription),
+			sessionID:   d.sessionID,
+			trackType:   tt,
+			originEpoch: 0,
+			sub:         proto.Clone(sc).(*signalv2pb.TrackSubscription),
 		})
 	}
 	return wire, remapped
 }
 
 func (c *Client) allInboundBound(subs []*signalv2pb.TrackSubscription) bool {
+	if len(subs) == 0 {
+		return c.store.inboundEmpty()
+	}
 	for _, s := range subs {
 		if s == nil || s.ParticipantId == 0 || s.TrackId == 0 {
 			return false
@@ -1006,6 +1248,9 @@ func (c *Client) buildAttachSubscribeLocked(resumeEpoch uint32) (*signalv2pb.Sub
 	if !c.subsSet {
 		return nil, c.userSubsRev
 	}
+	if len(c.subs) == 0 {
+		return &signalv2pb.Subscribe{}, c.userSubsRev
+	}
 	out := make([]*signalv2pb.TrackSubscription, 0, len(c.subs))
 	for _, d := range c.subs {
 		if d.sub == nil {
@@ -1020,14 +1265,15 @@ func (c *Client) buildAttachSubscribeLocked(resumeEpoch uint32) (*signalv2pb.Sub
 			out = append(out, sc)
 			continue
 		}
-		if resumeEpoch != 0 && c.subsEpoch == resumeEpoch && d.sub.ParticipantId != 0 {
+		if resumeEpoch != 0 && d.originEpoch == resumeEpoch && d.sub.ParticipantId != 0 {
 			sc := proto.Clone(d.sub).(*signalv2pb.TrackSubscription)
 			sc.SessionId = ""
-			if sc.TrackType == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
-				sc.TrackType = d.trackType
-			}
+			sc.TrackType = signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED
 			out = append(out, sc)
 		}
+	}
+	if len(out) == 0 {
+		return nil, 0
 	}
 	return &signalv2pb.Subscribe{Subscriptions: out}, c.userSubsRev
 }
@@ -1060,16 +1306,20 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 	tracks := c.tracks
 	needSub := c.subsSet && !c.subsNeedRemap
 	remap := remapHint && c.subsEpoch != 0 && curEpoch != 0 && c.subsEpoch != curEpoch
-	if attachedTracksRev == ^uint64(0) && !remap {
+	if attachedTracksRev == ^uint64(0) && !remap && !remapHint {
 		needSub = false
 	}
 	var desired []desiredSub
 	var subsRev uint64
 	var userSubsRev uint64
+	var lastSentValid bool
+	var lastSentWire []*signalv2pb.TrackSubscription
 	if needSub {
 		desired = append([]desiredSub(nil), c.subs...)
 		subsRev = c.subsRev
 		userSubsRev = c.userSubsRev
+		lastSentValid = c.lastSentValid
+		lastSentWire = c.lastSentWireSubs
 	}
 	c.mu.Unlock()
 
@@ -1103,10 +1353,21 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 				c.subs = remapped
 				c.subsEpoch = newEpoch
 				c.subsRev++
+				subsRev = c.subsRev
+				c.lastSentValid = false
+				c.lastSentWireSubs = nil
+				lastSentValid = false
+				lastSentWire = nil
 			}
 			c.mu.Unlock()
 		}
 		if lnk.attachSentSubs && userSubsRev == lnk.attachedSubsRev && c.allInboundBound(subs) {
+			return
+		}
+		if len(subs) == 0 && c.store.inboundEmpty() {
+			return
+		}
+		if lastSentValid && wireSubsEqual(lastSentWire, subs) {
 			return
 		}
 		if err := ctx.Err(); err != nil {
@@ -1116,7 +1377,15 @@ func (c *Client) reconcileDesired(ctx context.Context, lnk *clientLink, attached
 			if !errors.Is(err, ErrInvalid) {
 				c.retireAndReconnect(lnk)
 			}
+			return
 		}
+		sentCopy := cloneSubs(subs)
+		c.mu.Lock()
+		if c.lnk == lnk && c.subsRev == subsRev {
+			c.lastSentWireSubs = sentCopy
+			c.lastSentValid = true
+		}
+		c.mu.Unlock()
 	}
 }
 
@@ -1214,26 +1483,121 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 	if sz := subReq.SizeVT(); sz > MaxMessageBytes {
 		return fmt.Errorf("%w: subscribe size %d exceeds %d", ErrInvalid, sz, MaxMessageBytes)
 	}
+	curEpoch, hasSnap, resync := c.store.stateMeta()
+	c.mu.Lock()
+	if c.state == StateClosed {
+		c.mu.Unlock()
+		return ErrClosed
+	}
+	inCrossEpochGap := c.subsNeedRemap || (c.subsSet && c.subsEpoch != 0 && curEpoch != c.subsEpoch)
+	prevIntents := c.subs
+	c.mu.Unlock()
+
 	desired := make([]desiredSub, len(cp))
+	wireCount := 0
 	for i, s := range cp {
+		var prevMatch *desiredSub
+		if inCrossEpochGap && s.ParticipantId != 0 {
+			for j := range prevIntents {
+				p := &prevIntents[j]
+				if p.sub != nil && p.sub.ParticipantId == s.ParticipantId && p.sub.TrackId == s.TrackId && p.sessionID != "" {
+					prevMatch = p
+					break
+				}
+			}
+			if prevMatch == nil {
+				for j := range prevIntents {
+					p := &prevIntents[j]
+					if p.sub != nil && p.sub.ParticipantId == s.ParticipantId && p.sessionID != "" {
+						prevMatch = p
+						break
+					}
+				}
+			}
+		}
 		sessID := s.SessionId
-		tt := s.TrackType
 		var p ParticipantView
 		var hasP bool
 		if s.ParticipantId != 0 {
 			p, hasP = c.store.Participant(s.ParticipantId)
-			if sessID == "" && hasP {
+		}
+		if sessID == "" {
+			if hasSnap && !resync {
+				if hasP && p.SessionID != "" {
+					sessID = p.SessionID
+				} else if prevMatch != nil {
+					sessID = prevMatch.sessionID
+				}
+			} else if prevMatch != nil {
+				sessID = prevMatch.sessionID
+			} else if hasP {
 				sessID = p.SessionID
 			}
-		} else if sessID != "" {
-			p, hasP = c.store.ParticipantBySession(sessID)
 		}
-		if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && hasP && s.TrackId != 0 {
-			tt = findTrackType(p.Tracks, s.TrackId)
+		tt := s.TrackType
+		if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+			if hasSnap && !resync {
+				if hasP && s.TrackId != 0 {
+					tt = findTrackType(p.Tracks, s.TrackId)
+				}
+				if tt == signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED && prevMatch != nil {
+					tt = prevMatch.trackType
+				}
+			} else if prevMatch != nil {
+				tt = prevMatch.trackType
+			} else if hasP && s.TrackId != 0 {
+				tt = findTrackType(p.Tracks, s.TrackId)
+			}
 		}
-		desired[i] = desiredSub{sessionID: sessID, trackType: tt, sub: s}
+		resolvedPID := s.ParticipantId
+		resolvedTID := s.TrackId
+		if hasSnap && !resync && sessID != "" && resolvedPID == 0 {
+			if ps, ok := c.store.ParticipantBySession(sessID); ok {
+				tid, rtt := resolveTrackOnParticipant(ps, resolvedTID, tt)
+				if tid != 0 {
+					resolvedPID = ps.ParticipantID
+					resolvedTID = tid
+					tt = rtt
+				}
+			}
+		} else if hasSnap && !resync && resolvedPID != 0 && resolvedTID == 0 && tt != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+			if hasP {
+				tid, rtt := resolveTrackOnParticipant(p, 0, tt)
+				if tid != 0 {
+					resolvedTID = tid
+					tt = rtt
+				}
+			}
+		} else if inCrossEpochGap && sessID != "" && hasSnap && !resync {
+			if ps, ok := c.store.ParticipantBySession(sessID); ok {
+				tid, rtt := resolveTrackOnParticipant(ps, resolvedTID, tt)
+				if tid != 0 {
+					resolvedPID = ps.ParticipantID
+					resolvedTID = tid
+					tt = rtt
+				} else {
+					resolvedPID = 0
+				}
+			}
+		}
+		compact := &signalv2pb.TrackSubscription{
+			ParticipantId: resolvedPID,
+			TrackId:       resolvedTID,
+			Rid:           s.Rid,
+			Width:         s.Width,
+			Height:        s.Height,
+			MaxFps:        s.MaxFps,
+		}
+		if resolvedPID != 0 && resolvedTID != 0 {
+			wireCount++
+		}
+		var originEpoch uint32
+		if sessID == "" {
+			originEpoch = curEpoch
+		}
+		desired[i] = desiredSub{sessionID: sessID, trackType: tt, originEpoch: originEpoch, sub: compact}
 	}
-	curEpoch := c.store.Epoch()
+	hasUnresolved := len(cp) > 0 && wireCount < len(cp)
 
 	c.mu.Lock()
 	if c.state == StateClosed {
@@ -1242,20 +1606,27 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 	}
 	c.subs = desired
 	c.subsRev++
+	sendRev := c.subsRev
 	c.userSubsRev++
-	c.subsEpoch = curEpoch
 	c.subsSet = true
-	c.subsNeedRemap = false
+	c.lastSentValid = false
+	c.lastSentWireSubs = nil
+	if hasUnresolved {
+		c.subsNeedRemap = true
+	} else {
+		c.subsEpoch = curEpoch
+		c.subsNeedRemap = false
+	}
 	lnk := c.lnk
 	c.mu.Unlock()
-	if lnk == nil {
+	if lnk == nil || hasUnresolved {
 		return nil
 	}
 	lnk.pubSubMu.Lock()
 	defer lnk.pubSubMu.Unlock()
 	c.mu.Lock()
 	latest := append([]desiredSub(nil), c.subs...)
-	isCurrent := c.lnk == lnk && c.state != StateClosed
+	isCurrent := c.lnk == lnk && c.state != StateClosed && !c.subsNeedRemap && c.subsRev == sendRev
 	c.mu.Unlock()
 	if !isCurrent {
 		return nil
@@ -1267,10 +1638,20 @@ func (c *Client) Subscribe(ctx context.Context, subs []*signalv2pb.TrackSubscrip
 	err := c.sendReq(ctx, lnk, &signalv2pb.SfuRequest{Payload: &signalv2pb.SfuRequest_Subscribe{
 		Subscribe: &signalv2pb.Subscribe{Subscriptions: wire},
 	}})
-	if err != nil && !errors.Is(err, ErrInvalid) {
-		c.retireAndReconnect(lnk)
+	if err != nil {
+		if !errors.Is(err, ErrInvalid) {
+			c.retireAndReconnect(lnk)
+		}
+		return err
 	}
-	return err
+	sentCopy := cloneSubs(wire)
+	c.mu.Lock()
+	if c.lnk == lnk && c.subsRev == sendRev {
+		c.lastSentWireSubs = sentCopy
+		c.lastSentValid = true
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 func (c *Client) sendReq(ctx context.Context, lnk *clientLink, req *signalv2pb.SfuRequest) error {
@@ -1312,15 +1693,8 @@ func (c *Client) readLoop(lnk *clientLink) {
 		switch p := ev.Payload.(type) {
 		case *signalv2pb.SfuEvent_CallState:
 			committed, epochChanged := c.dispatchCallState(lnk, p.CallState)
-			if committed && (epochChanged || p.CallState.GetIsSnapshot()) {
-				c.mu.Lock()
-				var needRemap bool
-				if c.lnk == lnk && c.state != StateClosed {
-					needRemap = epochChanged || c.subsNeedRemap
-					c.subsNeedRemap = false
-				}
-				c.mu.Unlock()
-				if needRemap {
+			if committed {
+				if c.remapSubsOnCommit(lnk, epochChanged, c.store.Epoch()) {
 					c.reconcileDesired(c.ctx, lnk, ^uint64(0), true)
 				}
 			}
