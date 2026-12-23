@@ -1,9 +1,11 @@
 package rtc
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
+	"github.com/pion/webrtc/v4"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/bytebufferpool"
 )
@@ -74,4 +76,39 @@ func TestRTCStatsWithoutTracing(t *testing.T) {
 	var arr []json.RawMessage
 	require.NoError(t, json.Unmarshal(rtcstatsBuffer.Bytes(), &arr))
 	require.Empty(t, arr, "should have no tracing events")
+}
+
+type stubAudioPlayoutProvider struct {
+	stats *webrtc.AudioPlayoutStats
+}
+
+func (p stubAudioPlayoutProvider) GetAudioPlayoutStats() *webrtc.AudioPlayoutStats {
+	return p.stats
+}
+
+func TestAudioPlayoutStatsIncludedInReportRtcStats(t *testing.T) {
+	t.Parallel()
+
+	fake, url := startFakeSFU(t)
+	call := GetDummyCall(t, "dummy-playout-user", true)
+	pointCallAtSFU(t, call, url)
+	call.cc.audioPlayoutStatsProviders = []AudioPlayoutStatsProvider{
+		stubAudioPlayoutProvider{stats: nil},
+		stubAudioPlayoutProvider{stats: &webrtc.AudioPlayoutStats{
+			ID:                   "media-playout-1",
+			Type:                 webrtc.StatsType("media-playout"),
+			Kind:                 "audio",
+			TotalSamplesDuration: 1.5,
+			TotalSamplesCount:    72000,
+		}},
+	}
+
+	require.NoError(t, call.reportRtcStats(context.Background()))
+	reqs := fake.snapshot()
+	require.Len(t, reqs, 1)
+	recs := records(getStatsPayloads(t, reqs[0].RtcStats))
+	rec, ok := recs["media-playout-1"]
+	require.True(t, ok, "expected media-playout-1 in emitted rtcstats")
+	require.Equal(t, 1.5, rec["totalSamplesDuration"])
+	require.Equal(t, float64(72000), rec["totalSamplesCount"])
 }
