@@ -27,11 +27,31 @@ const (
 	stableAttachDuration   = 5 * time.Second
 )
 
+// TransportMode selects which transport(s) DefaultConnector attempts.
+type TransportMode uint8
+
+const (
+	TransportAuto TransportMode = iota
+	TransportQUIC
+	TransportTCP
+	TransportWSS
+)
+
+// StaticToken is a TokenProvider that returns a defensive copy of a fixed token.
+type StaticToken []byte
+
+// Token returns a copy of t.
+func (t StaticToken) Token(context.Context) ([]byte, error) {
+	return append([]byte(nil), t...), nil
+}
+
 // DefaultConnector dials QUIC (ALPN "stream-sfu-v2"), then TLS/TCP (ALPN "stream-sfu-v2"),
 // then binary WSS (ALPN "http/1.1" on WSPath) on the same host:port.
+// Set Transport to pin a single transport instead of cascading.
 type DefaultConnector struct {
-	TLS    *tls.Config
-	WSPath string // default "/signal/v2"
+	TLS       *tls.Config
+	WSPath    string // default "/signal/v2"
+	Transport TransportMode
 }
 
 func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL string, wsOnly bool, err error) {
@@ -156,8 +176,27 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		return fc, mc, nil
 	}
 
-	if wsOnly {
+	dialTCP := func(tCtx context.Context) (ReliableConn, *quicmedia.Conn, error) {
+		cc, tErr := DialTCP(tCtx, hostPort, tlsCfg)
+		if tErr != nil {
+			return nil, nil, tErr
+		}
+		fc, mc := WrapMediaTunnel(context.Background(), cc.ReliableConn())
+		return fc, mc, nil
+	}
+
+	if d.Transport == TransportWSS || wsOnly {
 		return dialWS()
+	}
+	if d.Transport == TransportTCP {
+		return dialTCP(ctx)
+	}
+	if d.Transport == TransportQUIC {
+		cc, qc, qErr := DialQUIC(ctx, hostPort, tlsCfg)
+		if qErr != nil {
+			return nil, nil, qErr
+		}
+		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 
 	qCtx, qCancel := context.WithTimeout(ctx, attemptTimeout)
@@ -171,10 +210,9 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 	}
 
 	tCtx, tCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, err = DialTCP(tCtx, hostPort, tlsCfg)
+	fc, mc, err := dialTCP(tCtx)
 	tCancel()
 	if err == nil {
-		fc, mc := WrapMediaTunnel(context.Background(), cc.ReliableConn())
 		return fc, mc, nil
 	}
 	if ctx.Err() != nil {

@@ -405,22 +405,38 @@ func (c *tcpFrameConn) Close() error { return c.conn.Close() }
 type gobwasWSConn struct {
 	conn         net.Conn
 	br           *bufio.Reader
+	state        ws.State
 	writeMu      sync.Mutex
 	writeErr     error
 	ctrlWinStart time.Time
 	ctrlWinCount int
 }
 
-// NewGobwasWSConn wraps a client-side WebSocket net.Conn (dialed with gobwas/ws)
-// as a ReliableConn, replying to Ping control frames automatically.
-func NewGobwasWSConn(conn net.Conn, br *bufio.Reader) ReliableConn {
+func newGobwasWSConn(conn net.Conn, br *bufio.Reader, state ws.State) ReliableConn {
 	if br == nil {
 		br = bufio.NewReaderSize(conn, 8192)
 	}
-	return &gobwasWSConn{conn: conn, br: br}
+	return &gobwasWSConn{conn: conn, br: br, state: state}
 }
 
-func (c *gobwasWSConn) Transport() string    { return "ws" }
+// NewGobwasWSConn wraps a client-side WebSocket net.Conn (dialed with gobwas/ws)
+// as a ReliableConn, replying to Ping control frames automatically.
+func NewGobwasWSConn(conn net.Conn, br *bufio.Reader) ReliableConn {
+	return newGobwasWSConn(conn, br, ws.StateClientSide)
+}
+
+// NewGobwasWSServerConn wraps a server-side WebSocket net.Conn (upgraded with
+// gobwas/ws) as a ReliableConn, sharing the same frame/control handling as clients.
+func NewGobwasWSServerConn(conn net.Conn, br *bufio.Reader) ReliableConn {
+	return newGobwasWSConn(conn, br, ws.StateServerSide)
+}
+
+func (c *gobwasWSConn) Transport() string {
+	if c.state == ws.StateServerSide {
+		return "wss"
+	}
+	return "ws"
+}
 func (c *gobwasWSConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
@@ -429,7 +445,7 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 		c.conn.SetReadDeadline,
 		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
 		func() ([]byte, error) {
-			ctrlHandler := wsutil.ControlFrameHandler(c.conn, ws.StateClientSide)
+			ctrlHandler := wsutil.ControlFrameHandler(c.conn, c.state)
 			ctrlCount := 0
 			controlHandler := func(h ws.Header, r io.Reader) error {
 				ctrlCount++
@@ -459,6 +475,11 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				}
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
+				if h.OpCode == ws.OpClose {
+					_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+					_ = ctrlHandler(h, bytes.NewReader(payload))
+					return io.EOF
+				}
 				if c.writeErr != nil {
 					return c.writeErr
 				}
@@ -471,7 +492,7 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 			}
 			rd := &wsutil.Reader{
 				Source:          c.br,
-				State:           ws.StateClientSide,
+				State:           c.state,
 				CheckUTF8:       false,
 				SkipHeaderCheck: false,
 				OnIntermediate:  controlHandler,
@@ -514,7 +535,7 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 		dl = ctxDL
 	}
 	_ = c.conn.SetWriteDeadline(dl)
-	if err := wsutil.WriteClientBinary(c.conn, frame); err != nil {
+	if err := wsutil.WriteMessage(c.conn, c.state, ws.OpBinary, frame); err != nil {
 		c.writeErr = err
 		return err
 	}

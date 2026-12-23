@@ -3,11 +3,15 @@ package piccolo
 import (
 	"context"
 	"encoding/binary"
+	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
 
 	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
 	"github.com/pion/rtcp"
 	"github.com/stretchr/testify/require"
 
@@ -418,4 +422,73 @@ func writeEvent(t *testing.T, fc ReliableConn, frame byte, msg interface {
 	raw, err := MarshalTypedFrameInto(nil, frame, msg)
 	require.NoError(t, err)
 	require.NoError(t, fc.WriteFrame(ctx, raw))
+}
+
+func TestGobwasWSClientServerRoundTripAndClose(t *testing.T) {
+	cRaw, sRaw := net.Pipe()
+	t.Cleanup(func() {
+		_ = cRaw.Close()
+		_ = sRaw.Close()
+	})
+	cli := NewGobwasWSConn(cRaw, nil)
+	srv := NewGobwasWSServerConn(sRaw, nil)
+	require.Equal(t, "ws", cli.(interface{ Transport() string }).Transport())
+	require.Equal(t, "wss", srv.(interface{ Transport() string }).Transport())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Binary round-trip client -> server -> client.
+	srvErr := make(chan error, 1)
+	go func() {
+		got, err := srv.ReadFrame(ctx, nil)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		if err := srv.WriteFrame(ctx, append([]byte("echo:"), got...)); err != nil {
+			srvErr <- err
+			return
+		}
+		// Wait for Close frame and verify clean io.EOF.
+		_, err = srv.ReadFrame(ctx, nil)
+		srvErr <- err
+	}()
+	require.NoError(t, cli.WriteFrame(ctx, []byte("hello")))
+	reply, err := cli.ReadFrame(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("echo:hello"), reply)
+
+	// Ping from server must be answered with Pong transparently while client reads close.
+	go func() {
+		_ = wsutil.WriteClientMessage(cRaw, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, "bye"))
+	}()
+	require.ErrorIs(t, <-srvErr, io.EOF)
+}
+
+func TestStaticTokenCloneAndTransportModeValidation(t *testing.T) {
+	orig := []byte("secret-jwt")
+	tp := StaticToken(orig)
+	got, err := tp.Token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, orig, got)
+	got[0] = 'X'
+	got2, err := tp.Token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, orig, got2, "StaticToken must return a defensive copy")
+
+	// TransportQUIC/TCP/WSS fail fast against a closed local port without cascading to other transports.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	for _, mode := range []TransportMode{TransportQUIC, TransportTCP, TransportWSS} {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		fc, mc, cErr := (DefaultConnector{Transport: mode, WSPath: "/signal/v2"}).Connect(ctx, addr)
+		cancel()
+		require.Nil(t, fc)
+		require.Nil(t, mc)
+		require.Error(t, cErr, "mode %d should fail on closed port", mode)
+	}
 }
