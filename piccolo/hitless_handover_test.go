@@ -184,8 +184,8 @@ func TestHitlessHandoverOverlapDownlinkAndUplinkBicast(t *testing.T) {
 		return nAtt == 2 && cli.Generation() == 2 && cli.State() == StateAttached
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// Uplink bicast: first 3 RTP packets hit BOTH sfu-a and sfu-b; 4th hits only sfu-b.
-	for seq := uint16(1); seq <= 4; seq++ {
+	// Uplink bicast: first 8 RTP packets (~160ms @ 20ms) hit BOTH sfu-a and sfu-b; 9..10 hit only sfu-b.
+	for seq := uint16(1); seq <= 10; seq++ {
 		require.True(t, cli.SendRTP(makeTestRTP(seq, uint32(seq)*960, 0xAAAA)))
 	}
 	require.Eventually(t, func() bool {
@@ -195,7 +195,7 @@ func TestHitlessHandoverOverlapDownlinkAndUplinkBicast(t *testing.T) {
 		srvB.mu.Lock()
 		nB := len(srvB.rtps)
 		srvB.mu.Unlock()
-		return nA == 3 && nB == 4
+		return nA == 8 && nB == 10
 	}, 2*time.Second, 5*time.Millisecond)
 
 	// Downlink overlap: old SSRC 0x1111 on sfu-a MUST still deliver and resolve via drainingRoutes!
@@ -339,7 +339,7 @@ func TestHitlessHandoverNonOverlapSecondAttachRetiresPriorDrainingAndCapsBicast(
 		return cli.Generation() == 2 && cli.drainingActive.Load()
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// Send 20 RTP packets during overlap -> srvA must get AT MOST 3 bicast packets.
+	// Send 20 RTP packets during overlap -> srvA must get AT MOST 8 bicast packets.
 	for seq := uint16(1); seq <= 20; seq++ {
 		require.True(t, cli.SendRTP(makeTestRTP(seq, uint32(seq)*960, 0xAAAA)))
 	}
@@ -350,12 +350,12 @@ func TestHitlessHandoverNonOverlapSecondAttachRetiresPriorDrainingAndCapsBicast(
 		srvB.mu.Lock()
 		nB := len(srvB.rtps)
 		srvB.mu.Unlock()
-		return nA == 3 && nB == 20
+		return nA == 8 && nB == 20
 	}, 2*time.Second, 5*time.Millisecond)
 	srvA.mu.Lock()
 	nA := len(srvA.rtps)
 	srvA.mu.Unlock()
-	require.Equal(t, 3, nA, "bicast must be capped at 3 packets")
+	require.Equal(t, 8, nA, "bicast must be capped at 8 packets")
 
 	// Second handover: DIFFERENT session_id -> non-overlap, must IMMEDIATELY retire srvA!
 	go func() {

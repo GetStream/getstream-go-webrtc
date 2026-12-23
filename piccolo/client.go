@@ -176,16 +176,16 @@ type ClientConfig struct {
 	MaxRetries       int           // 0 means unlimited until Leave/context cancel
 	// HandoverOverlap keeps the previous media-capable link open briefly on
 	// same-session Resume handover so downlink/uplink RTP overlaps hitlessly.
-	// Zero defaults to 150ms; negative disables overlap; values > 500ms clamp to 500ms.
+	// Zero defaults to 200ms; negative disables overlap; values > 500ms clamp to 500ms.
 	HandoverOverlap time.Duration
 }
 
 const (
-	defaultHandoverOverlap  = 150 * time.Millisecond
+	defaultHandoverOverlap  = 200 * time.Millisecond
 	maxHandoverOverlap      = 500 * time.Millisecond
 	minHandoverOverlapGrace = 40 * time.Millisecond
 	handoverOverlapNewRTP   = 3
-	handoverUplinkBicast    = 3
+	handoverUplinkBicast    = 8
 )
 
 func effectiveHandoverOverlap(d time.Duration) time.Duration {
