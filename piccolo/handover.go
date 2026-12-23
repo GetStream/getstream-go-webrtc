@@ -3,6 +3,7 @@ package piccolo
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -43,6 +44,26 @@ type StaticToken []byte
 // Token returns a copy of t.
 func (t StaticToken) Token(context.Context) ([]byte, error) {
 	return append([]byte(nil), t...), nil
+}
+
+// TokenFunc adapts a function to TokenProvider (e.g. dynamic JWT refresh).
+type TokenFunc func(ctx context.Context) ([]byte, error)
+
+// Token calls f(ctx).
+func (f TokenFunc) Token(ctx context.Context) ([]byte, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: nil TokenFunc", ErrInvalid)
+	}
+	return f(ctx)
+}
+
+// JSONToken marshals v (a struct or map) into a StaticToken.
+func JSONToken(v any) (StaticToken, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("%w: marshal auth token: %v", ErrInvalid, err)
+	}
+	return StaticToken(b), nil
 }
 
 // DefaultConnector dials QUIC (ALPN "stream-sfu-v2"), then TLS/TCP (ALPN "stream-sfu-v2"),

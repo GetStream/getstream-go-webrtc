@@ -3,6 +3,7 @@ package piccolo
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -415,7 +416,8 @@ func readClose(t *testing.T, srv *tunnelMediaEndpoint) *piccolopb.Close {
 func writeEvent(t *testing.T, fc ReliableConn, frame byte, msg interface {
 	SizeVT() int
 	MarshalToSizedBufferVT([]byte) (int, error)
-}) {
+},
+) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -459,11 +461,27 @@ func TestGobwasWSClientServerRoundTripAndClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("echo:hello"), reply)
 
-	// Ping from server must be answered with Pong transparently while client reads close.
+	// Send Close from client and drain the server's echoed Close frame so the
+	// unbuffered net.Pipe does not block the server's RFC 6455 close reply.
+	clientCloseErr := make(chan error, 1)
 	go func() {
-		_ = wsutil.WriteClientMessage(cRaw, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, "bye"))
+		if err := wsutil.WriteClientMessage(cRaw, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, "bye")); err != nil {
+			clientCloseErr <- err
+			return
+		}
+		msgs, err := wsutil.ReadServerMessage(cRaw, nil)
+		if err != nil {
+			clientCloseErr <- err
+			return
+		}
+		if len(msgs) != 1 || msgs[0].OpCode != ws.OpClose {
+			clientCloseErr <- fmt.Errorf("expected single close reply, got %d messages", len(msgs))
+			return
+		}
+		clientCloseErr <- nil
 	}()
 	require.ErrorIs(t, <-srvErr, io.EOF)
+	require.NoError(t, <-clientCloseErr)
 }
 
 func TestStaticTokenCloneAndTransportModeValidation(t *testing.T) {
@@ -476,6 +494,26 @@ func TestStaticTokenCloneAndTransportModeValidation(t *testing.T) {
 	got2, err := tp.Token(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, orig, got2, "StaticToken must return a defensive copy")
+
+	var nilFn TokenFunc
+	_, err = nilFn.Token(context.Background())
+	require.ErrorIs(t, err, ErrInvalid)
+
+	dyn := TokenFunc(func(context.Context) ([]byte, error) {
+		return []byte("refreshed-jwt"), nil
+	})
+	gotDyn, err := dyn.Token(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []byte("refreshed-jwt"), gotDyn)
+
+	jt, err := JSONToken(map[string]any{"user_id": "go-user", "roles": []string{"speaker"}})
+	require.NoError(t, err)
+	gotJT, err := jt.Token(context.Background())
+	require.NoError(t, err)
+	require.JSONEq(t, `{"user_id":"go-user","roles":["speaker"]}`, string(gotJT))
+
+	_, err = JSONToken(make(chan int))
+	require.ErrorIs(t, err, ErrInvalid)
 
 	// TransportQUIC/TCP/WSS fail fast against a closed local port without cascading to other transports.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

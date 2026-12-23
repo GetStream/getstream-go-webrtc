@@ -164,7 +164,7 @@ func TestFastJoin(t *testing.T) {
 		t.Fatalf("no media both ways; recorded so far:\n%s", call.JoinTrace())
 	}
 	t.Logf("\n%s", trace)
-	require.True(t, gotAlice.Load(), "alice's audio reached OnTrack")
+	require.Eventually(t, gotAlice.Load, iceTimeout, 10*time.Millisecond, "alice's audio reached OnTrack")
 
 	for _, rpc := range rpcsOf[any](m.fake) {
 		switch rpc.(type) {

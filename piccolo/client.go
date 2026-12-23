@@ -464,13 +464,13 @@ type Client struct {
 	transitionHead     int
 	pendingTransitions []stateTransition
 
-	state            ClientState
-	gen              uint32
-	attachGen        uint32
-	attempt          uint64
-	activeURL        string
-	sessionID        string
-	resume           []byte
+	state             ClientState
+	gen               uint32
+	attachGen         uint32
+	attempt           uint64
+	activeURL         string
+	sessionID         string
+	resume            []byte
 	lnk               *clientLink
 	drainingLnk       *clientLink
 	drainingGen       uint32
@@ -481,27 +481,27 @@ type Client struct {
 	overlapNewRTP     atomic.Uint32
 	overlapBicastLeft int
 	migCancel         context.CancelFunc
-	handoverID       uint64
-	handoverTarget   string
-	sourceDead       bool
-	attachedAt       time.Time
-	backoff          time.Duration
-	mediaSink        quicmedia.Sink
-	tracks           []*piccolopb.Track
-	tracksSet        bool
-	tracksRev        uint64
-	subs             []desiredSub
-	subsRev          uint64
-	userSubsRev      uint64
-	subsEpoch        uint32
-	subsSet          bool
-	subsNeedRemap    bool
-	lastSentWireSubs []*piccolopb.TrackSubscription
-	lastSentValid    bool
-	reconnectWake    chan struct{}
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
+	handoverID        uint64
+	handoverTarget    string
+	sourceDead        bool
+	attachedAt        time.Time
+	backoff           time.Duration
+	mediaSink         quicmedia.Sink
+	tracks            []*piccolopb.Track
+	tracksSet         bool
+	tracksRev         uint64
+	subs              []desiredSub
+	subsRev           uint64
+	userSubsRev       uint64
+	subsEpoch         uint32
+	subsSet           bool
+	subsNeedRemap     bool
+	lastSentWireSubs  []*piccolopb.TrackSubscription
+	lastSentValid     bool
+	reconnectWake     chan struct{}
+	ctx               context.Context
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
 }
 
 // NewClient constructs a Client in StateIdle. Call Join to connect.
