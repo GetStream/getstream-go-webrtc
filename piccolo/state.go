@@ -240,13 +240,55 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 		return ResolvedMediaRoute{}, false
 	}
 	s.mu.RLock()
+	r, ok := resolveMediaFromMaps(s.bySSRC, s.byID, ssrc, payloadType)
+	s.mu.RUnlock()
+	return r, ok
+}
+
+type routeSnapshot struct {
+	bySSRC map[uint32]TrackRoute
+	byID   map[uint32]ParticipantView
+}
+
+func (s *CallStateStore) snapshotRoutes() routeSnapshot {
+	s.mu.RLock()
 	defer s.mu.RUnlock()
-	route, ok := s.bySSRC[ssrc]
+	if len(s.bySSRC) == 0 {
+		return routeSnapshot{}
+	}
+	bySSRC := make(map[uint32]TrackRoute, len(s.bySSRC))
+	byID := make(map[uint32]ParticipantView, len(s.bySSRC))
+	for ssrc, r := range s.bySSRC {
+		bySSRC[ssrc] = r
+		if p, ok := s.byID[r.ParticipantID]; ok {
+			byID[r.ParticipantID] = p
+		}
+	}
+	return routeSnapshot{bySSRC: bySSRC, byID: byID}
+}
+
+func (rs routeSnapshot) resolveSSRC(ssrc uint32) (TrackRoute, bool) {
+	if ssrc == 0 || len(rs.bySSRC) == 0 {
+		return TrackRoute{}, false
+	}
+	r, ok := rs.bySSRC[ssrc]
+	return r, ok
+}
+
+func (rs routeSnapshot) resolveMedia(ssrc uint32, payloadType uint8) (ResolvedMediaRoute, bool) {
+	if ssrc == 0 || len(rs.bySSRC) == 0 {
+		return ResolvedMediaRoute{}, false
+	}
+	return resolveMediaFromMaps(rs.bySSRC, rs.byID, ssrc, payloadType)
+}
+
+func resolveMediaFromMaps(bySSRC map[uint32]TrackRoute, byID map[uint32]ParticipantView, ssrc uint32, payloadType uint8) (ResolvedMediaRoute, bool) {
+	route, ok := bySSRC[ssrc]
 	if !ok {
 		return ResolvedMediaRoute{}, false
 	}
 	var track *piccolopb.Track
-	if p, hasP := s.byID[route.ParticipantID]; hasP {
+	if p, hasP := byID[route.ParticipantID]; hasP {
 		for _, tr := range p.Tracks {
 			if tr != nil && tr.TrackId == route.TrackID {
 				track = tr

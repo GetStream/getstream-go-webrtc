@@ -174,6 +174,31 @@ type ClientConfig struct {
 	ReconnectBackoff time.Duration // initial backoff; default 100ms
 	MaxBackoff       time.Duration // default 5s
 	MaxRetries       int           // 0 means unlimited until Leave/context cancel
+	// HandoverOverlap keeps the previous media-capable link open briefly on
+	// same-session Resume handover so downlink/uplink RTP overlaps hitlessly.
+	// Zero defaults to 150ms; negative disables overlap; values > 500ms clamp to 500ms.
+	HandoverOverlap time.Duration
+}
+
+const (
+	defaultHandoverOverlap  = 150 * time.Millisecond
+	maxHandoverOverlap      = 500 * time.Millisecond
+	minHandoverOverlapGrace = 40 * time.Millisecond
+	handoverOverlapNewRTP   = 3
+	handoverUplinkBicast    = 3
+)
+
+func effectiveHandoverOverlap(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	if d == 0 {
+		return defaultHandoverOverlap
+	}
+	if d > maxHandoverOverlap {
+		return maxHandoverOverlap
+	}
+	return d
 }
 
 type desiredSub struct {
@@ -313,31 +338,47 @@ type clientMediaBridge struct {
 	gen uint32
 }
 
-func (b clientMediaBridge) currentSink() quicmedia.Sink {
+func (b clientMediaBridge) currentSink() (quicmedia.Sink, bool) {
 	b.c.mu.Lock()
-	if b.c.lnk != b.lnk || b.c.state == StateClosed || b.c.attachGen != b.gen {
+	var active bool
+	switch {
+	case b.c.state == StateClosed:
 		b.c.mu.Unlock()
-		return nil
+		return nil, false
+	case b.c.lnk == b.lnk && b.c.attachGen == b.gen:
+		active = true
+	case b.c.drainingLnk == b.lnk && b.c.drainingGen == b.gen:
+		active = false
+	default:
+		b.c.mu.Unlock()
+		return nil, false
 	}
 	s := b.c.mediaSink
 	b.c.mu.Unlock()
-	return s
+	return s, active
 }
 
 func (b clientMediaBridge) OnRTP(pkt []byte) {
-	if s := b.currentSink(); s != nil {
-		s.OnRTP(pkt)
+	s, active := b.currentSink()
+	if s == nil {
+		return
 	}
+	if active && b.c.drainingActive.Load() {
+		if b.c.overlapNewRTP.Add(1) >= handoverOverlapNewRTP {
+			b.c.maybeRetireDrainingOnRTP(b.lnk)
+		}
+	}
+	s.OnRTP(pkt)
 }
 
 func (b clientMediaBridge) OnRTCP(pkts []rtcp.Packet) {
-	if s := b.currentSink(); s != nil {
+	if s, active := b.currentSink(); s != nil && active {
 		s.OnRTCP(pkts)
 	}
 }
 
 func (b clientMediaBridge) OnStats(snap quicmedia.StatsSnapshot) {
-	if s := b.currentSink(); s != nil {
+	if s, active := b.currentSink(); s != nil && active {
 		s.OnStats(snap)
 	}
 }
@@ -430,8 +471,16 @@ type Client struct {
 	activeURL        string
 	sessionID        string
 	resume           []byte
-	lnk              *clientLink
-	migCancel        context.CancelFunc
+	lnk               *clientLink
+	drainingLnk       *clientLink
+	drainingGen       uint32
+	drainingStart     time.Time
+	drainingTimer     *time.Timer
+	drainingRoutes    routeSnapshot
+	drainingActive    atomic.Bool
+	overlapNewRTP     atomic.Uint32
+	overlapBicastLeft int
+	migCancel         context.CancelFunc
 	handoverID       uint64
 	handoverTarget   string
 	sourceDead       bool
@@ -728,12 +777,40 @@ func (c *Client) MaxDatagramSize() int {
 func (c *Client) Snapshot() CallSnapshot { return c.store.Snapshot() }
 
 // ResolveSSRC maps an inbound RTP or RTX SSRC to its materialized track route.
-func (c *Client) ResolveSSRC(ssrc uint32) (TrackRoute, bool) { return c.store.ResolveSSRC(ssrc) }
+func (c *Client) ResolveSSRC(ssrc uint32) (TrackRoute, bool) {
+	if r, ok := c.store.ResolveSSRC(ssrc); ok {
+		return r, true
+	}
+	if !c.drainingActive.Load() {
+		return TrackRoute{}, false
+	}
+	c.mu.Lock()
+	rs := c.drainingRoutes
+	has := c.drainingLnk != nil
+	c.mu.Unlock()
+	if !has {
+		return TrackRoute{}, false
+	}
+	return rs.resolveSSRC(ssrc)
+}
 
 // ResolveSSRCMedia maps an inbound (ssrc, payloadType) pair to its full media
 // route classification with zero heap allocations.
 func (c *Client) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (ResolvedMediaRoute, bool) {
-	return c.store.ResolveSSRCMedia(ssrc, payloadType)
+	if r, ok := c.store.ResolveSSRCMedia(ssrc, payloadType); ok {
+		return r, true
+	}
+	if !c.drainingActive.Load() {
+		return ResolvedMediaRoute{}, false
+	}
+	c.mu.Lock()
+	rs := c.drainingRoutes
+	has := c.drainingLnk != nil
+	c.mu.Unlock()
+	if !has {
+		return ResolvedMediaRoute{}, false
+	}
+	return rs.resolveMedia(ssrc, payloadType)
 }
 
 // InboundTrack looks up a downlink receiver slot binding by receiver_id.
@@ -752,11 +829,77 @@ func (c *Client) SetMediaSink(s quicmedia.Sink) {
 }
 
 // SendRTP sends one outbound RTP packet on FlowRTP when connected over QUIC.
+// During a brief same-session hitless handover overlap it also bicasts the first
+// few packets on the draining link so remote listeners see zero gap.
 func (c *Client) SendRTP(pkt []byte) bool {
 	c.mu.Lock()
 	lnk := c.lnk
+	var drain *clientLink
+	if c.drainingLnk != nil && c.overlapBicastLeft > 0 {
+		c.overlapBicastLeft--
+		drain = c.drainingLnk
+	}
 	c.mu.Unlock()
-	return lnk != nil && lnk.media != nil && lnk.media.SendRTP(pkt)
+	ok := lnk != nil && lnk.media != nil && lnk.media.SendRTP(pkt)
+	if drain != nil && drain.media != nil {
+		if drain.media.SendRTP(pkt) {
+			ok = true
+		}
+	}
+	return ok
+}
+
+func (c *Client) detachDrainingLocked() (*clientLink, *time.Timer) {
+	old := c.drainingLnk
+	t := c.drainingTimer
+	c.drainingLnk = nil
+	c.drainingGen = 0
+	c.drainingStart = time.Time{}
+	c.drainingTimer = nil
+	c.drainingRoutes = routeSnapshot{}
+	c.drainingActive.Store(false)
+	c.overlapNewRTP.Store(0)
+	c.overlapBicastLeft = 0
+	return old, t
+}
+
+func (c *Client) retireDrainingIfCurrent(expected *clientLink) {
+	c.mu.Lock()
+	if expected != nil && c.drainingLnk != expected {
+		c.mu.Unlock()
+		return
+	}
+	old, t := c.detachDrainingLocked()
+	c.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+	if old != nil {
+		old.stopMedia()
+		c.retireLink(old, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
+	}
+}
+
+func (c *Client) maybeRetireDrainingOnRTP(activeLnk *clientLink) {
+	c.mu.Lock()
+	if c.lnk != activeLnk || c.drainingLnk == nil {
+		c.mu.Unlock()
+		return
+	}
+	elapsed := time.Since(c.drainingStart)
+	if elapsed < minHandoverOverlapGrace {
+		c.mu.Unlock()
+		return
+	}
+	old, t := c.detachDrainingLocked()
+	c.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+	if old != nil {
+		old.stopMedia()
+		c.retireLink(old, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
+	}
 }
 
 // SendRTCP sends one outbound compound RTCP packet on FlowRTCP when connected over QUIC.
@@ -983,7 +1126,12 @@ func (c *Client) installLink(
 	}
 	old := c.lnk
 	oldSessionID := c.sessionID
-	if old != nil {
+	oldGen := c.attachGen
+	sameSession := oldSessionID != "" && att.SessionId != "" && att.SessionId == oldSessionID
+	overlapDur := effectiveHandoverOverlap(c.cfg.HandoverOverlap)
+	useOverlap := expectedHandoverID != 0 && sameSession && overlapDur > 0 && old != nil && old.media != nil && lnk.media != nil
+	prevDrain, prevDrainTimer := c.detachDrainingLocked()
+	if old != nil && !useOverlap {
 		old.stopMedia()
 	}
 	c.lnk = lnk
@@ -1015,12 +1163,48 @@ func (c *Client) installLink(
 	if (epochChanged || sessionChanged) && c.subsSet {
 		c.subsNeedRemap = true
 	}
+	var oldRoutes routeSnapshot
+	if useOverlap {
+		oldRoutes = c.store.snapshotRoutes()
+		c.drainingLnk = old
+		c.drainingGen = oldGen
+		c.drainingStart = time.Now()
+		c.drainingRoutes = oldRoutes
+		c.overlapNewRTP.Store(0)
+		c.overlapBicastLeft = handoverUplinkBicast
+		c.drainingActive.Store(true)
+		drainingRef := old
+		c.drainingTimer = time.AfterFunc(overlapDur, func() {
+			c.retireDrainingIfCurrent(drainingRef)
+		})
+	}
 	c.mu.Unlock()
+	if prevDrainTimer != nil {
+		prevDrainTimer.Stop()
+	}
+	if prevDrain != nil {
+		prevDrain.stopMedia()
+		c.retireLink(prevDrain, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
+	}
 	c.flushTransitions()
 
 	cleanupAborted := func() {
 		lnk.closeNonBlocking()
-		if old != nil {
+		if useOverlap && old != nil {
+			c.mu.Lock()
+			var dOld *clientLink
+			var dTimer *time.Timer
+			if c.drainingLnk == old {
+				dOld, dTimer = c.detachDrainingLocked()
+			}
+			c.mu.Unlock()
+			if dTimer != nil {
+				dTimer.Stop()
+			}
+			if dOld != nil {
+				dOld.closeNonBlocking()
+			}
+		} else if old != nil {
 			old.closeNonBlocking()
 		}
 	}
@@ -1089,6 +1273,9 @@ func (c *Client) installLink(
 		go c.acceptUniStreams(lnk)
 	}
 	c.reconcileDesired(c.ctx, lnk, attachedTracksRev, stagedRemap)
+	if useOverlap {
+		return nil, oldSessionID, true
+	}
 	return old, oldSessionID, true
 }
 
@@ -1980,11 +2167,18 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	c.closeStateLocked(piccolopb.CloseCode_CLOSE_CODE_LEAVE)
 	lnk := c.lnk
 	c.lnk = nil
+	draining, drainingTimer := c.detachDrainingLocked()
 	c.mediaSink = nil
 	migCancel := c.migCancel
 	c.migCancel = nil
 	c.mu.Unlock()
 
+	if drainingTimer != nil {
+		drainingTimer.Stop()
+	}
+	if draining != nil {
+		draining.closeNonBlocking()
+	}
 	if migCancel != nil {
 		migCancel()
 	}
@@ -2084,6 +2278,17 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 
 func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code piccolopb.CloseCode) {
 	c.mu.Lock()
+	if expectedLnk != nil && c.drainingLnk == expectedLnk {
+		old, t := c.detachDrainingLocked()
+		c.mu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+		if old != nil {
+			old.closeNonBlocking()
+		}
+		return
+	}
 	if expectedLnk != nil && c.lnk != expectedLnk {
 		c.mu.Unlock()
 		return
@@ -2094,11 +2299,18 @@ func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code piccolopb.Cl
 	}
 	lnk := c.lnk
 	c.lnk = nil
+	draining, drainingTimer := c.detachDrainingLocked()
 	c.mediaSink = nil
 	migCancel := c.migCancel
 	c.migCancel = nil
 	c.mu.Unlock()
 
+	if drainingTimer != nil {
+		drainingTimer.Stop()
+	}
+	if draining != nil {
+		draining.closeNonBlocking()
+	}
 	if migCancel != nil {
 		migCancel()
 	}

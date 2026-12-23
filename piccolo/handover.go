@@ -827,6 +827,17 @@ func (c *Client) attachWithRetry(
 
 func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCode) {
 	c.mu.Lock()
+	if failedLnk != nil && c.drainingLnk == failedLnk {
+		old, t := c.detachDrainingLocked()
+		c.mu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+		if old != nil {
+			old.closeNonBlocking()
+		}
+		return
+	}
 	if c.state == StateClosed || c.state == StateReconnecting {
 		c.mu.Unlock()
 		return
@@ -855,12 +866,19 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCod
 		}
 		old := c.lnk
 		c.lnk = nil
+		draining, drainingTimer := c.detachDrainingLocked()
 		c.mediaSink = nil
 		migCancel := c.migCancel
 		c.migCancel = nil
 		c.handoverTarget = ""
 		c.sourceDead = false
 		c.mu.Unlock()
+		if drainingTimer != nil {
+			drainingTimer.Stop()
+		}
+		if draining != nil {
+			draining.closeNonBlocking()
+		}
 		if migCancel != nil {
 			migCancel()
 		}
@@ -873,6 +891,7 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCod
 	}
 	old := c.lnk
 	c.lnk = nil
+	draining, drainingTimer := c.detachDrainingLocked()
 	migCancel := c.migCancel
 	c.migCancel = nil
 	c.handoverTarget = ""
@@ -891,6 +910,12 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCod
 		c.backoff = c.cfg.ReconnectBackoff
 	}
 	c.mu.Unlock()
+	if drainingTimer != nil {
+		drainingTimer.Stop()
+	}
+	if draining != nil {
+		draining.closeNonBlocking()
+	}
 	c.flushTransitions()
 
 	if migCancel != nil {
