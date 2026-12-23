@@ -7,7 +7,6 @@ import (
 
 	"github.com/GetStream/getstream-go-webrtc/coordinator"
 	"github.com/GetStream/getstream-go-webrtc/coordinator/models"
-	"github.com/GetStream/getstream-go-webrtc/signal"
 )
 
 // dispatchCallEvent registers onEvent with the store that carries T: the
@@ -135,53 +134,53 @@ func dispatchCallEvent[T CallEvents](call *Call, onEvent func(T)) (func(), bool)
 
 	// signal.Events
 	case *sfu_events.SfuEvent_AudioLevelChanged:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_AudioLevelChanged](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_AudioLevelChanged](onEvent)), true
 	case *sfu_events.SfuEvent_AudioReceiveSlotBound:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_AudioReceiveSlotBound](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_AudioReceiveSlotBound](onEvent)), true
 	case *sfu_events.SfuEvent_CallEnded:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_CallEnded](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_CallEnded](onEvent)), true
 	case *sfu_events.SfuEvent_CallGrantsUpdated:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_CallGrantsUpdated](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_CallGrantsUpdated](onEvent)), true
 	case *sfu_events.SfuEvent_ChangePublishOptions:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ChangePublishOptions](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ChangePublishOptions](onEvent)), true
 	case *sfu_events.SfuEvent_ChangePublishQuality:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ChangePublishQuality](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ChangePublishQuality](onEvent)), true
 	case *sfu_events.SfuEvent_ConnectionQualityChanged:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ConnectionQualityChanged](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ConnectionQualityChanged](onEvent)), true
 	case *sfu_events.SfuEvent_DominantSpeakerChanged:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_DominantSpeakerChanged](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_DominantSpeakerChanged](onEvent)), true
 	case *sfu_events.SfuEvent_Error:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_Error](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_Error](onEvent)), true
 	case *sfu_events.SfuEvent_GoAway:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_GoAway](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_GoAway](onEvent)), true
 	case *sfu_events.SfuEvent_HealthCheckResponse:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_HealthCheckResponse](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_HealthCheckResponse](onEvent)), true
 	case *sfu_events.SfuEvent_IceRestart:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_IceRestart](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_IceRestart](onEvent)), true
 	case *sfu_events.SfuEvent_IceTrickle:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_IceTrickle](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_IceTrickle](onEvent)), true
 	case *sfu_events.SfuEvent_InboundStateNotification:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_InboundStateNotification](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_InboundStateNotification](onEvent)), true
 	case *sfu_events.SfuEvent_JoinResponse:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_JoinResponse](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_JoinResponse](onEvent)), true
 	case *sfu_events.SfuEvent_ParticipantJoined:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantJoined](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantJoined](onEvent)), true
 	case *sfu_events.SfuEvent_ParticipantLeft:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantLeft](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantLeft](onEvent)), true
 	case *sfu_events.SfuEvent_ParticipantMigrationComplete:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantMigrationComplete](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantMigrationComplete](onEvent)), true
 	case *sfu_events.SfuEvent_ParticipantUpdated:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantUpdated](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_ParticipantUpdated](onEvent)), true
 	case *sfu_events.SfuEvent_PinsUpdated:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_PinsUpdated](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_PinsUpdated](onEvent)), true
 	case *sfu_events.SfuEvent_PublisherAnswer:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_PublisherAnswer](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_PublisherAnswer](onEvent)), true
 	case *sfu_events.SfuEvent_SubscriberOffer:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_SubscriberOffer](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_SubscriberOffer](onEvent)), true
 	case *sfu_events.SfuEvent_TrackPublished:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_TrackPublished](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_TrackPublished](onEvent)), true
 	case *sfu_events.SfuEvent_TrackUnpublished:
-		return signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *sfu_events.SfuEvent_TrackUnpublished](onEvent)), true
+		return HandleCallSignalEvent(call, castEventHandlerFunc[T, *sfu_events.SfuEvent_TrackUnpublished](onEvent)), true
 	default:
 		return nil, false
 	}

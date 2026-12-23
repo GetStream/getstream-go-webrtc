@@ -422,8 +422,7 @@ func renderCallEventDispatch(in inputs) []byte {
 	b.WriteString("package rtc\n\n")
 	fmt.Fprintf(&b, "import (\n\t%s %q\n\n", sfuEventPkgAlias, sfuEventPkgPath)
 	b.WriteString("\t\"github.com/GetStream/getstream-go-webrtc/coordinator\"\n")
-	b.WriteString("\t\"github.com/GetStream/getstream-go-webrtc/coordinator/models\"\n")
-	b.WriteString("\t\"github.com/GetStream/getstream-go-webrtc/signal\"\n)\n\n")
+	b.WriteString("\t\"github.com/GetStream/getstream-go-webrtc/coordinator/models\"\n)\n\n")
 
 	b.WriteString("// dispatchCallEvent registers onEvent with the store that carries T: the\n")
 	b.WriteString("// coordinator event store for a coordinator.CallEvents member, the SFU signal\n")
@@ -442,7 +441,7 @@ func renderCallEventDispatch(in inputs) []byte {
 	b.WriteString("\n\t// signal.Events\n")
 	for _, t := range in.signal {
 		fmt.Fprintf(&b, "\tcase *%s.%s:\n", sfuEventPkgAlias, t)
-		fmt.Fprintf(&b, "\t\treturn signal.HandleEvent(call.Client(), castEventHandlerFunc[T, *%s.%s](onEvent)), true\n",
+		fmt.Fprintf(&b, "\t\treturn HandleCallSignalEvent(call, castEventHandlerFunc[T, *%s.%s](onEvent)), true\n",
 			sfuEventPkgAlias, t)
 	}
 
