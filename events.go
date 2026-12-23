@@ -36,7 +36,11 @@ func AwaitCoordinatorEvent[T coordinator.Events](client *Client, match func(T) b
 // HandleCallSignalEvent registers a handler for signal events related to a call.
 // It returns a function to unregister the event handler.
 func HandleCallSignalEvent[T signal.Events](client *Call, onEvent func(T)) func() {
-	return signal.HandleEvent(client.Client(), onEvent)
+	return client.signalEvents.AddInterceptor(func(e *sfu_events.SfuEvent) {
+		if t, ok := e.GetEventPayload().(T); ok {
+			onEvent(t)
+		}
+	})
 }
 
 // HandleCallCoordinatorEvent registers a handler for coordinator events specific to a call.
@@ -48,7 +52,7 @@ func HandleCallCoordinatorEvent[T coordinator.CallEvents](call *Call, onEvent fu
 // AwaitCallSignalEvent returns a signal event awaiter that blocks until a signal event
 // that matches the specified predicate occurs within a call context.
 func AwaitCallSignalEvent[T signal.Events](call *Call, match func(T) bool) *event.EventAwaiter[T, *sfu_events.SfuEvent] {
-	return signal.AwaitEvent(call.Client(), match)
+	return event.NewEventAwaiter(call.signalEvents, match)
 }
 
 // AwaitCallCoordinatorEvent returns a coordinator event awaiter that blocks until a coordinator event

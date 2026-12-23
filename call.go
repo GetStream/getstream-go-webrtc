@@ -347,6 +347,9 @@ type Call struct {
 	cc *Client
 	// signal client
 	peer atomic.Pointer[peer]
+	// signalEvents holds the application's SFU event handlers. It belongs to the call and
+	// not to a signal client, since a migration replaces the client.
+	signalEvents *event.Store[*sfu_events.SfuEvent]
 
 	SessionID atomicx.AtomicValue[string]
 	// unifiedSessionId survives the rejoins that rotate SessionID, so the server
@@ -438,6 +441,7 @@ type Call struct {
 func newCall(cc *Client, callType, callID string) *Call {
 	c := &Call{
 		UserID:           cc.UserID,
+		signalEvents:     event.NewStore(func(e *sfu_events.SfuEvent) any { return e.GetEventPayload() }),
 		migrateRequest:   make(chan struct{}, 1),
 		cc:               cc,
 		Type:             callType,
@@ -1449,6 +1453,7 @@ func (c *Call) RefreshState(ctx context.Context) error {
 
 func (c *Call) RawHandler(event *sfu_events.SfuEvent) {
 	c.logger.WithField("event", event.String()).Debug("RawHandler")
+	c.signalEvents.Intercept(event)
 }
 
 // OnSubscriberOffer applies an SFU offer to the subscriber peer connection.
